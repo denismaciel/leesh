@@ -17,10 +17,40 @@ impl Lowerer {
         Ok(self.truthy_to_bool(e, &ty))
     }
 
+    pub(super) fn enum_kind(&self, enum_name: &str) -> EnumKind {
+        self.enum_indices
+            .get(enum_name)
+            .map(|&idx| self.enums[idx].kind)
+            .unwrap_or(EnumKind::Plain)
+    }
+
+    pub(super) fn is_str_enum(&self, enum_name: &str) -> bool {
+        self.enum_kind(enum_name) == EnumKind::Str
+    }
+
+    pub(super) fn is_int_enum(&self, enum_name: &str) -> bool {
+        self.enum_kind(enum_name) == EnumKind::Int
+    }
+
+    pub(super) fn enum_may_be_falsy(&self, enum_name: &str) -> bool {
+        let Some(&eidx) = self.enum_indices.get(enum_name) else {
+            return false;
+        };
+        let decl = &self.enums[eidx];
+        match decl.kind {
+            EnumKind::Plain => false,
+            EnumKind::Str => decl.members.iter().any(|(_, v)| v.is_empty()),
+            EnumKind::Int => decl
+                .members
+                .iter()
+                .any(|(_, v)| v.parse::<i64>().is_ok_and(|n| n == 0)),
+        }
+    }
+
     /// Whether a non-`None` value of type `ty` can be falsy in Python (e.g. `""`, `0`,
-    /// `0.0`, `False`, `[]`, `{}`, `b""`, opaque `PyObject`/`JsonValue`, or a union containing
-    /// any such variant). Soundness rule: NEVER lower `bool(Option<T>)` to `.Some?` if `T` can
-    /// hold a falsy value!
+    /// `0.0`, `False`, `[]`, `{}`, `b""`, `StrEnum("")`, `IntEnum(0)`, opaque
+    /// `PyObject`/`JsonValue`, or a union containing any such variant). Soundness rule:
+    /// NEVER lower `bool(Option<T>)` to `.Some?` if `T` can hold a falsy value!
     pub(super) fn type_may_be_falsy(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Type::Bool
@@ -35,6 +65,8 @@ impl Lowerer {
             | Type::Opaque(_)
             | Type::Option(_)
             | Type::NoneOnly => true,
+            Type::Enum(name) => self.enum_may_be_falsy(name),
+            Type::Tuple(elts) => elts.is_empty(),
             Type::Union(u_name) => {
                 if !visiting.insert(u_name.clone()) {
                     return false;
@@ -49,20 +81,19 @@ impl Lowerer {
                 }
             }
             Type::Dataclass(_)
-            | Type::Enum(_)
             | Type::Uuid
             | Type::Date
             | Type::DateTime
             | Type::Time
             | Type::Unit
-            | Type::Result(_, _)
-            | Type::Tuple(_) => false,
+            | Type::Result(_, _) => false,
         }
     }
 
     pub(super) fn truthy_to_bool(&self, expr: Expr, ty: &Type) -> Expr {
         match ty {
             Type::Bool => expr,
+            Type::NoneOnly => Expr::BoolLit(false),
             Type::Option(inner) => match inner.as_ref() {
                 Type::Str => Expr::BinOp {
                     op: BinOp::And,
@@ -105,6 +136,16 @@ impl Lowerer {
                         right: Box::new(Expr::IntLit(0)),
                     }),
                 },
+                Type::Enum(enum_name) if self.enum_may_be_falsy(enum_name) => {
+                    let inner_check = self
+                        .truthy_to_bool(Expr::OptionValue(Box::new(expr.clone())), inner.as_ref());
+                    Expr::BinOp {
+                        op: BinOp::And,
+                        left: Box::new(Expr::OptionIsSome(Box::new(expr))),
+                        right: Box::new(inner_check),
+                    }
+                }
+                Type::Tuple(elts) if elts.is_empty() => Expr::BoolLit(false),
                 other if self.type_may_be_falsy(other, &mut HashSet::new()) => Expr::If {
                     cond: Box::new(Expr::OptionIsNone(Box::new(expr.clone()))),
                     then_br: Box::new(Expr::BoolLit(false)),
@@ -132,10 +173,36 @@ impl Lowerer {
                 left: Box::new(expr),
                 right: Box::new(Expr::RealLit("0.0".into())),
             },
+            Type::Enum(enum_name) => {
+                if self.enum_may_be_falsy(enum_name) {
+                    match self.enum_kind(enum_name) {
+                        EnumKind::Str => Expr::BinOp {
+                            op: BinOp::Gt,
+                            left: Box::new(Expr::Len(Box::new(Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(expr),
+                            }))),
+                            right: Box::new(Expr::IntLit(0)),
+                        },
+                        EnumKind::Int => Expr::BinOp {
+                            op: BinOp::Ne,
+                            left: Box::new(Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(expr),
+                            }),
+                            right: Box::new(Expr::IntLit(0)),
+                        },
+                        EnumKind::Plain => Expr::BoolLit(true),
+                    }
+                } else {
+                    Expr::BoolLit(true)
+                }
+            }
+            Type::Tuple(elts) => Expr::BoolLit(!elts.is_empty()),
             other if self.type_may_be_falsy(other, &mut HashSet::new()) => {
                 Expr::PyTruthy(Box::new(expr))
             }
-            _ => expr,
+            _ => Expr::BoolLit(true),
         }
     }
 
@@ -510,12 +577,17 @@ impl Lowerer {
                     Type::Enum(enum_name) if field_py == "value" => {
                         let eidx = self.enum_indices[enum_name];
                         self.enums[eidx].emit_value_fn = true;
+                        let val_ty = if self.enums[eidx].kind == EnumKind::Int {
+                            Type::Int
+                        } else {
+                            Type::Str
+                        };
                         (
                             Expr::EnumValue {
                                 enum_name: enum_name.clone(),
                                 expr: Box::new(base_expr),
                             },
-                            Type::Str,
+                            val_ty,
                         )
                     }
                     Type::Enum(enum_name)
@@ -655,14 +727,15 @@ impl Lowerer {
                                 },
                                 Type::Str,
                             )),
-                            (s, e) => Ok((
-                                Expr::Slice {
-                                    target: Box::new(target_expr),
-                                    start: s.map(Box::new),
-                                    end: e.map(Box::new),
+                            (Some(lo), Some(hi)) => Ok((
+                                Expr::SliceRange {
+                                    s: Box::new(target_expr),
+                                    lo: Box::new(lo),
+                                    hi: Box::new(hi),
                                 },
                                 Type::Str,
                             )),
+                            (None, None) => Ok((target_expr, Type::Str)),
                         },
                         Type::Seq(_) => Ok((
                             Expr::Slice {
@@ -1154,7 +1227,9 @@ impl Lowerer {
                             }
                             return Ok((acc, first_ty));
                         }
-                    } else if let Type::Enum(ref enum_name) = first_ty {
+                    } else if let Type::Enum(ref enum_name) = first_ty
+                        && self.is_str_enum(enum_name)
+                    {
                         if b.values.len() == 2 {
                             let (rhs_e, rhs_t) =
                                 self.lower_expr(module, &b.values[1], env, None)?;
@@ -1190,6 +1265,29 @@ impl Lowerer {
                                     Type::Option(Box::new(Type::Str)),
                                 ));
                             }
+                            if self.type_may_be_falsy(&inner, &mut HashSet::new()) {
+                                let v = self.fresh_local_name(env, "v");
+                                let v_truthy = self.truthy_to_bool(Expr::Var(v.clone()), &inner);
+                                return Ok((
+                                    Expr::Match {
+                                        scrutinee: Box::new(first_expr),
+                                        arms: vec![
+                                            (MatchPattern::Ctor("None".into()), Expr::NoneLit),
+                                            (
+                                                MatchPattern::CtorBind("Some".into(), v.clone()),
+                                                Expr::If {
+                                                    cond: Box::new(v_truthy),
+                                                    then_br: Box::new(Expr::Some(Box::new(
+                                                        Expr::Var(v),
+                                                    ))),
+                                                    else_br: Box::new(Expr::NoneLit),
+                                                },
+                                            ),
+                                        ],
+                                    },
+                                    Type::Option(inner),
+                                ));
+                            }
                             return Ok((first_expr, Type::Option(inner)));
                         }
                         // Lower remaining operands right-to-left.
@@ -1202,7 +1300,6 @@ impl Lowerer {
                         let (mut acc_expr, mut acc_ty) = lowered.pop().unwrap();
                         while let Some((lhs_e, lhs_t)) = lowered.pop() {
                             if let Type::Option(ref l_inner) = lhs_t {
-                                let empty_str_is_falsy = **l_inner == Type::Str;
                                 if matches!(acc_ty, Type::Option(_)) || acc_ty == Type::NoneOnly {
                                     // Both sides are Option<T> -> keep Option<T>
                                     let opt_ty = Type::Option(l_inner.clone());
@@ -1216,6 +1313,7 @@ impl Lowerer {
                                     };
                                     acc_ty = opt_ty;
                                 } else if let Type::Enum(ref enum_name) = **l_inner
+                                    && self.is_str_enum(enum_name)
                                     && acc_ty == Type::Str
                                 {
                                     // `Option<StrEnum> or "fallback"` -> `string` via `EnumName_value(...)`
@@ -1249,11 +1347,45 @@ impl Lowerer {
                                 } else {
                                     let rhs_c =
                                         self.coerce_expr(acc_expr, &acc_ty, l_inner, line)?;
-                                    acc_expr = Expr::OptionOrElse {
-                                        opt: Box::new(lhs_e),
-                                        fallback: Box::new(rhs_c),
-                                        empty_str_is_falsy,
-                                    };
+                                    let is_zero_fallback =
+                                        matches!(**l_inner, Type::Int | Type::TimeDelta)
+                                            && is_zero_int_or_timedelta(&rhs_c);
+                                    if !self.type_may_be_falsy(l_inner, &mut HashSet::new())
+                                        || is_zero_fallback
+                                    {
+                                        acc_expr = Expr::OptionOrElse {
+                                            opt: Box::new(lhs_e),
+                                            fallback: Box::new(rhs_c),
+                                            empty_str_is_falsy: false,
+                                        };
+                                    } else if **l_inner == Type::Str {
+                                        acc_expr = Expr::OptionOrElse {
+                                            opt: Box::new(lhs_e),
+                                            fallback: Box::new(rhs_c),
+                                            empty_str_is_falsy: true,
+                                        };
+                                    } else {
+                                        let v = self.fresh_local_name(env, "v");
+                                        let v_truthy =
+                                            self.truthy_to_bool(Expr::Var(v.clone()), l_inner);
+                                        acc_expr = Expr::Match {
+                                            scrutinee: Box::new(lhs_e),
+                                            arms: vec![
+                                                (MatchPattern::Ctor("None".into()), rhs_c.clone()),
+                                                (
+                                                    MatchPattern::CtorBind(
+                                                        "Some".into(),
+                                                        v.clone(),
+                                                    ),
+                                                    Expr::If {
+                                                        cond: Box::new(v_truthy),
+                                                        then_br: Box::new(Expr::Var(v)),
+                                                        else_br: Box::new(rhs_c),
+                                                    },
+                                                ),
+                                            ],
+                                        };
+                                    }
                                     acc_ty = (**l_inner).clone();
                                 }
                             } else {
@@ -1409,10 +1541,14 @@ impl Lowerer {
                     _ => unreachable!(),
                 };
                 // Lift `Option<T> == T` -> `Option<T> == Some(T)`, `int == real` -> `(int as real) == real`,
-                // and `StrEnum == str` -> `EnumName_value(e) == str`.
+                // `StrEnum == str` -> `EnumName_value(e) == str`, and `IntEnum == int` -> `EnumName_value(e) == int`.
+                // Plain `Enum` NEVER equals `str` or `int` in Python.
                 if let (Type::Option(inner), Type::Str) = (&lhs_ty, &rhs_ty)
                     && let Type::Enum(enum_name) = inner.as_ref()
                 {
+                    if !self.is_str_enum(enum_name) {
+                        return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                    }
                     let e_val = Expr::EnumValue {
                         enum_name: enum_name.clone(),
                         expr: Box::new(Expr::OptionValue(Box::new(lhs_expr.clone()))),
@@ -1442,6 +1578,73 @@ impl Lowerer {
                 if let (Type::Str, Type::Option(inner)) = (&lhs_ty, &rhs_ty)
                     && let Type::Enum(enum_name) = inner.as_ref()
                 {
+                    if !self.is_str_enum(enum_name) {
+                        return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                    }
+                    let e_val = Expr::EnumValue {
+                        enum_name: enum_name.clone(),
+                        expr: Box::new(Expr::OptionValue(Box::new(rhs_expr.clone()))),
+                    };
+                    return Ok(if ir_op == BinOp::Eq {
+                        Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(Expr::OptionIsSome(Box::new(rhs_expr))),
+                            right: Box::new(Expr::BinOp {
+                                op: BinOp::Eq,
+                                left: Box::new(lhs_expr),
+                                right: Box::new(e_val),
+                            }),
+                        }
+                    } else {
+                        Expr::BinOp {
+                            op: BinOp::Or,
+                            left: Box::new(Expr::OptionIsNone(Box::new(rhs_expr))),
+                            right: Box::new(Expr::BinOp {
+                                op: BinOp::Ne,
+                                left: Box::new(lhs_expr),
+                                right: Box::new(e_val),
+                            }),
+                        }
+                    });
+                }
+                if let (Type::Option(inner), Type::Int) = (&lhs_ty, &rhs_ty)
+                    && let Type::Enum(enum_name) = inner.as_ref()
+                {
+                    if !self.is_int_enum(enum_name) {
+                        return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                    }
+                    let e_val = Expr::EnumValue {
+                        enum_name: enum_name.clone(),
+                        expr: Box::new(Expr::OptionValue(Box::new(lhs_expr.clone()))),
+                    };
+                    return Ok(if ir_op == BinOp::Eq {
+                        Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(Expr::OptionIsSome(Box::new(lhs_expr))),
+                            right: Box::new(Expr::BinOp {
+                                op: BinOp::Eq,
+                                left: Box::new(e_val),
+                                right: Box::new(rhs_expr),
+                            }),
+                        }
+                    } else {
+                        Expr::BinOp {
+                            op: BinOp::Or,
+                            left: Box::new(Expr::OptionIsNone(Box::new(lhs_expr))),
+                            right: Box::new(Expr::BinOp {
+                                op: BinOp::Ne,
+                                left: Box::new(e_val),
+                                right: Box::new(rhs_expr),
+                            }),
+                        }
+                    });
+                }
+                if let (Type::Int, Type::Option(inner)) = (&lhs_ty, &rhs_ty)
+                    && let Type::Enum(enum_name) = inner.as_ref()
+                {
+                    if !self.is_int_enum(enum_name) {
+                        return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                    }
                     let e_val = Expr::EnumValue {
                         enum_name: enum_name.clone(),
                         expr: Box::new(Expr::OptionValue(Box::new(rhs_expr.clone()))),
@@ -1477,20 +1680,54 @@ impl Lowerer {
                         let l_lifted = self.coerce_expr(lhs_expr, l_ty, &rhs_ty, line)?;
                         (l_lifted, rhs_expr)
                     }
-                    (Type::Enum(enum_name), Type::Str) => (
-                        Expr::EnumValue {
-                            enum_name: enum_name.clone(),
-                            expr: Box::new(lhs_expr),
-                        },
-                        rhs_expr,
-                    ),
-                    (Type::Str, Type::Enum(enum_name)) => (
-                        lhs_expr,
-                        Expr::EnumValue {
-                            enum_name: enum_name.clone(),
-                            expr: Box::new(rhs_expr),
-                        },
-                    ),
+                    (Type::Enum(enum_name), Type::Str) => {
+                        if !self.is_str_enum(enum_name) {
+                            return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                        }
+                        (
+                            Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(lhs_expr),
+                            },
+                            rhs_expr,
+                        )
+                    }
+                    (Type::Str, Type::Enum(enum_name)) => {
+                        if !self.is_str_enum(enum_name) {
+                            return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                        }
+                        (
+                            lhs_expr,
+                            Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(rhs_expr),
+                            },
+                        )
+                    }
+                    (Type::Enum(enum_name), Type::Int) => {
+                        if !self.is_int_enum(enum_name) {
+                            return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                        }
+                        (
+                            Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(lhs_expr),
+                            },
+                            rhs_expr,
+                        )
+                    }
+                    (Type::Int, Type::Enum(enum_name)) => {
+                        if !self.is_int_enum(enum_name) {
+                            return Ok(Expr::BoolLit(ir_op == BinOp::Ne));
+                        }
+                        (
+                            lhs_expr,
+                            Expr::EnumValue {
+                                enum_name: enum_name.clone(),
+                                expr: Box::new(rhs_expr),
+                            },
+                        )
+                    }
                     (Type::Int, Type::Real) => (Expr::IntToReal(Box::new(lhs_expr)), rhs_expr),
                     (Type::Real, Type::Int) => (lhs_expr, Expr::IntToReal(Box::new(rhs_expr))),
                     _ => (lhs_expr, rhs_expr),
@@ -1911,6 +2148,41 @@ impl Lowerer {
                 },
                 Type::Int,
             )),
+            (Type::Date, Type::Date, py::Operator::Sub) => Ok((
+                Expr::TimeDeltaCtor {
+                    weeks: None,
+                    days: Some(TimeDeltaArg {
+                        expr: Box::new(Expr::BinOp {
+                            op: BinOp::Sub,
+                            left: Box::new(lhs),
+                            right: Box::new(rhs),
+                        }),
+                        is_real: false,
+                    }),
+                    hours: None,
+                    minutes: None,
+                    seconds: None,
+                    milliseconds: None,
+                    microseconds: None,
+                },
+                Type::TimeDelta,
+            )),
+            (Type::Date, Type::TimeDelta, py::Operator::Add | py::Operator::Sub) => Ok((
+                Expr::BinOp {
+                    op: arith_binop(b.op),
+                    left: Box::new(lhs),
+                    right: Box::new(Expr::TimeDeltaDays(Box::new(rhs))),
+                },
+                Type::Date,
+            )),
+            (Type::TimeDelta, Type::Date, py::Operator::Add) => Ok((
+                Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::TimeDeltaDays(Box::new(lhs))),
+                    right: Box::new(rhs),
+                },
+                Type::Date,
+            )),
             (Type::DateTime, Type::DateTime, py::Operator::Sub) => Ok((
                 Expr::BinOp {
                     op: BinOp::Sub,
@@ -1922,6 +2194,14 @@ impl Lowerer {
             (Type::DateTime, Type::TimeDelta, py::Operator::Add | py::Operator::Sub) => Ok((
                 Expr::BinOp {
                     op: arith_binop(b.op),
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                },
+                Type::DateTime,
+            )),
+            (Type::TimeDelta, Type::DateTime, py::Operator::Add) => Ok((
+                Expr::BinOp {
+                    op: BinOp::Add,
                     left: Box::new(lhs),
                     right: Box::new(rhs),
                 },

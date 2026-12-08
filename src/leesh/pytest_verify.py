@@ -39,6 +39,99 @@ _DIRECTIVE_KEYWORDS = frozenset(
 _FN_HEADER_DIRECTIVES = frozenset({"verify", "assume_pure", "requires", "ensures", "decreases"})
 _DAFNY_ONLY_KEYWORDS = frozenset({"match", "case", "var", "iset", "multiset", "imap"})
 _DAFNY_ONLY_CALLS = frozenset({"seq", "fresh", "old", "allocated"})
+_DAFNY_RESERVED_WORDS = frozenset(
+    {
+        "abstract",
+        "allocated",
+        "as",
+        "assert",
+        "assume",
+        "bool",
+        "break",
+        "by",
+        "calc",
+        "case",
+        "char",
+        "class",
+        "codatatype",
+        "const",
+        "constructor",
+        "continue",
+        "datatype",
+        "decreases",
+        "else",
+        "ensures",
+        "exists",
+        "expect",
+        "export",
+        "extends",
+        "false",
+        "for",
+        "forall",
+        "fresh",
+        "function",
+        "ghost",
+        "if",
+        "imap",
+        "import",
+        "in",
+        "include",
+        "inductive",
+        "int",
+        "invariant",
+        "is",
+        "iset",
+        "iterator",
+        "label",
+        "least",
+        "lemma",
+        "map",
+        "match",
+        "method",
+        "modifies",
+        "modify",
+        "module",
+        "multiset",
+        "nameonly",
+        "nat",
+        "new",
+        "newtype",
+        "null",
+        "object",
+        "old",
+        "opaque",
+        "opened",
+        "ord",
+        "predicate",
+        "print",
+        "provides",
+        "reads",
+        "real",
+        "refines",
+        "requires",
+        "result",
+        "return",
+        "returns",
+        "reveal",
+        "reveals",
+        "seq",
+        "set",
+        "static",
+        "string",
+        "then",
+        "this",
+        "trait",
+        "true",
+        "twostate",
+        "type",
+        "unchanged",
+        "var",
+        "while",
+        "witness",
+        "yield",
+        "yields",
+    }
+)
 
 
 class ContractViolationError(AssertionError):
@@ -65,6 +158,16 @@ class ContractViolationError(AssertionError):
         )
 
 
+_UNBOXABLE_BUG_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    ContractViolationError,
+    AssertionError,
+    AttributeError,
+    NameError,
+    SyntaxError,
+    RecursionError,
+)
+
+
 @dataclass
 class RuntimeStats:
     """Aggregate runtime contract verification statistics."""
@@ -74,7 +177,11 @@ class RuntimeStats:
     requires_checked: int = 0
     ensures_checked: int = 0
     static_only_skipped: int = 0
+    eval_error_skipped: int = 0
     violations: int = 0
+    violation_messages: list[str] = field(default_factory=list)
+    skip_details: dict[str, int] = field(default_factory=dict)
+    wrapped_function_keys: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +204,11 @@ class CallableContracts:
     verify: bool
     requires: tuple[ContractClause, ...]
     ensures: tuple[ContractClause, ...]
+    assume_pure: bool = False
+    time_unit_us: bool = False
+    first_dec_line: int = 0
+    property_role: Literal["none", "getter", "setter", "deleter"] = "none"
+    spec_names: frozenset[str] = frozenset()
 
     @property
     def uses_result_box(self) -> bool:
@@ -121,6 +233,7 @@ class _CompiledClause:
     clause: ContractClause
     code: types.CodeType | None
     decimal_code: types.CodeType | None
+    compile_error: str | None = None
 
 
 @dataclass(slots=True)
@@ -137,6 +250,12 @@ class _SessionState:
     active: bool = False
     stats: RuntimeStats | None = None
     strict_requires: bool = False
+    include_assume_pure: bool = False
+    report_skips: bool = False
+    min_coverage: int = 0
+    swallowed_violations: bool = False
+    min_coverage_failed: bool = False
+    xdist_workers_merged: int = 0
     finder: Any = None
     test_tokens: dict[int, Token[bool]] = field(default_factory=dict)
 
@@ -482,16 +601,69 @@ def _is_wrapped(obj: Any) -> bool:
         return False
 
 
+def _timedelta_to_scaled_decimal(td: timedelta, *, time_unit_us: bool) -> Decimal:
+    if time_unit_us:
+        return Decimal(td // timedelta(microseconds=1))
+    if td.microseconds == 0:
+        return Decimal(td.days * 86400 + td.seconds)
+    return Decimal(td // timedelta(microseconds=1)) / Decimal(1_000_000)
+
+
 def _leesh_as_real(val: Any) -> float:
+    if isinstance(val, timedelta):
+        return val.total_seconds()
+    return float(val)
+
+
+def _leesh_as_real_us(val: Any) -> float:
+    if isinstance(val, timedelta):
+        return float(val // timedelta(microseconds=1))
     return float(val)
 
 
 def _leesh_as_real_decimal(val: Any) -> Decimal:
+    if isinstance(val, timedelta):
+        return _timedelta_to_scaled_decimal(val, time_unit_us=False)
     if isinstance(val, Decimal):
         return val
     if isinstance(val, float):
         return Decimal(repr(val))
     return Decimal(val)
+
+
+def _leesh_as_real_decimal_us(val: Any) -> Decimal:
+    if isinstance(val, timedelta):
+        return _timedelta_to_scaled_decimal(val, time_unit_us=True)
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, float):
+        return Decimal(repr(val))
+    return Decimal(val)
+
+
+def _leesh_decimal(*args: Any, **kwargs: Any) -> Decimal:
+    if len(args) == 1 and not kwargs and isinstance(args[0], timedelta):
+        return _timedelta_to_scaled_decimal(args[0], time_unit_us=False)
+    return Decimal(*args, **kwargs)
+
+
+def _leesh_decimal_us(*args: Any, **kwargs: Any) -> Decimal:
+    if len(args) == 1 and not kwargs and isinstance(args[0], timedelta):
+        return _timedelta_to_scaled_decimal(args[0], time_unit_us=True)
+    return Decimal(*args, **kwargs)
+
+
+def _leesh_int(*args: Any, **kwargs: Any) -> int:
+    if len(args) == 1 and not kwargs and isinstance(args[0], timedelta):
+        td = args[0]
+        return td.days * 86400 + td.seconds
+    return int(*args, **kwargs)
+
+
+def _leesh_int_us(*args: Any, **kwargs: Any) -> int:
+    if len(args) == 1 and not kwargs and isinstance(args[0], timedelta):
+        return args[0] // timedelta(microseconds=1)
+    return int(*args, **kwargs)
 
 
 def _leesh_keys(val: Any) -> Any:
@@ -616,23 +788,21 @@ def _is_zero_field_dataclass_type(obj: Any) -> bool:
     return isinstance(obj, type) and is_dataclass(obj) and len(fields(obj)) == 0
 
 
-def _timedelta_equals_int(td: timedelta, n: int) -> bool:
-    if td == timedelta(0):
-        return n == 0
-    if td // timedelta(microseconds=1) == n:
-        return True
-    return td.microseconds == 0 and int(td.total_seconds()) == n
+def _timedelta_equals_int(td: timedelta, n: int, *, time_unit_us: bool = False) -> bool:
+    if time_unit_us:
+        return (td // timedelta(microseconds=1)) == n
+    return td.microseconds == 0 and (td.days * 86400 + td.seconds) == n
 
 
-def _leesh_eq(lhs: Any, rhs: Any) -> bool:
+def _leesh_eq(lhs: Any, rhs: Any, *, time_unit_us: bool = False) -> bool:
     if _is_zero_field_dataclass_type(rhs) and isinstance(lhs, rhs):
         return True
     if _is_zero_field_dataclass_type(lhs) and isinstance(rhs, lhs):
         return True
     if isinstance(lhs, timedelta) and isinstance(rhs, int) and not isinstance(rhs, bool):
-        return _timedelta_equals_int(lhs, rhs)
+        return _timedelta_equals_int(lhs, rhs, time_unit_us=time_unit_us)
     if isinstance(rhs, timedelta) and isinstance(lhs, int) and not isinstance(lhs, bool):
-        return _timedelta_equals_int(rhs, lhs)
+        return _timedelta_equals_int(rhs, lhs, time_unit_us=time_unit_us)
     # In Dafny `{}` is the empty set, while Python parses `{}` as an empty dict.
     if isinstance(lhs, (set, frozenset)) and isinstance(rhs, dict) and not rhs:
         return len(lhs) == 0
@@ -642,25 +812,23 @@ def _leesh_eq(lhs: Any, rhs: Any) -> bool:
     if isinstance(lhs, (tuple, list)) and isinstance(rhs, (tuple, list)):
         if len(lhs) != len(rhs):
             return False
-        return all(_leesh_eq(a, b) for a, b in zip(lhs, rhs, strict=True))
+        return all(
+            _leesh_eq(a, b, time_unit_us=time_unit_us) for a, b in zip(lhs, rhs, strict=True)
+        )
     return bool(lhs == rhs)
 
 
-def _leesh_cmp(op: str, lhs: Any, rhs: Any) -> bool:
-    if (
-        isinstance(lhs, timedelta)
-        and isinstance(rhs, int)
-        and not isinstance(rhs, bool)
-        and rhs == 0
-    ):
-        rhs = timedelta(0)
-    elif (
-        isinstance(rhs, timedelta)
-        and isinstance(lhs, int)
-        and not isinstance(lhs, bool)
-        and lhs == 0
-    ):
-        lhs = timedelta(0)
+def _leesh_eq_us(lhs: Any, rhs: Any) -> bool:
+    return _leesh_eq(lhs, rhs, time_unit_us=True)
+
+
+def _leesh_cmp(op: str, lhs: Any, rhs: Any, *, time_unit_us: bool = False) -> bool:
+    if isinstance(lhs, timedelta) and isinstance(rhs, int) and not isinstance(rhs, bool):
+        lhs = lhs // timedelta(microseconds=1)
+        rhs = rhs if time_unit_us else rhs * 1_000_000
+    elif isinstance(rhs, timedelta) and isinstance(lhs, int) and not isinstance(lhs, bool):
+        rhs = rhs // timedelta(microseconds=1)
+        lhs = lhs if time_unit_us else lhs * 1_000_000
     if op == "<":
         return bool(lhs < rhs)
     if op == "<=":
@@ -668,6 +836,68 @@ def _leesh_cmp(op: str, lhs: Any, rhs: Any) -> bool:
     if op == ">":
         return bool(lhs > rhs)
     return bool(lhs >= rhs)
+
+
+def _leesh_cmp_us(op: str, lhs: Any, rhs: Any) -> bool:
+    return _leesh_cmp(op, lhs, rhs, time_unit_us=True)
+
+
+def _snapshot_value(val: Any, seen: dict[int, Any], in_progress: set[int]) -> Any:
+    val_type = type(val)
+    if val_type in (int, float, str, bytes, bool, type(None), Decimal, timedelta, range, frozenset):
+        return val
+    obj_id = id(val)
+    if obj_id in seen:
+        return seen[obj_id]
+    if val_type is list:
+        out_list: list[Any] = []
+        seen[obj_id] = out_list
+        for item in val:
+            out_list.append(_snapshot_value(item, seen, in_progress))
+        return out_list
+    if val_type is dict:
+        out_dict: dict[Any, Any] = {}
+        seen[obj_id] = out_dict
+        for k, v in val.items():
+            out_dict[_snapshot_value(k, seen, in_progress)] = _snapshot_value(v, seen, in_progress)
+        return out_dict
+    if val_type is set:
+        out_set: set[Any] = set()
+        seen[obj_id] = out_set
+        for item in val:
+            out_set.add(_snapshot_value(item, seen, in_progress))
+        return out_set
+    if val_type is bytearray:
+        out_ba = bytearray(val)
+        seen[obj_id] = out_ba
+        return out_ba
+    if val_type is tuple:
+        if obj_id in in_progress:
+            return val
+        in_progress.add(obj_id)
+        try:
+            copied_items = [_snapshot_value(item, seen, in_progress) for item in val]
+        finally:
+            in_progress.discard(obj_id)
+        if all(new is old for new, old in zip(copied_items, val, strict=True)):
+            return val
+        out_tuple = tuple(copied_items)
+        seen[obj_id] = out_tuple
+        return out_tuple
+    if isinstance(val, (list, dict, set, bytearray)):
+        try:
+            copied = copy.deepcopy(val)
+        except (TypeError, copy.Error, AttributeError, RecursionError, ValueError):
+            return val
+        seen[obj_id] = copied
+        return copied
+    return val
+
+
+def _snapshot_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    seen: dict[int, Any] = {}
+    in_progress: set[int] = set()
+    return {name: _snapshot_value(val, seen, in_progress) for name, val in arguments.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -814,21 +1044,107 @@ def _collect_ast_functions(
     return found
 
 
-def extract_module_contracts(
-    source: str, filename: str = "<string>"
-) -> dict[str, CallableContracts]:
-    """Extract #@ requires / #@ ensures contracts keyed by callable qualname."""
+def _is_non_integer_float_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _is_non_integer_float_expr(node.operand)
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, float)
+        and not node.value.is_integer()
+    )
+
+
+def _detect_module_time_unit_us(tree: ast.AST) -> bool:
+    """Detect whether a module uses microsecond time scaling (mirroring Rust TIME_SCALE)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "microseconds":
+            return True
+        if isinstance(node, ast.Call):
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if callee == "timedelta":
+                if len(node.args) >= 3:
+                    return True
+                for kw in node.keywords:
+                    if kw.arg in ("microseconds", "milliseconds"):
+                        return True
+                    if _is_non_integer_float_expr(kw.value):
+                        return True
+                if any(_is_non_integer_float_expr(arg) for arg in node.args):
+                    return True
+            elif callee == "time":
+                if len(node.args) >= 4:
+                    return True
+                if any(kw.arg == "microsecond" for kw in node.keywords):
+                    return True
+    return False
+
+
+def _extract_spec_helper_names(directives: Sequence[_RawDirective]) -> frozenset[str]:
+    """Collect helper names declared via #@ spec directives in the same module."""
+    decl_keywords = ("predicate", "function", "lemma", "const")
+    names: set[str] = set()
+    for d in directives:
+        if d.kind != "spec":
+            continue
+        for raw_line in d.text.splitlines():
+            parts = raw_line.strip().split()
+            idx = 0
+            while idx < len(parts) and parts[idx] in ("ghost", "opaque", "static", "twostate"):
+                idx += 1
+            if idx + 1 < len(parts) and parts[idx] in decl_keywords:
+                ident_part = parts[idx + 1]
+                end = 0
+                while end < len(ident_part) and (
+                    ident_part[end].isalnum() or ident_part[end] == "_"
+                ):
+                    end += 1
+                if end > 0:
+                    names.add(ident_part[:end])
+    return frozenset(names)
+
+
+def _detect_property_role(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> Literal["none", "getter", "setter", "deleter"]:
+    for dec in fn_node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id == "property":
+            return "getter"
+        if isinstance(dec, ast.Attribute):
+            if dec.attr == "setter":
+                return "setter"
+            if dec.attr == "deleter":
+                return "deleter"
+            if dec.attr == "getter":
+                return "getter"
+    return "none"
+
+
+def _extract_module_contract_list(
+    source: str,
+    filename: str = "<string>",
+    *,
+    include_assume_pure: bool = False,
+) -> list[CallableContracts]:
+    """Extract #@ requires / #@ ensures contracts preserving distinct getter/setter entries."""
     if "#@" not in source and "# @" not in source:
-        return {}
+        return []
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError:
-        return {}
+        return []
 
     directives = _parse_raw_directives(source)
     if not directives:
-        return {}
+        return []
 
+    time_unit_us = _detect_module_time_unit_us(tree)
+    spec_names = _extract_spec_helper_names(directives)
     lines = source.splitlines()
     consumed: set[int] = {idx for idx, d in enumerate(directives) if d.kind == "spec"}
     funcs = _collect_ast_functions(tree.body)
@@ -837,12 +1153,14 @@ def extract_module_contracts(
         if idx not in consumed:
             by_end_line.setdefault(d.end_line, []).append(idx)
 
-    extracted: list[tuple[str, bool, CallableContracts]] = []
+    extracted: list[tuple[bool, CallableContracts]] = []
 
     for qualname, is_top_level, fn_node in funcs:
         def_line = fn_node.lineno
         first_dec_line = fn_node.decorator_list[0].lineno if fn_node.decorator_list else def_line
+        property_role = _detect_property_role(fn_node)
         verify = False
+        assume_pure = False
         req_clauses: list[ContractClause] = []
         ens_clauses: list[ContractClause] = []
 
@@ -876,6 +1194,8 @@ def extract_module_contracts(
             consumed.add(idx)
             if d.kind == "verify":
                 verify = True
+            elif d.kind == "assume_pure":
+                assume_pure = True
             elif d.kind == "requires":
                 req_clauses.append(
                     ContractClause(
@@ -915,6 +1235,8 @@ def extract_module_contracts(
                 consumed.add(idx)
                 if d.kind == "verify":
                     verify = True
+                elif d.kind == "assume_pure":
+                    assume_pure = True
                 elif d.kind == "requires":
                     req_clauses.append(
                         ContractClause(
@@ -934,10 +1256,9 @@ def extract_module_contracts(
                         )
                     )
 
-        if verify or req_clauses or ens_clauses:
+        if verify or assume_pure or req_clauses or ens_clauses:
             extracted.append(
                 (
-                    qualname,
                     is_top_level,
                     CallableContracts(
                         qualname=qualname,
@@ -946,19 +1267,41 @@ def extract_module_contracts(
                         verify=verify,
                         requires=tuple(req_clauses),
                         ensures=tuple(ens_clauses),
+                        assume_pure=assume_pure,
+                        time_unit_us=time_unit_us,
+                        first_dec_line=first_dec_line,
+                        property_role=property_role,
+                        spec_names=spec_names,
                     ),
                 )
             )
 
-    has_any_verify = any(c.verify for _, _, c in extracted)
-    result: dict[str, CallableContracts] = {}
-    for qualname, is_top_level, contract in extracted:
-        if has_any_verify:
-            if contract.verify:
-                result[qualname] = contract
-        elif is_top_level and (contract.requires or contract.ensures):
-            result[qualname] = contract
-    return result
+    has_any_verify = any(c.verify for _, c in extracted)
+    selected: list[CallableContracts] = []
+    for is_top_level, contract in extracted:
+        if contract.verify:
+            selected.append(contract)
+        elif contract.assume_pure:
+            if include_assume_pure and contract.ensures:
+                selected.append(contract)
+        elif not has_any_verify and is_top_level and (contract.requires or contract.ensures):
+            selected.append(contract)
+    return selected
+
+
+def extract_module_contracts(
+    source: str,
+    filename: str = "<string>",
+    *,
+    include_assume_pure: bool = False,
+) -> dict[str, CallableContracts]:
+    """Extract #@ requires / #@ ensures contracts keyed by callable qualname."""
+    contracts = _extract_module_contract_list(
+        source,
+        filename=filename,
+        include_assume_pure=include_assume_pure,
+    )
+    return {contract.qualname: contract for contract in contracts}
 
 
 # ---------------------------------------------------------------------------
@@ -1017,12 +1360,6 @@ def _tokenize_contract(clause: str) -> list[_Tok] | None:
         ch = clause[i]
         if ch.isspace():
             i += 1
-            continue
-
-        # Dafny line comment `// ...`
-        if ch == "/" and i + 1 < n and clause[i + 1] == "/":
-            while i < n and clause[i] != "\n":
-                i += 1
             continue
 
         # String literal (optional single-char prefix r/b/u/f)
@@ -1525,6 +1862,8 @@ class _ContractParser:
                 args, has_special, is_gen = self._parse_call_args()
                 if expr == "implies" and not is_gen and not has_special and len(args) == 2:
                     expr = f"((not ({args[0]})) or ({args[1]}))"
+                elif expr == "PyFloorDiv" and not is_gen and not has_special and len(args) == 2:
+                    expr = f"(({args[0]}) // ({args[1]}))"
                 else:
                     expr = f"{expr}({', '.join(args)})"
                 continue
@@ -1796,6 +2135,8 @@ _DIRECT_CALL_NAMES = frozenset(
         "_leesh_attr_value",
         "_leesh_opt_value_attr",
         "_leesh_as_real",
+        "_leesh_decimal",
+        "_leesh_int",
         "_leesh_keys",
         "_leesh_getattr",
         "_leesh_eq",
@@ -1824,6 +2165,15 @@ class _OptContext:
     return_is_optional: bool = False
 
 
+def _dafny_param_aliases(param_name: str) -> tuple[str, ...]:
+    aliases: list[str] = []
+    if param_name.startswith("_"):
+        aliases.append(f"py{param_name}")
+    elif param_name in _DAFNY_RESERVED_WORDS:
+        aliases.append(f"{param_name}_")
+    return tuple(aliases)
+
+
 def _extract_opt_context(
     fn: Callable[..., Any],
     sig: inspect.Signature | None,
@@ -1841,16 +2191,17 @@ def _extract_opt_context(
     for param_name, ann in anns.items():
         if param_name == "return":
             continue
+        names_for_param = (param_name, *_dafny_param_aliases(param_name))
         opt = _is_optional_annotation(ann, module_globals)
         if opt is True:
-            optional_names.add(param_name)
+            optional_names.update(names_for_param)
         elif opt is False:
-            non_optional_names.add(param_name)
+            non_optional_names.update(names_for_param)
         elem_opt = _is_container_elem_optional(ann, module_globals)
         if elem_opt is True:
-            optional_elem_names.add(param_name)
+            optional_elem_names.update(names_for_param)
         elif elem_opt is False:
-            non_optional_elem_names.add(param_name)
+            non_optional_elem_names.update(names_for_param)
 
     if method_kind in ("method", "classmethod") and sig is not None:
         params = list(sig.parameters.keys())
@@ -1865,6 +2216,10 @@ def _extract_opt_context(
         ret_opt = _is_optional_annotation(ret_ann, module_globals)
         return_is_optional = ret_opt is True
         if not uses_result_box:
+            optional_names.discard("result")
+            non_optional_names.discard("result")
+            optional_elem_names.discard("result")
+            non_optional_elem_names.discard("result")
             if ret_opt is True:
                 optional_names.add("result")
             elif ret_opt is False:
@@ -2088,8 +2443,21 @@ def _rewrite_runtime_node(node: ast.AST, ctx: _OptContext | None = None) -> ast.
         )
 
     if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Name) and node.func.id in _DIRECT_CALL_NAMES:
-            return node
+        if isinstance(node.func, ast.Name):
+            if node.func.id == "Decimal":
+                return ast.Call(
+                    func=ast.Name(id="_leesh_decimal", ctx=ast.Load()),
+                    args=node.args,
+                    keywords=node.keywords,
+                )
+            if node.func.id == "int":
+                return ast.Call(
+                    func=ast.Name(id="_leesh_int", ctx=ast.Load()),
+                    args=node.args,
+                    keywords=node.keywords,
+                )
+            if node.func.id in _DIRECT_CALL_NAMES:
+                return node
         return ast.Call(
             func=ast.Name(id="_leesh_call", ctx=ast.Load()),
             args=[node.func, *node.args],
@@ -2155,8 +2523,15 @@ def _compile_clauses(
             _decimalize_ast(dec_tree)
             ast.fix_missing_locations(dec_tree)
             decimal_code = compile(dec_tree, f"{file_path}:{clause.line}", "eval")
-        except (SyntaxError, ValueError):
-            compiled.append(_CompiledClause(clause=clause, code=None, decimal_code=None))
+        except (SyntaxError, ValueError) as exc:
+            compiled.append(
+                _CompiledClause(
+                    clause=clause,
+                    code=None,
+                    decimal_code=None,
+                    compile_error=f"{type(exc).__name__}: {exc}",
+                )
+            )
             continue
         compiled.append(_CompiledClause(clause=clause, code=code, decimal_code=decimal_code))
     return tuple(compiled)
@@ -2193,18 +2568,121 @@ def _format_details(
     return ", ".join(parts)
 
 
+def _bind_dafny_param_aliases(env: dict[str, Any], arguments: dict[str, Any]) -> None:
+    """Bind Dafny-renamed parameter names (e.g. result_, old_, py_foo) to pre-call values."""
+    for name, val in arguments.items():
+        env[name] = val
+        for alias in _dafny_param_aliases(name):
+            if alias not in arguments:
+                env[alias] = val
+
+
+def _is_called_in_expr(name: str, text: str) -> bool:
+    name_len = len(name)
+    text_len = len(text)
+    start = 0
+    while True:
+        idx = text.find(name, start)
+        if idx < 0:
+            return False
+        before_ok = idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == "_")
+        after = idx + name_len
+        after_ident_ok = after >= text_len or not (text[after].isalnum() or text[after] == "_")
+        if before_ok and after_ident_ok:
+            cursor = after
+            while cursor < text_len and text[cursor].isspace():
+                cursor += 1
+            if cursor < text_len and text[cursor] == "(":
+                return True
+        start = idx + 1
+
+
+def _is_sidecar_helper_name(
+    missing_name: str | None,
+    clause_raw: str,
+    spec_names: frozenset[str],
+) -> bool:
+    if not missing_name:
+        return False
+    if missing_name in spec_names:
+        return True
+    return missing_name[0].isupper() and _is_called_in_expr(missing_name, clause_raw)
+
+
+def _record_skip(
+    stats: RuntimeStats,
+    *,
+    category: Literal["static-only", "eval-error"],
+    contract: CallableContracts,
+    clause: ContractClause,
+    reason: str,
+) -> None:
+    if category == "static-only":
+        stats.static_only_skipped += 1
+    else:
+        stats.eval_error_skipped += 1
+    compact_raw = " ".join(clause.raw.split())
+    key = (
+        f"[{category}] {contract.file_path}:{clause.line} "
+        f"({contract.qualname}): {compact_raw} — {reason}"
+    )
+    stats.skip_details[key] = stats.skip_details.get(key, 0) + 1
+
+
+def _record_name_error_skip(
+    stats: RuntimeStats,
+    *,
+    exc: NameError,
+    contract: CallableContracts,
+    clause: ContractClause,
+) -> None:
+    missing_name = exc.name
+    if _is_sidecar_helper_name(missing_name, clause.raw, contract.spec_names):
+        _record_skip(
+            stats,
+            category="static-only",
+            contract=contract,
+            clause=clause,
+            reason=f"sidecar helper {missing_name!r}",
+        )
+    else:
+        _record_skip(
+            stats,
+            category="eval-error",
+            contract=contract,
+            clause=clause,
+            reason=f"NameError: {exc}",
+        )
+
+
 def _eval_compiled_clause(
     item: _CompiledClause,
     *,
+    contract: CallableContracts,
     module_globals: dict[str, Any],
     arguments: dict[str, Any],
     has_result: bool,
     result_value: Any,
     stats: RuntimeStats,
 ) -> bool | None:
-    """Evaluate a compiled clause; return None if static-only / NameError."""
+    """Evaluate a compiled clause; return None if static-only / eval-error skipped."""
     if item.code is None or item.decimal_code is None:
-        stats.static_only_skipped += 1
+        if item.compile_error is not None:
+            _record_skip(
+                stats,
+                category="eval-error",
+                contract=contract,
+                clause=item.clause,
+                reason=f"compile error: {item.compile_error}",
+            )
+        else:
+            _record_skip(
+                stats,
+                category="static-only",
+                contract=contract,
+                clause=item.clause,
+                reason="static-only Dafny construct",
+            )
         return None
 
     check_vals = list(arguments.values())
@@ -2212,10 +2690,11 @@ def _eval_compiled_clause(
         check_vals.append(result_value)
     has_dec, has_flt = _has_decimal_or_float(check_vals)
     prefer_decimal = has_dec and not has_flt
+    time_unit_us = contract.time_unit_us
 
     env: dict[str, Any] = {"Decimal": Decimal}
     env.update(module_globals)
-    env.update(arguments)
+    _bind_dafny_param_aliases(env, arguments)
     if has_result:
         env["result"] = result_value
     env["_leesh_globals"] = module_globals
@@ -2227,38 +2706,61 @@ def _eval_compiled_clause(
     env["_leesh_unwrap_option"] = _leesh_unwrap_option
     env["_leesh_attr_value"] = _leesh_attr_value
     env["_leesh_opt_value_attr"] = _leesh_opt_value_attr
-    env["_leesh_as_real"] = _leesh_as_real_decimal if prefer_decimal else _leesh_as_real
+    if prefer_decimal:
+        env["_leesh_as_real"] = (
+            _leesh_as_real_decimal_us if time_unit_us else _leesh_as_real_decimal
+        )
+    else:
+        env["_leesh_as_real"] = _leesh_as_real_us if time_unit_us else _leesh_as_real
+    env["_leesh_decimal"] = _leesh_decimal_us if time_unit_us else _leesh_decimal
+    env["_leesh_int"] = _leesh_int_us if time_unit_us else _leesh_int
     env["_leesh_keys"] = _leesh_keys
     env["_leesh_getattr"] = _leesh_getattr
     env["_leesh_call"] = _leesh_call
-    env["_leesh_eq"] = _leesh_eq
-    env["_leesh_cmp"] = _leesh_cmp
+    env["_leesh_eq"] = _leesh_eq_us if time_unit_us else _leesh_eq
+    env["_leesh_cmp"] = _leesh_cmp_us if time_unit_us else _leesh_cmp
 
     code = item.decimal_code if prefer_decimal else item.code
     eval_token = _IN_CONTRACT_EVAL.set(True)
     try:
         try:
             outcome = eval(code, env)
-        except NameError:
-            stats.static_only_skipped += 1
+        except NameError as exc:
+            _record_name_error_skip(stats, exc=exc, contract=contract, clause=item.clause)
             return None
         except TypeError as exc:
             msg = str(exc)
             if not prefer_decimal and "Decimal" in msg and "float" in msg:
-                env["_leesh_as_real"] = _leesh_as_real_decimal
+                env["_leesh_as_real"] = (
+                    _leesh_as_real_decimal_us if time_unit_us else _leesh_as_real_decimal
+                )
                 try:
                     outcome = eval(item.decimal_code, env)
-                except NameError:
-                    stats.static_only_skipped += 1
+                except NameError as dec_name_exc:
+                    _record_name_error_skip(
+                        stats, exc=dec_name_exc, contract=contract, clause=item.clause
+                    )
                     return None
                 except TypeError as dec_exc:
                     dec_msg = str(dec_exc)
                     if "datetime." in dec_msg and ("'int'" in dec_msg or "'float'" in dec_msg):
-                        stats.static_only_skipped += 1
+                        _record_skip(
+                            stats,
+                            category="eval-error",
+                            contract=contract,
+                            clause=item.clause,
+                            reason=f"TypeError: {dec_exc}",
+                        )
                         return None
                     raise
             elif "datetime." in msg and ("'int'" in msg or "'float'" in msg):
-                stats.static_only_skipped += 1
+                _record_skip(
+                    stats,
+                    category="eval-error",
+                    contract=contract,
+                    clause=item.clause,
+                    reason=f"TypeError: {exc}",
+                )
                 return None
             else:
                 raise
@@ -2275,6 +2777,52 @@ def _eval_compiled_clause(
 # ---------------------------------------------------------------------------
 # Callable and module wrapping
 # ---------------------------------------------------------------------------
+
+
+def _excluded_err_exception_types(contract: CallableContracts) -> tuple[type[BaseException], ...]:
+    """Return exception types that must NOT be boxed as Result.Err for this callable."""
+    contract_text = " ".join(c.raw for c in contract.ensures)
+    return tuple(
+        exc_type
+        for exc_type in _UNBOXABLE_BUG_EXCEPTIONS
+        if exc_type is ContractViolationError or exc_type.__name__ not in contract_text
+    )
+
+
+def _is_boxable_err_exception(
+    exc: BaseException,
+    excluded: tuple[type[BaseException], ...],
+) -> bool:
+    return isinstance(exc, Exception) and not isinstance(exc, excluded)
+
+
+def _record_violation(stats: RuntimeStats, err: ContractViolationError) -> None:
+    stats.violations += 1
+    stats.violation_messages.append(str(err))
+
+
+def _record_wrapped_function(stats: RuntimeStats, contract: CallableContracts) -> None:
+    stats.functions_wrapped += 1
+    stats.wrapped_function_keys.add(f"{contract.file_path}:{contract.qualname}:{contract.def_line}")
+
+
+def _func_def_line(fn: Callable[..., Any] | None) -> int | None:
+    if fn is None:
+        return None
+    unwrapped = inspect.unwrap(fn)
+    try:
+        code = unwrapped.__code__
+    except AttributeError:
+        return None
+    return int(code.co_firstlineno)
+
+
+def _matches_func_lines(fn: Callable[..., Any] | None, contract: CallableContracts) -> bool:
+    lineno = _func_def_line(fn)
+    if lineno is None:
+        return False
+    lo = contract.first_dec_line if contract.first_dec_line > 0 else contract.def_line
+    return lo <= lineno <= contract.def_line
 
 
 def wrap_callable_contracts(
@@ -2311,6 +2859,7 @@ def _wrap_callable_contracts(
     active_stats = stats if stats is not None else get_runtime_stats()
     uses_result_box = contract.uses_result_box
     has_err_ensures = contract.has_err_ensures
+    excluded_err_types = _excluded_err_exception_types(contract) if uses_result_box else ()
 
     try:
         sig = inspect.signature(fn)
@@ -2342,6 +2891,7 @@ def _wrap_callable_contracts(
         for item in compiled_req:
             ok = _eval_compiled_clause(
                 item,
+                contract=contract,
                 module_globals=module_globals,
                 arguments=arguments,
                 has_result=False,
@@ -2353,8 +2903,7 @@ def _wrap_callable_contracts(
                     return False
                 if not strict_requires and has_err_ensures:
                     return True
-                active_stats.violations += 1
-                raise ContractViolationError(
+                err = ContractViolationError(
                     kind="requires",
                     callable_name=contract.qualname,
                     file_path=contract.file_path,
@@ -2362,12 +2911,15 @@ def _wrap_callable_contracts(
                     clause=item.clause.raw,
                     details=_format_details(arguments),
                 )
+                _record_violation(active_stats, err)
+                raise err
         return True
 
     def _check_ensures(arguments: dict[str, Any], result_obj: Any) -> None:
         for item in compiled_ens:
             ok = _eval_compiled_clause(
                 item,
+                contract=contract,
                 module_globals=module_globals,
                 arguments=arguments,
                 has_result=True,
@@ -2375,8 +2927,7 @@ def _wrap_callable_contracts(
                 stats=active_stats,
             )
             if ok is False:
-                active_stats.violations += 1
-                raise ContractViolationError(
+                err = ContractViolationError(
                     kind="ensures",
                     callable_name=contract.qualname,
                     file_path=contract.file_path,
@@ -2384,6 +2935,8 @@ def _wrap_callable_contracts(
                     clause=item.clause.raw,
                     details=_format_details(arguments, result_obj, has_result=True),
                 )
+                _record_violation(active_stats, err)
+                raise err
 
     if inspect.iscoroutinefunction(fn):
 
@@ -2396,19 +2949,26 @@ def _wrap_callable_contracts(
                 return await fn(*args, **kwargs)
             active_stats.calls_checked += 1
             preconditions_ok = _check_requires(arguments)
+            ensures_arguments = (
+                _snapshot_arguments(arguments) if preconditions_ok and compiled_ens else arguments
+            )
             try:
                 raw_result = await fn(*args, **kwargs)
             except ContractViolationError:
                 raise
             except BaseException as exc:
-                if preconditions_ok and uses_result_box:
-                    _check_ensures(arguments, _ResultBox(is_ok=False, error=exc))
+                if (
+                    preconditions_ok
+                    and uses_result_box
+                    and _is_boxable_err_exception(exc, excluded_err_types)
+                ):
+                    _check_ensures(ensures_arguments, _ResultBox(is_ok=False, error=exc))
                 raise
             if preconditions_ok and compiled_ens:
                 result_obj = (
                     _ResultBox(is_ok=True, value=raw_result) if uses_result_box else raw_result
                 )
-                _check_ensures(arguments, result_obj)
+                _check_ensures(ensures_arguments, result_obj)
             return raw_result
 
         wrapped: Callable[..., Any] = _async_wrapper
@@ -2423,19 +2983,26 @@ def _wrap_callable_contracts(
                 return fn(*args, **kwargs)
             active_stats.calls_checked += 1
             preconditions_ok = _check_requires(arguments)
+            ensures_arguments = (
+                _snapshot_arguments(arguments) if preconditions_ok and compiled_ens else arguments
+            )
             try:
                 raw_result = fn(*args, **kwargs)
             except ContractViolationError:
                 raise
             except BaseException as exc:
-                if preconditions_ok and uses_result_box:
-                    _check_ensures(arguments, _ResultBox(is_ok=False, error=exc))
+                if (
+                    preconditions_ok
+                    and uses_result_box
+                    and _is_boxable_err_exception(exc, excluded_err_types)
+                ):
+                    _check_ensures(ensures_arguments, _ResultBox(is_ok=False, error=exc))
                 raise
             if preconditions_ok and compiled_ens:
                 result_obj = (
                     _ResultBox(is_ok=True, value=raw_result) if uses_result_box else raw_result
                 )
-                _check_ensures(arguments, result_obj)
+                _check_ensures(ensures_arguments, result_obj)
             return raw_result
 
         wrapped = _sync_wrapper
@@ -2450,6 +3017,7 @@ def wrap_module_contracts(
     *,
     stats: RuntimeStats | None = None,
     strict_requires: bool = False,
+    include_assume_pure: bool = False,
     source: str | None = None,
 ) -> int:
     """Wrap all verified callables in `module` with runtime contract checks.
@@ -2465,7 +3033,11 @@ def wrap_module_contracts(
         except OSError:
             return 0
 
-    contracts = extract_module_contracts(source, str(filename))
+    contracts = _extract_module_contract_list(
+        source,
+        str(filename),
+        include_assume_pure=include_assume_pure,
+    )
     if not contracts:
         return 0
 
@@ -2473,7 +3045,8 @@ def wrap_module_contracts(
     module_globals = module.__dict__
     newly_wrapped = 0
 
-    for qualname, contract in contracts.items():
+    for contract in contracts:
+        qualname = contract.qualname
         if not contract.requires and not contract.ensures:
             continue
         if "." not in qualname:
@@ -2489,7 +3062,7 @@ def wrap_module_contracts(
                     strict_requires=strict_requires,
                 )
                 setattr(module, qualname, wrapped)
-                active_stats.functions_wrapped += 1
+                _record_wrapped_function(active_stats, contract)
                 newly_wrapped += 1
             continue
 
@@ -2520,7 +3093,7 @@ def wrap_module_contracts(
                 method_kind="classmethod",
             )
             setattr(owner, attr_name, classmethod(wrapped))
-            active_stats.functions_wrapped += 1
+            _record_wrapped_function(active_stats, contract)
             newly_wrapped += 1
         elif isinstance(raw, staticmethod):
             orig = raw.__func__
@@ -2535,23 +3108,68 @@ def wrap_module_contracts(
                 method_kind="staticmethod",
             )
             setattr(owner, attr_name, staticmethod(wrapped))
-            active_stats.functions_wrapped += 1
+            _record_wrapped_function(active_stats, contract)
             newly_wrapped += 1
         elif isinstance(raw, property):
-            fget = raw.fget
-            if fget is None or _is_wrapped(fget):
-                continue
-            wrapped = _wrap_callable_contracts(
-                fget,
-                contract,
-                module_globals,
-                stats=active_stats,
-                strict_requires=strict_requires,
-                method_kind="method",
-            )
-            setattr(owner, attr_name, property(wrapped, raw.fset, raw.fdel, raw.__doc__))
-            active_stats.functions_wrapped += 1
-            newly_wrapped += 1
+            target_role: Literal["getter", "setter", "deleter"] | None = None
+            if _matches_func_lines(raw.fset, contract) or (
+                contract.property_role == "setter" and raw.fset is not None
+            ):
+                target_role = "setter"
+            elif _matches_func_lines(raw.fdel, contract) or (
+                contract.property_role == "deleter" and raw.fdel is not None
+            ):
+                target_role = "deleter"
+            elif _matches_func_lines(raw.fget, contract) or (
+                contract.property_role in ("getter", "none") and raw.fget is not None
+            ):
+                target_role = "getter"
+
+            if target_role == "setter":
+                fset = raw.fset
+                if fset is None or _is_wrapped(fset):
+                    continue
+                wrapped = _wrap_callable_contracts(
+                    fset,
+                    contract,
+                    module_globals,
+                    stats=active_stats,
+                    strict_requires=strict_requires,
+                    method_kind="method",
+                )
+                setattr(owner, attr_name, property(raw.fget, wrapped, raw.fdel, raw.__doc__))
+                _record_wrapped_function(active_stats, contract)
+                newly_wrapped += 1
+            elif target_role == "deleter":
+                fdel = raw.fdel
+                if fdel is None or _is_wrapped(fdel):
+                    continue
+                wrapped = _wrap_callable_contracts(
+                    fdel,
+                    contract,
+                    module_globals,
+                    stats=active_stats,
+                    strict_requires=strict_requires,
+                    method_kind="method",
+                )
+                setattr(owner, attr_name, property(raw.fget, raw.fset, wrapped, raw.__doc__))
+                _record_wrapped_function(active_stats, contract)
+                newly_wrapped += 1
+            elif target_role == "getter":
+                fget = raw.fget
+                if fget is None or _is_wrapped(fget):
+                    continue
+                wrapped = _wrap_callable_contracts(
+                    fget,
+                    contract,
+                    module_globals,
+                    stats=active_stats,
+                    strict_requires=strict_requires,
+                    method_kind="method",
+                )
+                setattr(owner, attr_name, property(wrapped, raw.fset, raw.fdel, raw.__doc__))
+                _record_wrapped_function(active_stats, contract)
+                newly_wrapped += 1
         elif callable(raw):
             if _is_wrapped(raw):
                 continue
@@ -2564,7 +3182,7 @@ def wrap_module_contracts(
                 method_kind="method",
             )
             setattr(owner, attr_name, wrapped)
-            active_stats.functions_wrapped += 1
+            _record_wrapped_function(active_stats, contract)
             newly_wrapped += 1
 
     return newly_wrapped
@@ -2594,10 +3212,18 @@ def _file_may_have_contracts(path: Path) -> bool:
 class _VerifyWrappingLoader:
     """Duck-typed importlib loader wrapper that instruments modules post-exec."""
 
-    def __init__(self, inner: Any, *, stats: RuntimeStats, strict_requires: bool) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        stats: RuntimeStats,
+        strict_requires: bool,
+        include_assume_pure: bool = False,
+    ) -> None:
         self._inner = inner
         self._stats = stats
         self._strict_requires = strict_requires
+        self._include_assume_pure = include_assume_pure
 
     def create_module(self, spec: Any) -> Any:
         try:
@@ -2612,6 +3238,7 @@ class _VerifyWrappingLoader:
             module,
             stats=self._stats,
             strict_requires=self._strict_requires,
+            include_assume_pure=self._include_assume_pure,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -2621,10 +3248,18 @@ class _VerifyWrappingLoader:
 class _VerifyMetaPathFinder:
     """Duck-typed sys.meta_path finder wrapping #@ verify modules under root."""
 
-    def __init__(self, root: Path, *, stats: RuntimeStats, strict_requires: bool) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        stats: RuntimeStats,
+        strict_requires: bool,
+        include_assume_pure: bool = False,
+    ) -> None:
         self._root = root
         self._stats = stats
         self._strict_requires = strict_requires
+        self._include_assume_pure = include_assume_pure
         self._in_find: set[str] = set()
         self._self_path = Path(__file__).resolve()
 
@@ -2671,6 +3306,7 @@ class _VerifyMetaPathFinder:
             spec.loader,
             stats=self._stats,
             strict_requires=self._strict_requires,
+            include_assume_pure=self._include_assume_pure,
         )
         spec.loader = loader
         return spec
@@ -2679,6 +3315,66 @@ class _VerifyMetaPathFinder:
 # ---------------------------------------------------------------------------
 # Pytest plugin hooks (zero runtime dependency on pytest)
 # ---------------------------------------------------------------------------
+
+
+def _optional_hook(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Mark a pytest hook as optional without importing pytest/pluggy."""
+    fn.__dict__["pytest_impl"] = {
+        "wrapper": False,
+        "hookwrapper": False,
+        "optionalhook": True,
+        "tryfirst": False,
+        "trylast": False,
+        "specname": None,
+    }
+    return fn
+
+
+def _tests_failed_exitstatus(exitstatus: Any) -> Any:
+    if isinstance(exitstatus, Enum):
+        try:
+            return type(exitstatus)(1)
+        except ValueError:
+            return 1
+    return 1
+
+
+def _serialize_stats(stats: RuntimeStats) -> dict[str, Any]:
+    return {
+        "calls_checked": stats.calls_checked,
+        "functions_wrapped": stats.functions_wrapped,
+        "requires_checked": stats.requires_checked,
+        "ensures_checked": stats.ensures_checked,
+        "static_only_skipped": stats.static_only_skipped,
+        "eval_error_skipped": stats.eval_error_skipped,
+        "violations": stats.violations,
+        "violation_messages": list(stats.violation_messages),
+        "skip_details": dict(stats.skip_details),
+        "wrapped_function_keys": sorted(stats.wrapped_function_keys),
+    }
+
+
+def _merge_stats(target: RuntimeStats, payload: Mapping[str, Any]) -> None:
+    target.calls_checked += int(payload.get("calls_checked", 0))
+    target.requires_checked += int(payload.get("requires_checked", 0))
+    target.ensures_checked += int(payload.get("ensures_checked", 0))
+    target.static_only_skipped += int(payload.get("static_only_skipped", 0))
+    target.eval_error_skipped += int(payload.get("eval_error_skipped", 0))
+    target.violations += int(payload.get("violations", 0))
+    msgs = payload.get("violation_messages")
+    if isinstance(msgs, list):
+        target.violation_messages.extend(str(m) for m in msgs)
+    skips = payload.get("skip_details")
+    if isinstance(skips, Mapping):
+        for key, count in skips.items():
+            key_str = str(key)
+            target.skip_details[key_str] = target.skip_details.get(key_str, 0) + int(count)
+    fn_keys = payload.get("wrapped_function_keys")
+    if isinstance(fn_keys, list) and fn_keys:
+        target.wrapped_function_keys.update(str(k) for k in fn_keys)
+        target.functions_wrapped = max(target.functions_wrapped, len(target.wrapped_function_keys))
+    else:
+        target.functions_wrapped += int(payload.get("functions_wrapped", 0))
 
 
 def pytest_addoption(parser: Any) -> None:
@@ -2702,6 +3398,25 @@ def pytest_addoption(parser: Any) -> None:
         default=False,
         help="Fail on requires violations even for functions with result.Err? ensures clauses.",
     )
+    group.addoption(
+        "--leesh-verify-assume-pure",
+        action="store_true",
+        default=False,
+        help="Also wrap #@ assume_pure functions that declare #@ ensures clauses.",
+    )
+    group.addoption(
+        "--leesh-verify-report-skips",
+        action="store_true",
+        default=False,
+        help="List skipped runtime contract clauses and reasons in the terminal summary.",
+    )
+    group.addoption(
+        "--leesh-verify-min-coverage",
+        action="store",
+        type=int,
+        default=0,
+        help="Fail the pytest session if fewer than N runtime contract calls are checked.",
+    )
 
 
 def pytest_configure(config: Any) -> None:
@@ -2717,13 +3432,28 @@ def pytest_configure(config: Any) -> None:
     opt_root = config.getoption("--leesh-verify-root", default=None)
     root = Path(opt_root).resolve() if opt_root else Path(str(config.rootpath)).resolve()
     strict_requires = bool(config.getoption("--leesh-verify-strict-requires", default=False))
+    include_assume_pure = bool(config.getoption("--leesh-verify-assume-pure", default=False))
+    report_skips = bool(config.getoption("--leesh-verify-report-skips", default=False))
+    raw_min_cov = config.getoption("--leesh-verify-min-coverage", default=0)
+    min_coverage = max(0, int(raw_min_cov)) if raw_min_cov else 0
     stats = RuntimeStats()
 
     _SESSION.active = True
     _SESSION.stats = stats
     _SESSION.strict_requires = strict_requires
+    _SESSION.include_assume_pure = include_assume_pure
+    _SESSION.report_skips = report_skips
+    _SESSION.min_coverage = min_coverage
+    _SESSION.swallowed_violations = False
+    _SESSION.min_coverage_failed = False
+    _SESSION.xdist_workers_merged = 0
 
-    finder = _VerifyMetaPathFinder(root, stats=stats, strict_requires=strict_requires)
+    finder = _VerifyMetaPathFinder(
+        root,
+        stats=stats,
+        strict_requires=strict_requires,
+        include_assume_pure=include_assume_pure,
+    )
     _SESSION.finder = finder
     sys.meta_path.insert(0, finder)
 
@@ -2741,7 +3471,12 @@ def pytest_configure(config: Any) -> None:
         if mod_path == self_path or not _is_within_root(mod_path, root):
             continue
         if _file_may_have_contracts(mod_path):
-            wrap_module_contracts(module, stats=stats, strict_requires=strict_requires)
+            wrap_module_contracts(
+                module,
+                stats=stats,
+                strict_requires=strict_requires,
+                include_assume_pure=include_assume_pure,
+            )
 
 
 def pytest_unconfigure(config: Any) -> None:
@@ -2754,6 +3489,12 @@ def pytest_unconfigure(config: Any) -> None:
         _SESSION.finder = None
     _SESSION.test_tokens.clear()
     _SESSION.active = False
+    _SESSION.include_assume_pure = False
+    _SESSION.report_skips = False
+    _SESSION.min_coverage = 0
+    _SESSION.swallowed_violations = False
+    _SESSION.min_coverage_failed = False
+    _SESSION.xdist_workers_merged = 0
 
 
 def pytest_runtest_setup(item: Any) -> None:
@@ -2771,6 +3512,62 @@ def pytest_runtest_teardown(item: Any) -> None:
         _ALLOW_REQUIRES_VIOLATION.reset(token)
 
 
+@_optional_hook
+def pytest_configure_node(node: Any) -> None:
+    """Propagate --leesh-verify active marker to pytest-xdist workers."""
+    if not _SESSION.active:
+        return
+    try:
+        workerinput = node.workerinput
+    except AttributeError:
+        return
+    if isinstance(workerinput, dict):
+        workerinput["leesh_verify_active"] = True
+
+
+@_optional_hook
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    """Aggregate runtime contract stats reported by each pytest-xdist worker."""
+    del error
+    if _SESSION.stats is None:
+        return
+    try:
+        workeroutput = node.workeroutput
+    except AttributeError:
+        return
+    if not isinstance(workeroutput, Mapping):
+        return
+    payload = workeroutput.get("leesh_verify_stats")
+    if isinstance(payload, Mapping):
+        _merge_stats(_SESSION.stats, payload)
+        _SESSION.xdist_workers_merged += 1
+
+
+def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
+    """Publish worker stats and enforce swallowed-violation / min-coverage gates."""
+    config = session.config
+    if not config.getoption("--leesh-verify", default=False) or _SESSION.stats is None:
+        return
+    stats = _SESSION.stats
+    is_worker = "workerinput" in config.__dict__ or "workeroutput" in config.__dict__
+    if is_worker:
+        workeroutput = config.__dict__.get("workeroutput")
+        if isinstance(workeroutput, dict):
+            workeroutput["leesh_verify_stats"] = _serialize_stats(stats)
+        if stats.violations > 0 and int(exitstatus) == 0:
+            session.exitstatus = _tests_failed_exitstatus(exitstatus)
+        return
+
+    if stats.violations > 0 and int(exitstatus) == 0:
+        _SESSION.swallowed_violations = True
+        session.exitstatus = _tests_failed_exitstatus(exitstatus)
+
+    if _SESSION.min_coverage > 0 and stats.calls_checked < _SESSION.min_coverage:
+        _SESSION.min_coverage_failed = True
+        if int(session.exitstatus) == 0:
+            session.exitstatus = _tests_failed_exitstatus(session.exitstatus)
+
+
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: Any, config: Any) -> None:
     """Print runtime contract checking summary when --leesh-verify is enabled."""
     del exitstatus
@@ -2785,6 +3582,9 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: Any, config: Any)
         numprocesses = None
     if (
         numprocesses
+        and _SESSION.xdist_workers_merged == 0
+        and not _SESSION.min_coverage_failed
+        and not _SESSION.swallowed_violations
         and stats.calls_checked == 0
         and stats.functions_wrapped == 0
         and stats.violations == 0
@@ -2795,6 +3595,26 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: Any, config: Any)
         f"leesh runtime contracts: {stats.calls_checked} call(s) checked across "
         f"{stats.functions_wrapped} function(s) "
         f"({stats.requires_checked} requires, {stats.ensures_checked} ensures; "
-        f"{stats.static_only_skipped} static-only clause(s) skipped; "
+        f"{stats.static_only_skipped} static-only clause(s) skipped, "
+        f"{stats.eval_error_skipped} eval-error skipped; "
         f"{stats.violations} violation(s))"
     )
+    report_skips = _SESSION.report_skips or bool(
+        config.getoption("--leesh-verify-report-skips", default=False)
+    )
+    if report_skips and stats.skip_details:
+        terminalreporter.write_line("leesh skipped clauses:")
+        for desc, count in sorted(stats.skip_details.items()):
+            terminalreporter.write_line(f"  - {desc} ({count}x)")
+    if _SESSION.swallowed_violations:
+        terminalreporter.write_line(
+            f"leesh runtime contracts: FAILURE — {stats.violations} contract violation(s) "
+            "occurred despite passing test exit status (swallowed ContractViolationError):"
+        )
+        for msg in stats.violation_messages:
+            terminalreporter.write_line(f"  - {msg}")
+    if _SESSION.min_coverage_failed:
+        terminalreporter.write_line(
+            f"leesh runtime contracts: FAILURE — minimum coverage not met "
+            f"({stats.calls_checked} call(s) checked < required {_SESSION.min_coverage})"
+        )

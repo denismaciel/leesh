@@ -29,33 +29,139 @@ impl Lowerer {
             return Ok(Type::Dataclass(name));
         }
 
-        if is_enum_class(&class_def) {
+        if let Some(enum_kind) = enum_class_kind(&class_def) {
             let mut members = Vec::new();
             let mut methods = HashMap::new();
-            for (body_idx, stmt) in class_def.body.iter().enumerate() {
-                match stmt {
-                    py::Stmt::Assign(a) if a.targets.len() == 1 => {
-                        if let py::Expr::Name(m) = &a.targets[0] {
-                            let val_str = match a.value.as_ref() {
-                                py::Expr::StringLiteral(s) => s.value.to_str().to_string(),
-                                py::Expr::NumberLiteral(n) => match &n.value {
-                                    py::Number::Int(i) => i.to_string(),
-                                    _ => String::new(),
-                                },
-                                _ => continue,
+            let extract_enum_lit = |val: &py::Expr| -> Option<(String, bool)> {
+                match val {
+                    py::Expr::StringLiteral(s) => Some((s.value.to_str().to_string(), false)),
+                    py::Expr::NumberLiteral(n) => match &n.value {
+                        py::Number::Int(i) => Some((i.to_string(), true)),
+                        _ => None,
+                    },
+                    py::Expr::UnaryOp(u)
+                        if matches!(u.op, py::UnaryOp::USub | py::UnaryOp::UAdd) =>
+                    {
+                        if let py::Expr::NumberLiteral(n) = u.operand.as_ref()
+                            && let py::Number::Int(i) = &n.value
+                        {
+                            let s = if u.op == py::UnaryOp::USub {
+                                format!("-{i}")
+                            } else {
+                                i.to_string()
                             };
-                            members.push((sanitize_ident(m.id.as_str()), val_str));
+                            Some((s, true))
+                        } else {
+                            None
                         }
                     }
-                    py::Stmt::AnnAssign(a) if a.value.is_some() => {
-                        if let py::Expr::Name(m) = a.target.as_ref()
-                            && let Some(val) = a.value.as_deref()
-                            && let py::Expr::StringLiteral(s) = val
-                        {
-                            members.push((
-                                sanitize_ident(m.id.as_str()),
-                                s.value.to_str().to_string(),
+                    _ => None,
+                }
+            };
+            let is_non_member_attr = |mname: &str| {
+                (mname.starts_with("__") && mname.ends_with("__")) || mname == "_ignore_"
+            };
+            for (body_idx, stmt) in class_def.body.iter().enumerate() {
+                match stmt {
+                    py::Stmt::Assign(a) => {
+                        let stmt_line = self
+                            .loader
+                            .get(module)
+                            .line_index
+                            .line_of(a.range().start().to_usize());
+                        if a.targets.len() != 1 {
+                            return Err(self.err_at(
+                                module,
+                                stmt_line,
+                                format!("enum `{name}` has unsupported multi-target assignment"),
                             ));
+                        }
+                        if let py::Expr::Name(m) = &a.targets[0] {
+                            let mname = m.id.as_str();
+                            if is_non_member_attr(mname) {
+                                continue;
+                            }
+                            let Some((val_str, is_int)) = extract_enum_lit(a.value.as_ref()) else {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "enum `{name}` member `{mname}` has unsupported non-literal value"
+                                    ),
+                                ));
+                            };
+                            if enum_kind == EnumKind::Int && !is_int {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "IntEnum `{name}` member `{mname}` must have an integer literal value"
+                                    ),
+                                ));
+                            }
+                            if enum_kind == EnumKind::Str && is_int {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "StrEnum `{name}` member `{mname}` must have a string literal value"
+                                    ),
+                                ));
+                            }
+                            members.push((sanitize_ident(mname), val_str));
+                        } else {
+                            return Err(self.err_at(
+                                module,
+                                stmt_line,
+                                format!("enum `{name}` has unsupported assignment target"),
+                            ));
+                        }
+                    }
+                    py::Stmt::AnnAssign(a) => {
+                        if is_classvar_annotation(&a.annotation) {
+                            continue;
+                        }
+                        let Some(val) = a.value.as_deref() else {
+                            continue;
+                        };
+                        let stmt_line = self
+                            .loader
+                            .get(module)
+                            .line_index
+                            .line_of(a.range().start().to_usize());
+                        if let py::Expr::Name(m) = a.target.as_ref() {
+                            let mname = m.id.as_str();
+                            if is_non_member_attr(mname) {
+                                continue;
+                            }
+                            let Some((val_str, is_int)) = extract_enum_lit(val) else {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "enum `{name}` member `{mname}` has unsupported non-literal value"
+                                    ),
+                                ));
+                            };
+                            if enum_kind == EnumKind::Int && !is_int {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "IntEnum `{name}` member `{mname}` must have an integer literal value"
+                                    ),
+                                ));
+                            }
+                            if enum_kind == EnumKind::Str && is_int {
+                                return Err(self.err_at(
+                                    module,
+                                    stmt_line,
+                                    format!(
+                                        "StrEnum `{name}` member `{mname}` must have a string literal value"
+                                    ),
+                                ));
+                            }
+                            members.push((sanitize_ident(mname), val_str));
                         }
                     }
                     py::Stmt::FunctionDef(f) => {
@@ -85,6 +191,7 @@ impl Lowerer {
             let idx = self.enums.len();
             self.enums.push(EnumDecl {
                 name: name.clone(),
+                kind: enum_kind,
                 members,
                 emit_value_fn: false,
                 emit_parse_fn: false,

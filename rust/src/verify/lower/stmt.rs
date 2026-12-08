@@ -319,6 +319,16 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        if !try_stmt.finalbody.is_empty() {
+            return Err(VerifyError::new(format!(
+                "line {stmt_line}: `try ... finally` is not supported"
+            )));
+        }
+        if !try_stmt.orelse.is_empty() {
+            return Err(VerifyError::new(format!(
+                "line {stmt_line}: `try ... else` is not supported"
+            )));
+        }
         // Support:
         // 1. `try: return UUID(expr) except ValueError: <fallback>`
         // 2. `try: x = UUID(expr) except ValueError: <fallback>` (and `x: UUID = UUID(expr)`)
@@ -792,15 +802,51 @@ impl Lowerer {
                     py::Expr::Name(target_name) => {
                         let target_py = target_name.id.as_str();
                         if target_py == "_" {
-                            let _ = self.lower_expr(module, &assign.value, env, None)?;
-                            return self.lower_stmts(
+                            let (val_expr, val_ty) =
+                                self.lower_expr(module, &assign.value, env, None)?;
+                            // Propagate Result Err even when binding is discarded (`_ = check(...)`).
+                            if let (Type::Result(_, rhs_err), Type::Result(_, fn_err)) =
+                                (&val_ty, ret_ty)
+                                && rhs_err == fn_err
+                            {
+                                let err_var = self.fresh_local_name(env, "err");
+                                let ok_var = self.fresh_local_name(env, "discard");
+                                let body = self.lower_stmts(
+                                    module,
+                                    rest,
+                                    env,
+                                    ret_ty,
+                                    inline_asserts,
+                                    stmt_line,
+                                )?;
+                                return Ok(Expr::Match {
+                                    scrutinee: Box::new(val_expr),
+                                    arms: vec![
+                                        (
+                                            MatchPattern::CtorBind("Err".into(), err_var.clone()),
+                                            Expr::Err(Box::new(Expr::Var(err_var))),
+                                        ),
+                                        (MatchPattern::CtorBind("Ok".into(), ok_var), body),
+                                    ],
+                                });
+                            }
+                            let body = self.lower_stmts(
                                 module,
                                 rest,
                                 env,
                                 ret_ty,
                                 inline_asserts,
                                 stmt_line,
-                            );
+                            )?;
+                            if expr_is_total_trivial(&val_expr) {
+                                return Ok(body);
+                            }
+                            let discard_var = self.fresh_local_name(env, "discard");
+                            return Ok(Expr::Let {
+                                var: discard_var,
+                                val: Box::new(val_expr),
+                                body: Box::new(body),
+                            });
                         }
                         let (val_expr, val_ty) =
                             self.lower_expr(module, &assign.value, env, None)?;
@@ -932,7 +978,17 @@ impl Lowerer {
                 let val_expr = self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
                 let target_py = target_name.id.as_str();
                 if target_py == "_" {
-                    return self.lower_stmts(module, rest, env, ret_ty, inline_asserts, stmt_line);
+                    let body =
+                        self.lower_stmts(module, rest, env, ret_ty, inline_asserts, stmt_line)?;
+                    if expr_is_total_trivial(&val_expr) {
+                        return Ok(body);
+                    }
+                    let discard_var = self.fresh_local_name(env, "discard");
+                    return Ok(Expr::Let {
+                        var: discard_var,
+                        val: Box::new(val_expr),
+                        body: Box::new(body),
+                    });
                 }
                 let dafny_var = self.fresh_local_name(env, &sanitize_ident(target_py));
                 let mut next_env = env.clone();

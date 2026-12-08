@@ -2,7 +2,8 @@
 
 use super::imports::{ImportTarget, ModuleLoader};
 use super::{DataclassMeta, VerifyError};
-use crate::verify::ir::{BinOp, Expr, Param, SourceLoc, Stmt, Type, sanitize_ident};
+use crate::verify::emit_dafny::format_expr_for_spec;
+use crate::verify::ir::{BinOp, EnumKind, Expr, Param, SourceLoc, Stmt, Type, sanitize_ident};
 use ruff_python_ast as py;
 use ruff_text_size::Ranged;
 use std::collections::{HashMap, HashSet};
@@ -62,14 +63,134 @@ pub(super) fn unpack_subscript_tuple(slice: &py::Expr) -> Vec<&py::Expr> {
     }
 }
 
+pub(super) fn enum_class_kind(c: &py::StmtClassDef) -> Option<EnumKind> {
+    let args = c.arguments.as_ref()?;
+    let mut has_plain_enum = false;
+    let mut has_str_base = false;
+    let mut has_int_base = false;
+    for b in &args.args {
+        let base_name = match b {
+            py::Expr::Name(n) => n.id.as_str(),
+            py::Expr::Attribute(a) => a.attr.as_str(),
+            _ => continue,
+        };
+        match base_name {
+            "StrEnum" => return Some(EnumKind::Str),
+            "IntEnum" => return Some(EnumKind::Int),
+            "Enum" => has_plain_enum = true,
+            "str" => has_str_base = true,
+            "int" => has_int_base = true,
+            _ => {}
+        }
+    }
+    if has_plain_enum {
+        if has_str_base {
+            Some(EnumKind::Str)
+        } else if has_int_base {
+            Some(EnumKind::Int)
+        } else {
+            Some(EnumKind::Plain)
+        }
+    } else {
+        None
+    }
+}
+
 pub(super) fn is_enum_class(c: &py::StmtClassDef) -> bool {
-    c.arguments.as_ref().is_some_and(|args| {
-        args.args.iter().any(|b| match b {
-            py::Expr::Name(n) => matches!(n.id.as_str(), "StrEnum" | "Enum" | "IntEnum"),
-            py::Expr::Attribute(a) => matches!(a.attr.as_str(), "StrEnum" | "Enum" | "IntEnum"),
-            _ => false,
-        })
-    })
+    enum_class_kind(c).is_some()
+}
+
+pub(super) fn is_classvar_annotation(ann: &py::Expr) -> bool {
+    match ann {
+        py::Expr::Name(n) => n.id.as_str() == "ClassVar",
+        py::Expr::Attribute(a) => a.attr.as_str() == "ClassVar",
+        py::Expr::Subscript(s) => is_classvar_annotation(&s.value),
+        _ => false,
+    }
+}
+
+/// Whether an IR expression is guaranteed to be total (no preconditions, division,
+/// indexing, or calls) and cheap enough that branch-hoisting is unnecessary.
+pub(super) fn expr_is_total_trivial(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnitLit
+        | Expr::IntLit(_)
+        | Expr::RealLit(_)
+        | Expr::BoolLit(_)
+        | Expr::StrLit(_)
+        | Expr::NoneLit
+        | Expr::Var(_)
+        | Expr::This
+        | Expr::EnumLit { .. }
+        | Expr::DateMax
+        | Expr::UuidNamespace(_) => true,
+        Expr::Some(inner) | Expr::Ok(inner) | Expr::Err(inner) => expr_is_total_trivial(inner),
+        Expr::SeqLit(v) | Expr::SetLit(v) | Expr::TupleLit(v) => {
+            v.iter().all(expr_is_total_trivial)
+        }
+        Expr::MapLit(v) => v
+            .iter()
+            .all(|(k, val)| expr_is_total_trivial(k) && expr_is_total_trivial(val)),
+        _ => false,
+    }
+}
+
+pub(super) enum ZipStrictMode {
+    False,
+    True,
+    Dynamic(Expr),
+}
+
+pub(super) fn build_zip_strict_assert(seq_exprs: &[Expr], mode: ZipStrictMode) -> Option<String> {
+    if seq_exprs.len() < 2 {
+        return None;
+    }
+    let eqs = || {
+        let first = format_expr_for_spec(&seq_exprs[0]);
+        seq_exprs[1..]
+            .iter()
+            .map(|s| format!("|{first}| == |{}|", format_expr_for_spec(s)))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    };
+    match mode {
+        ZipStrictMode::False => None,
+        ZipStrictMode::True => Some(eqs()),
+        ZipStrictMode::Dynamic(cond_e) => {
+            let cond_s = format_expr_for_spec(&cond_e);
+            Some(format!("({cond_s}) ==> ({})", eqs()))
+        }
+    }
+}
+
+pub(super) fn is_zero_int_or_timedelta(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(0) => true,
+        Expr::TimeDeltaCtor {
+            weeks,
+            days,
+            hours,
+            minutes,
+            seconds,
+            milliseconds,
+            microseconds,
+        } => {
+            let parts = [
+                weeks,
+                days,
+                hours,
+                minutes,
+                seconds,
+                milliseconds,
+                microseconds,
+            ];
+            parts.iter().all(|p| match p {
+                None => true,
+                Some(arg) => !arg.is_real && matches!(arg.expr.as_ref(), Expr::IntLit(0)),
+            })
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn is_protocol_class(c: &py::StmtClassDef) -> bool {

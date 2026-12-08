@@ -393,32 +393,60 @@ impl Lowerer {
                 )
                 && call.arguments.args.len() == 2
             {
+                for kw in &call.arguments.keywords {
+                    match kw.arg.as_deref() {
+                        Some("tzinfo") => {}
+                        Some(other) => {
+                            return Err(self.err_at(
+                                module,
+                                line,
+                                format!("unsupported keyword argument `{other}` to `datetime.combine(...)`"),
+                            ));
+                        }
+                        None => {
+                            return Err(self.err_at(
+                                module,
+                                line,
+                                "`**kwargs` in `datetime.combine(...)` is not supported",
+                            ));
+                        }
+                    }
+                }
                 let (d_expr, d_ty) =
                     self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Date))?;
                 let d_expr = self.coerce_expr(d_expr, &d_ty, &Type::Date, line)?;
-                if let Ok((t_expr, Type::Time)) =
+                let t_expr = if let Ok((t_e, Type::Time)) =
                     self.lower_expr(module, &call.arguments.args[1], env, Some(&Type::Time))
                 {
-                    return Ok((
-                        Expr::DateTimeCombine {
-                            date: Box::new(d_expr),
-                            time: Box::new(t_expr),
-                        },
-                        Type::DateTime,
+                    t_e
+                } else if let py::Expr::Call(time_call) = &call.arguments.args[1] {
+                    let is_time_call = match time_call.func.as_ref() {
+                        py::Expr::Name(n) => n.id.as_str() == "time",
+                        py::Expr::Attribute(a) => a.attr.as_str() == "time",
+                        _ => false,
+                    };
+                    if !is_time_call {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "`datetime.combine` second argument must be a `time` value or `time(...)` call",
+                        ));
+                    }
+                    self.lower_time_ctor(module, time_call, env, line)?.0
+                } else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "`datetime.combine` second argument must be a `time` value or `time(...)` call",
                     ));
-                }
-                let sec_of_day =
-                    self.lower_time_call_seconds(module, &call.arguments.args[1], env, line)?;
-                let combined = Expr::BinOp {
-                    op: BinOp::Add,
-                    left: Box::new(Expr::BinOp {
-                        op: BinOp::Mul,
-                        left: Box::new(d_expr),
-                        right: Box::new(Expr::IntLit(86400)),
-                    }),
-                    right: Box::new(sec_of_day),
                 };
-                return Ok((combined, Type::DateTime));
+                return Ok((
+                    Expr::DateTimeCombine {
+                        date: Box::new(d_expr),
+                        time: Box::new(t_expr),
+                    },
+                    Type::DateTime,
+                ));
             }
 
             // `" ".join(value.split())` -> `CollapseWhitespace(value)`,
@@ -942,7 +970,21 @@ impl Lowerer {
                                 Type::Option(v_ty.clone()),
                             ));
                         } else {
-                            return Ok((val_call, (**v_ty).clone()));
+                            let (def_e, def_ty) =
+                                self.lower_expr(module, &call.arguments.args[1], env, Some(v_ty))?;
+                            let def_e = self.coerce_expr(def_e, &def_ty, v_ty, line)?;
+                            if expr_is_total_trivial(&def_e) {
+                                return Ok((val_call, (**v_ty).clone()));
+                            }
+                            let def_tmp = self.fresh_local_name(env, "default_val");
+                            return Ok((
+                                Expr::Let {
+                                    var: def_tmp,
+                                    val: Box::new(def_e),
+                                    body: Box::new(val_call),
+                                },
+                                (**v_ty).clone(),
+                            ));
                         }
                     }
                     let get_e = Expr::MapGet {
@@ -955,11 +997,27 @@ impl Lowerer {
                         let (def_e, def_ty) =
                             self.lower_expr(module, &call.arguments.args[1], env, Some(v_ty))?;
                         let def_e = self.coerce_expr(def_e, &def_ty, v_ty, line)?;
+                        if expr_is_total_trivial(&def_e) {
+                            return Ok((
+                                Expr::OptionOrElse {
+                                    opt: Box::new(get_e),
+                                    fallback: Box::new(def_e),
+                                    empty_str_is_falsy: false,
+                                },
+                                (**v_ty).clone(),
+                            ));
+                        }
+                        // Python evaluates `dict.get(k, default)` eagerly before branching on key membership.
+                        let def_tmp = self.fresh_local_name(env, "default_val");
                         return Ok((
-                            Expr::OptionOrElse {
-                                opt: Box::new(get_e),
-                                fallback: Box::new(def_e),
-                                empty_str_is_falsy: false,
+                            Expr::Let {
+                                var: def_tmp.clone(),
+                                val: Box::new(def_e),
+                                body: Box::new(Expr::OptionOrElse {
+                                    opt: Box::new(get_e),
+                                    fallback: Box::new(Expr::Var(def_tmp)),
+                                    empty_str_is_falsy: false,
+                                }),
                             },
                             (**v_ty).clone(),
                         ));
@@ -1789,6 +1847,8 @@ impl Lowerer {
             {
                 let mut seq_exprs = Vec::with_capacity(call.arguments.args.len());
                 let mut elem_tys = Vec::with_capacity(call.arguments.args.len());
+                let mut let_bindings: Vec<(String, Expr)> = Vec::new();
+                let mut temp_env = env.clone();
                 for (k, arg) in call.arguments.args.iter().enumerate() {
                     let (raw_e, raw_ty) = self.lower_expr(module, arg, env, None)?;
                     let (iter_e, iter_ty) =
@@ -1804,10 +1864,19 @@ impl Lowerer {
                             ),
                         ));
                     };
-                    seq_exprs.push(iter_e);
+                    let bound_e = if is_cheap_scrutinee(&iter_e) {
+                        iter_e
+                    } else {
+                        let tmp = self.fresh_local_name(&temp_env, &format!("zip_seq_{k}"));
+                        temp_env.insert(tmp.clone(), tmp.clone(), Type::Seq(elem_ty.clone()));
+                        let_bindings.push((tmp.clone(), iter_e));
+                        Expr::Var(tmp)
+                    };
+                    seq_exprs.push(bound_e);
                     elem_tys.push(*elem_ty);
                 }
-                let idx_var = self.fresh_index_name(env);
+                let strict_cond = self.lower_zip_strict_cond(module, call, env)?;
+                let idx_var = self.fresh_index_name(&temp_env);
                 let mut len_expr = Expr::Len(Box::new(seq_exprs[0].clone()));
                 for s in &seq_exprs[1..] {
                     len_expr =
@@ -1822,14 +1891,26 @@ impl Lowerer {
                         })
                         .collect(),
                 );
-                return Ok((
-                    Expr::SeqMap {
-                        idx_var,
-                        len: Box::new(len_expr),
-                        body: Box::new(tuple_body),
-                    },
-                    Type::Seq(Box::new(Type::Tuple(elem_tys))),
-                ));
+                let mut res = Expr::SeqMap {
+                    idx_var,
+                    len: Box::new(len_expr),
+                    body: Box::new(tuple_body),
+                };
+                if let Some(strict_assert) = build_zip_strict_assert(&seq_exprs, strict_cond) {
+                    res = Expr::Assert {
+                        expr: strict_assert,
+                        body: Box::new(res),
+                        loc: Some(self.loc_at(module, line)),
+                    };
+                }
+                for (var, val) in let_bindings.into_iter().rev() {
+                    res = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(res),
+                    };
+                }
+                return Ok((res, Type::Seq(Box::new(Type::Tuple(elem_tys)))));
             }
             "enumerate"
                 if (call.arguments.args.len() == 1 || call.arguments.args.len() == 2)
@@ -2176,6 +2257,19 @@ impl Lowerer {
         Ok((acc, Type::Bool))
     }
 
+    pub(super) fn is_python_subtype(&self, sub: &Type, sup: &Type) -> bool {
+        if sub == sup {
+            return true;
+        }
+        match (sub, sup) {
+            (Type::Bool, Type::Int) => true,
+            (Type::DateTime, Type::Date) => true,
+            (Type::Enum(name), Type::Str) => self.is_str_enum(name),
+            (Type::Enum(name), Type::Int) => self.is_int_enum(name),
+            _ => false,
+        }
+    }
+
     pub(super) fn build_isinstance_check(
         &self,
         obj_expr: &Expr,
@@ -2183,19 +2277,33 @@ impl Lowerer {
         target_ty: &Type,
         _line: usize,
     ) -> Result<Expr, VerifyError> {
-        if obj_ty == target_ty {
+        if self.is_python_subtype(obj_ty, target_ty) {
             return Ok(Expr::BoolLit(true));
         }
         match obj_ty {
             Type::Union(union_name) => {
-                if let Some(&uidx) = self.union_indices.get(union_name)
-                    && self.unions[uidx].member_types.contains(target_ty)
-                {
-                    return Ok(Expr::UnionVariantTest {
-                        target: Box::new(obj_expr.clone()),
-                        union_name: union_name.clone(),
-                        ctor_name: target_ty.union_member_name(),
-                    });
+                if let Some(&uidx) = self.union_indices.get(union_name) {
+                    let matching: Vec<Expr> = self.unions[uidx]
+                        .member_types
+                        .iter()
+                        .filter(|m| self.is_python_subtype(m, target_ty))
+                        .map(|m| Expr::UnionVariantTest {
+                            target: Box::new(obj_expr.clone()),
+                            union_name: union_name.clone(),
+                            ctor_name: m.union_member_name(),
+                        })
+                        .collect();
+                    if let Some((first, rest)) = matching.split_first() {
+                        let mut acc = first.clone();
+                        for next in rest {
+                            acc = Expr::BinOp {
+                                op: BinOp::Or,
+                                left: Box::new(acc),
+                                right: Box::new(next.clone()),
+                            };
+                        }
+                        return Ok(acc);
+                    }
                 }
                 Ok(Expr::BoolLit(false))
             }
@@ -2244,37 +2352,47 @@ impl Lowerer {
                 {
                     match obj_ty {
                         Type::Union(union_name) => {
-                            if let Some(&uidx) = self.union_indices.get(&union_name)
-                                && self.unions[uidx].member_types.contains(&target_ty)
-                            {
-                                target_env.narrowed_variant.insert(
-                                    path,
-                                    VariantNarrowing {
-                                        target_expr: obj_expr,
-                                        union_name,
-                                        ctor_name: target_ty.union_member_name(),
-                                        variant_ty: target_ty,
-                                    },
-                                );
-                            }
-                        }
-                        Type::Option(inner) => match inner.as_ref() {
-                            Type::Union(union_name) => {
-                                if let Some(&uidx) = self.union_indices.get(union_name)
-                                    && self.unions[uidx].member_types.contains(&target_ty)
-                                {
+                            if let Some(&uidx) = self.union_indices.get(&union_name) {
+                                let matching: Vec<&Type> = self.unions[uidx]
+                                    .member_types
+                                    .iter()
+                                    .filter(|m| self.is_python_subtype(m, &target_ty))
+                                    .collect();
+                                if matching.len() == 1 && matching[0] == &target_ty {
                                     target_env.narrowed_variant.insert(
                                         path,
                                         VariantNarrowing {
-                                            target_expr: Expr::OptionValue(Box::new(obj_expr)),
-                                            union_name: union_name.clone(),
+                                            target_expr: obj_expr,
+                                            union_name,
                                             ctor_name: target_ty.union_member_name(),
                                             variant_ty: target_ty,
                                         },
                                     );
                                 }
                             }
-                            other if other == &target_ty => {
+                        }
+                        Type::Option(inner) => match inner.as_ref() {
+                            Type::Union(union_name) => {
+                                if let Some(&uidx) = self.union_indices.get(union_name) {
+                                    let matching: Vec<&Type> = self.unions[uidx]
+                                        .member_types
+                                        .iter()
+                                        .filter(|m| self.is_python_subtype(m, &target_ty))
+                                        .collect();
+                                    if matching.len() == 1 && matching[0] == &target_ty {
+                                        target_env.narrowed_variant.insert(
+                                            path,
+                                            VariantNarrowing {
+                                                target_expr: Expr::OptionValue(Box::new(obj_expr)),
+                                                union_name: union_name.clone(),
+                                                ctor_name: target_ty.union_member_name(),
+                                                variant_ty: target_ty,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            other if self.is_python_subtype(other, &target_ty) => {
                                 target_env.narrowed_some.insert(path);
                             }
                             _ => {}
@@ -2543,12 +2661,20 @@ impl Lowerer {
             }
         }
 
-        let scale_add = |acc: Option<Expr>, val: Option<Expr>, factor: i64| -> Option<Expr> {
+        let scale_add = |acc: Option<Expr>,
+                         val: Option<Expr>,
+                         factor: i64|
+         -> Result<Option<Expr>, VerifyError> {
             let Some(v) = val else {
-                return acc;
+                return Ok(acc);
             };
             let term = match (v, factor) {
-                (Expr::IntLit(n), f) => Expr::IntLit(n * f),
+                (Expr::IntLit(n), f) => {
+                    let prod = n.checked_mul(f).ok_or_else(|| {
+                        VerifyError::new(format!("line {line}: `timedelta` literal overflows"))
+                    })?;
+                    Expr::IntLit(prod)
+                }
                 (e, 1) => e,
                 (e, f) => Expr::BinOp {
                     op: BinOp::Mul,
@@ -2556,20 +2682,23 @@ impl Lowerer {
                     right: Box::new(Expr::IntLit(f)),
                 },
             };
-            Some(match acc {
+            Ok(Some(match acc {
                 None => term,
                 Some(Expr::IntLit(a)) if matches!(term, Expr::IntLit(_)) => {
                     let Expr::IntLit(b) = term else {
                         unreachable!()
                     };
-                    Expr::IntLit(a + b)
+                    let sum = a.checked_add(b).ok_or_else(|| {
+                        VerifyError::new(format!("line {line}: `timedelta` literal overflows"))
+                    })?;
+                    Expr::IntLit(sum)
                 }
                 Some(prev) => Expr::BinOp {
                     op: BinOp::Add,
                     left: Box::new(prev),
                     right: Box::new(term),
                 },
-            })
+            }))
         };
 
         let result = match target_ty {
@@ -2580,110 +2709,39 @@ impl Lowerer {
                     )));
                 }
                 let mut acc = None;
-                acc = scale_add(acc, weeks, 7);
-                acc = scale_add(acc, days, 1);
+                acc = scale_add(acc, weeks, 7)?;
+                acc = scale_add(acc, days, 1)?;
                 acc.unwrap_or(Expr::IntLit(0))
             }
-            Type::DateTime => {
-                let mut acc = None;
-                acc = scale_add(acc, weeks, 7 * 86400);
-                acc = scale_add(acc, days, 86400);
-                acc = scale_add(acc, hours, 3600);
-                acc = scale_add(acc, minutes, 60);
-                acc = scale_add(acc, seconds, 1);
-                acc.unwrap_or(Expr::IntLit(0))
-            }
+            // `DateTime` always lowers via `Expr::TimeDeltaCtor` so `time_unit_us` scaling
+            // (seconds vs microseconds) is respected uniformly across the module.
             _ => return Ok(None),
         };
         Ok(Some(result))
     }
 
-    pub(super) fn lower_time_call_seconds(
+    pub(super) fn lower_zip_strict_cond(
         &mut self,
         module: &str,
-        expr: &py::Expr,
+        call: &py::ExprCall,
         env: &LocalEnv,
-        line: usize,
-    ) -> Result<Expr, VerifyError> {
-        let py::Expr::Call(call) = expr else {
-            return Err(VerifyError::new(format!(
-                "line {line}: `datetime.combine` second argument must be a `time(...)` call"
-            )));
-        };
-        let mut hour: Option<Expr> = None;
-        let mut minute: Option<Expr> = None;
-        let mut second: Option<Expr> = None;
-        for (idx, arg) in call.arguments.args.iter().enumerate() {
-            let (e, ty) = self.lower_expr(module, arg, env, Some(&Type::Int))?;
-            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
-            match idx {
-                0 => hour = Some(e),
-                1 => minute = Some(e),
-                2 => second = Some(e),
-                _ => {}
-            }
-        }
+    ) -> Result<ZipStrictMode, VerifyError> {
+        let mut mode = ZipStrictMode::False;
         for kw in &call.arguments.keywords {
-            if let Some(arg_name) = kw.arg.as_ref() {
-                if arg_name.as_str() == "tzinfo" {
-                    continue;
-                }
-                let (e, ty) = self.lower_expr(module, &kw.value, env, Some(&Type::Int))?;
-                let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
-                match arg_name.as_str() {
-                    "hour" => hour = Some(e),
-                    "minute" => minute = Some(e),
-                    "second" => second = Some(e),
-                    _ => {}
-                }
-            }
-        }
-        if let (
-            Some(Expr::IntLit(_)) | None,
-            Some(Expr::IntLit(_)) | None,
-            Some(Expr::IntLit(_)) | None,
-        ) = (&hour, &minute, &second)
-        {
-            let h_val = match hour {
-                Some(Expr::IntLit(v)) => v,
-                _ => 0,
-            };
-            let m_val = match minute {
-                Some(Expr::IntLit(v)) => v,
-                _ => 0,
-            };
-            let s_val = match second {
-                Some(Expr::IntLit(v)) => v,
-                _ => 0,
-            };
-            return Ok(Expr::IntLit(h_val * 3600 + m_val * 60 + s_val));
-        }
-        let mut acc: Option<Expr> = None;
-        let mut push_term = |val: Option<Expr>, factor: i64| {
-            if let Some(v) = val {
-                let term = if factor == 1 {
-                    v
-                } else {
-                    Expr::BinOp {
-                        op: BinOp::Mul,
-                        left: Box::new(v),
-                        right: Box::new(Expr::IntLit(factor)),
+            if kw.arg.as_deref() == Some("strict") {
+                mode = match &kw.value {
+                    py::Expr::BooleanLiteral(b) => {
+                        if b.value {
+                            ZipStrictMode::True
+                        } else {
+                            ZipStrictMode::False
+                        }
                     }
+                    other => ZipStrictMode::Dynamic(self.lower_as_bool(module, other, env)?),
                 };
-                acc = Some(match acc.take() {
-                    None => term,
-                    Some(prev) => Expr::BinOp {
-                        op: BinOp::Add,
-                        left: Box::new(prev),
-                        right: Box::new(term),
-                    },
-                });
             }
-        };
-        push_term(hour, 3600);
-        push_term(minute, 60);
-        push_term(second, 1);
-        Ok(acc.unwrap_or(Expr::IntLit(0)))
+        }
+        Ok(mode)
     }
 
     pub(super) fn lower_filter_none_strs(
@@ -2781,22 +2839,46 @@ impl Lowerer {
             }
         };
 
-        let mut reverse = false;
+        enum SortReverse {
+            Const(bool),
+            Dynamic(Expr),
+        }
+        let mut rev_mode = SortReverse::Const(false);
         let mut key_ast: Option<&py::Expr> = None;
         for kw in &call.arguments.keywords {
             match kw.arg.as_deref() {
-                Some("key") => key_ast = Some(&kw.value),
-                Some("reverse") => {
-                    if let py::Expr::BooleanLiteral(b) = &kw.value {
-                        reverse = b.value;
+                Some("key") => {
+                    if matches!(kw.value, py::Expr::NoneLiteral(_)) {
+                        key_ast = None;
+                    } else {
+                        key_ast = Some(&kw.value);
                     }
                 }
-                _ => {}
+                Some("reverse") => match &kw.value {
+                    py::Expr::BooleanLiteral(b) => rev_mode = SortReverse::Const(b.value),
+                    other => {
+                        let rev_e = self.lower_as_bool(module, other, env)?;
+                        rev_mode = SortReverse::Dynamic(rev_e);
+                    }
+                },
+                Some(other) => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!("unsupported keyword argument `{other}` in `sorted(...)`"),
+                    ));
+                }
+                None => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "`**kwargs` in `sorted(...)` is not supported",
+                    ));
+                }
             }
         }
 
         let helper_name = self.alloc_helper_name("sorted");
-        let xs_name = "xs".to_string();
         let ret_ty = Type::Seq(Box::new(elem_ty.clone()));
         let input_ty = if input_is_set {
             Type::Set(Box::new(elem_ty.clone()))
@@ -2804,76 +2886,162 @@ impl Lowerer {
             ret_ty.clone()
         };
 
+        let mut extra_params: Vec<Param> = Vec::new();
+        let mut extra_args: Vec<Expr> = Vec::new();
+        let mut used_binders: HashSet<String> = HashSet::new();
+        used_binders.insert("result".to_string());
+
+        // Pre-lower ordered lambda key (if any) so we know all captured parameter names
+        // before choosing quantifier / parameter binder names.
+        let mut key_order_info: Option<(String, Expr)> = None;
+        if let Some(key_expr) = key_ast
+            && let py::Expr::Lambda(lam) = key_expr
+            && let Some(params) = lam.parameters.as_deref()
+            && params.args.len() == 1
+        {
+            let param_py = params.args[0].parameter.name.as_str().to_string();
+            let param_dafny = sanitize_ident(&param_py);
+            let primary_ast = match lam.body.as_ref() {
+                py::Expr::Tuple(t) if !t.elts.is_empty() => &t.elts[0],
+                other => other,
+            };
+            let mut key_env = env.clone();
+            key_env.insert(param_py, param_dafny.clone(), elem_ty.clone());
+            if let Ok((k_expr, k_ty)) = self.lower_expr(module, primary_ast, &key_env, None)
+                && matches!(
+                    k_ty,
+                    Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
+                )
+            {
+                let (mut cap_params, cap_args, narrowed_vars, self_param) =
+                    self.collect_helper_captures(&[&k_expr], &param_dafny, env);
+                let mut k_clean = rewrite_captures(&k_expr, &narrowed_vars, self_param.as_deref());
+                collect_binder_names(&k_clean, &mut used_binders);
+                // Avoid any captured parameter colliding with Dafny's named return `result`.
+                if let Some(pos) = cap_params.iter().position(|p| p.name == "result") {
+                    let fresh_res = pick_non_colliding_name_avoiding(
+                        "cap_result",
+                        &cap_params,
+                        &param_dafny,
+                        &used_binders,
+                    );
+                    cap_params[pos].name = fresh_res.clone();
+                    k_clean = subst_expr(&k_clean, "result", &Expr::Var(fresh_res));
+                }
+                extra_params = cap_params;
+                extra_args = cap_args;
+                key_order_info = Some((param_dafny, k_clean));
+            }
+        }
+
+        let key_param_avoid = key_order_info
+            .as_ref()
+            .map(|(p, _)| p.as_str())
+            .unwrap_or("");
+        let xs_name =
+            pick_non_colliding_name_avoiding("xs", &extra_params, key_param_avoid, &used_binders);
+        used_binders.insert(xs_name.clone());
+        let elem_x =
+            pick_non_colliding_name_avoiding("x", &extra_params, key_param_avoid, &used_binders);
+        used_binders.insert(elem_x.clone());
+        let ord_i = pick_non_colliding_name_avoiding(
+            "ord_i",
+            &extra_params,
+            key_param_avoid,
+            &used_binders,
+        );
+        used_binders.insert(ord_i.clone());
+        let ord_j = pick_non_colliding_name_avoiding(
+            "ord_j",
+            &extra_params,
+            key_param_avoid,
+            &used_binders,
+        );
+        used_binders.insert(ord_j.clone());
+
+        let (rev_param_name, static_reverse): (Option<String>, bool) = match rev_mode {
+            SortReverse::Const(b) => (None, b),
+            SortReverse::Dynamic(rev_e) => {
+                let rp = pick_non_colliding_name_avoiding(
+                    "rev",
+                    &extra_params,
+                    key_param_avoid,
+                    &used_binders,
+                );
+                used_binders.insert(rp.clone());
+                extra_params.push(Param {
+                    name: rp.clone(),
+                    py_name: rp.clone(),
+                    ty: Type::Bool,
+                    default: None,
+                });
+                extra_args.push(rev_e);
+                (Some(rp), false)
+            }
+        };
+
         let mut ensures = vec![
             format!("|result| == |{xs_name}|"),
             format!("multiset(result) == multiset({xs_name})"),
-            format!("forall x :: x in result <==> x in {xs_name}"),
+            format!("forall {elem_x} :: {elem_x} in result <==> {elem_x} in {xs_name}"),
         ];
         if input_is_set {
-            ensures.push(
-                "forall i, j :: 0 <= i < j < |result| ==> result[i] != result[j]".to_string(),
-            );
-        }
-        let cmp_op = if reverse { ">=" } else { "<=" };
-
-        let mut extra_params: Vec<Param> = Vec::new();
-        let mut extra_args: Vec<Expr> = Vec::new();
-
-        if let Some(key_expr) = key_ast {
-            // Try to extract primary ordered sort key from `lambda x: ...` or `fn_name`.
-            if let py::Expr::Lambda(lam) = key_expr
-                && let Some(params) = lam.parameters.as_deref()
-                && params.args.len() == 1
-            {
-                let param_py = params.args[0].parameter.name.as_str().to_string();
-                let param_dafny = sanitize_ident(&param_py);
-                let primary_ast = match lam.body.as_ref() {
-                    py::Expr::Tuple(t) if !t.elts.is_empty() => &t.elts[0],
-                    other => other,
-                };
-                let mut key_env = env.clone();
-                key_env.insert(param_py, param_dafny.clone(), elem_ty.clone());
-                if let Ok((k_expr, k_ty)) = self.lower_expr(module, primary_ast, &key_env, None)
-                    && matches!(
-                        k_ty,
-                        Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
-                    )
-                {
-                    let (cap_params, cap_args, narrowed_vars, self_param) =
-                        self.collect_helper_captures(&[&k_expr], &param_dafny, env);
-                    let k_clean = rewrite_captures(&k_expr, &narrowed_vars, self_param.as_deref());
-                    let res_i = Expr::Index {
-                        target: Box::new(Expr::Var("result".into())),
-                        index: Box::new(Expr::Var("i".into())),
-                    };
-                    let res_j = Expr::Index {
-                        target: Box::new(Expr::Var("result".into())),
-                        index: Box::new(Expr::Var("j".into())),
-                    };
-                    let ki = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_i));
-                    let kj = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_j));
-                    ensures.push(format!(
-                        "forall i, j :: 0 <= i < j < |result| ==> {ki} {cmp_op} {kj}"
-                    ));
-                    extra_params = cap_params;
-                    extra_args = cap_args;
-                }
-            }
-        } else if matches!(
-            elem_ty,
-            Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
-        ) {
             ensures.push(format!(
-                "forall i, j :: 0 <= i < j < |result| ==> result[i] {cmp_op} result[j]"
+                "forall {ord_i}, {ord_j} :: 0 <= {ord_i} < {ord_j} < |result| ==> result[{ord_i}] != result[{ord_j}]"
             ));
-        } else if elem_ty == Type::Str {
-            let cmp = if reverse {
-                "result[i] == result[j] || StrLt(result[j], result[i])"
+        }
+
+        let wrap_dir = |asc: String, desc: String| -> String {
+            if let Some(ref rp) = rev_param_name {
+                format!("(if {rp} then ({desc}) else ({asc}))")
+            } else if static_reverse {
+                desc
             } else {
-                "result[i] == result[j] || StrLt(result[i], result[j])"
+                asc
+            }
+        };
+
+        if let Some((param_dafny, k_clean)) = key_order_info {
+            let res_i = Expr::Index {
+                target: Box::new(Expr::Var("result".into())),
+                index: Box::new(Expr::Var(ord_i.clone())),
             };
-            ensures.push(format!("forall i, j :: 0 <= i < j < |result| ==> ({cmp})"));
-        } else if let Type::Tuple(ref field_tys) = elem_ty
+            let res_j = Expr::Index {
+                target: Box::new(Expr::Var("result".into())),
+                index: Box::new(Expr::Var(ord_j.clone())),
+            };
+            let ki = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_i));
+            let kj = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_j));
+            let cmp = wrap_dir(format!("{ki} <= {kj}"), format!("{ki} >= {kj}"));
+            ensures.push(format!(
+                "forall {ord_i}, {ord_j} :: 0 <= {ord_i} < {ord_j} < |result| ==> {cmp}"
+            ));
+        } else if key_ast.is_none()
+            && matches!(
+                elem_ty,
+                Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
+            )
+        {
+            let cmp = wrap_dir(
+                format!("result[{ord_i}] <= result[{ord_j}]"),
+                format!("result[{ord_i}] >= result[{ord_j}]"),
+            );
+            ensures.push(format!(
+                "forall {ord_i}, {ord_j} :: 0 <= {ord_i} < {ord_j} < |result| ==> {cmp}"
+            ));
+        } else if key_ast.is_none() && elem_ty == Type::Str {
+            let asc = format!(
+                "result[{ord_i}] == result[{ord_j}] || StrLt(result[{ord_i}], result[{ord_j}])"
+            );
+            let desc = format!(
+                "result[{ord_i}] == result[{ord_j}] || StrLt(result[{ord_j}], result[{ord_i}])"
+            );
+            let cmp = wrap_dir(asc, desc);
+            ensures.push(format!(
+                "forall {ord_i}, {ord_j} :: 0 <= {ord_i} < {ord_j} < |result| ==> ({cmp})"
+            ));
+        } else if key_ast.is_none()
+            && let Type::Tuple(ref field_tys) = elem_ty
             && !field_tys.is_empty()
             && field_tys.iter().all(|ft| {
                 matches!(
@@ -2888,33 +3056,43 @@ impl Lowerer {
                 )
             })
         {
-            let fmt_lt = |a: &str, b: &str, ty: &Type| -> String {
-                let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
-                match ty {
-                    Type::Str => format!("StrLt({lhs}, {rhs})"),
-                    Type::Uuid => format!("UuidLt({lhs}, {rhs})"),
-                    _ => format!("{lhs} < {rhs}"),
+            let build_lex = |rev: bool| -> String {
+                let fmt_lt = |a: &str, b: &str, ty: &Type| -> String {
+                    let (lhs, rhs) = if rev { (b, a) } else { (a, b) };
+                    match ty {
+                        Type::Str => format!("StrLt({lhs}, {rhs})"),
+                        Type::Uuid => format!("UuidLt({lhs}, {rhs})"),
+                        _ => format!("{lhs} < {rhs}"),
+                    }
+                };
+                let fmt_le = |a: &str, b: &str, ty: &Type| -> String {
+                    let (lhs, rhs) = if rev { (b, a) } else { (a, b) };
+                    match ty {
+                        Type::Str => format!("({lhs} == {rhs} || StrLt({lhs}, {rhs}))"),
+                        Type::Uuid => format!("({lhs} == {rhs} || UuidLt({lhs}, {rhs}))"),
+                        _ => format!("{lhs} <= {rhs}"),
+                    }
+                };
+                let n = field_tys.len();
+                let last_a = format!("result[{ord_i}].{}", n - 1);
+                let last_b = format!("result[{ord_j}].{}", n - 1);
+                let mut lex = fmt_le(&last_a, &last_b, &field_tys[n - 1]);
+                for k in (0..n - 1).rev() {
+                    let ka = format!("result[{ord_i}].{k}");
+                    let kb = format!("result[{ord_j}].{k}");
+                    let lt_k = fmt_lt(&ka, &kb, &field_tys[k]);
+                    lex = format!("({lt_k} || ({ka} == {kb} && {lex}))");
                 }
+                lex
             };
-            let fmt_le = |a: &str, b: &str, ty: &Type| -> String {
-                let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
-                match ty {
-                    Type::Str => format!("({lhs} == {rhs} || StrLt({lhs}, {rhs}))"),
-                    Type::Uuid => format!("({lhs} == {rhs} || UuidLt({lhs}, {rhs}))"),
-                    _ => format!("{lhs} <= {rhs}"),
-                }
+            let cmp = if rev_param_name.is_some() {
+                wrap_dir(build_lex(false), build_lex(true))
+            } else {
+                build_lex(static_reverse)
             };
-            let n = field_tys.len();
-            let last_a = format!("result[i].{}", n - 1);
-            let last_b = format!("result[j].{}", n - 1);
-            let mut lex = fmt_le(&last_a, &last_b, &field_tys[n - 1]);
-            for k in (0..n - 1).rev() {
-                let ka = format!("result[i].{k}");
-                let kb = format!("result[j].{k}");
-                let lt_k = fmt_lt(&ka, &kb, &field_tys[k]);
-                lex = format!("({lt_k} || ({ka} == {kb} && {lex}))");
-            }
-            ensures.push(format!("forall i, j :: 0 <= i < j < |result| ==> {lex}"));
+            ensures.push(format!(
+                "forall {ord_i}, {ord_j} :: 0 <= {ord_i} < {ord_j} < |result| ==> {cmp}"
+            ));
         }
 
         let mut params = vec![Param {
@@ -3340,6 +3518,54 @@ impl Lowerer {
                     ));
                 }
             }
+        }
+
+        // Validate constant integer timedelta literals against overflow (Python's
+        // timedelta.max is 999_999_999 days, 86_399 seconds, 999_999 microseconds).
+        const MAX_TD_US: i128 = 999_999_999_i128 * 86_400_000_000 + 86_399_999_999;
+        let const_entries: [(&Option<TimeDeltaArg>, i128); 7] = [
+            (&weeks, 7 * 86_400_000_000),
+            (&days, 86_400_000_000),
+            (&hours, 3_600_000_000),
+            (&minutes, 60_000_000),
+            (&seconds, 1_000_000),
+            (&milliseconds, 1_000),
+            (&microseconds, 1),
+        ];
+        let mut const_total_us: i128 = 0;
+        let mut all_const_int = true;
+        for (opt_arg, factor) in const_entries {
+            let Some(arg) = opt_arg else {
+                continue;
+            };
+            if !arg.is_real
+                && let Expr::IntLit(n) = arg.expr.as_ref()
+            {
+                let Some(prod) = (*n as i128).checked_mul(factor) else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "`timedelta(...)` literal overflows supported range",
+                    ));
+                };
+                let Some(sum) = const_total_us.checked_add(prod) else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "`timedelta(...)` literal overflows supported range",
+                    ));
+                };
+                const_total_us = sum;
+            } else {
+                all_const_int = false;
+            }
+        }
+        if all_const_int && const_total_us.abs() > MAX_TD_US {
+            return Err(self.err_at(
+                module,
+                line,
+                "`timedelta(...)` literal overflows Python's supported range (|days| > 999999999)",
+            ));
         }
 
         Ok((

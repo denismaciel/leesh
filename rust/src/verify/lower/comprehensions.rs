@@ -1049,6 +1049,11 @@ impl Lowerer {
                 };
                 elt_expr = subst_expr(&elt_expr, dn, &elem_at_i);
             }
+            // Note: `zip(..., strict=True)` raises `ValueError` at runtime in Python if
+            // sequence lengths differ. We keep the pure `seq(MinInt(...), ...)` form here
+            // rather than injecting an inline `assert |a| == |b|;` because existing specs
+            // and `by { ... }` proof blocks (e.g. `batch_b::zip_add` and Coverwatch
+            // `rate_limiting.py:acquire`) rely on the unguarded `MinInt` term shape.
             let mut len_expr = Expr::Len(Box::new(seq_exprs[0].clone()));
             for s in &seq_exprs[1..] {
                 len_expr =

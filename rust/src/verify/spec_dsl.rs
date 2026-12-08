@@ -118,8 +118,14 @@ fn tokenize(input: &str) -> Vec<Tok> {
             continue;
         }
 
-        // Line comment `// ...`
+        // `//`: Python floor division when preceded on the same line by an arithmetic value
+        // and followed by an arithmetic operand; otherwise Dafny line comment `// ...`.
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            if is_floor_div_position(&out, input, i + 2) {
+                out.push(Tok::new(TokKind::Op, "//"));
+                i += 2;
+                continue;
+            }
             let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -471,6 +477,29 @@ fn desugar_syntax(tokens: &[Tok], ctx: &SpecTypeContext) -> Vec<Tok> {
         // `<=>` -> `<==>`
         if tok.is_op("<=>") {
             out.push(Tok::new(TokKind::Op, "<==>"));
+            prev_is_dot = false;
+            i += 1;
+            continue;
+        }
+
+        // Python floor division `a // b` -> `PyFloorDiv(a, b)`
+        if tok.is_op("//") {
+            if let Some((rhs_start, rhs_end)) = find_floor_div_rhs(tokens, i + 1)
+                && let Some(lhs_tokens) = pop_floor_div_lhs(&mut out)
+            {
+                let rhs_tokens = desugar_syntax(&tokens[rhs_start..rhs_end], ctx);
+                out.push(Tok::new(TokKind::Ident, "PyFloorDiv"));
+                out.push(Tok::new(TokKind::LParen, "("));
+                out.extend(lhs_tokens);
+                out.push(Tok::new(TokKind::Comma, ","));
+                out.push(Tok::new(TokKind::Ws, " "));
+                out.extend(rhs_tokens);
+                out.push(Tok::new(TokKind::RParen, ")"));
+                prev_is_dot = false;
+                i = rhs_end;
+                continue;
+            }
+            out.push(tok.clone());
             prev_is_dot = false;
             i += 1;
             continue;
@@ -953,6 +982,273 @@ fn is_lower_prec_boundary_before_is(tok: &Tok) -> bool {
             ))
         || (tok.kind == TokKind::Ident
             && matches!(tok.text.as_str(), "if" | "then" | "else" | "in" | "return"))
+}
+
+fn is_non_value_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "and"
+            | "or"
+            | "not"
+            | "in"
+            | "is"
+            | "if"
+            | "then"
+            | "else"
+            | "match"
+            | "case"
+            | "forall"
+            | "exists"
+            | "requires"
+            | "ensures"
+            | "invariant"
+            | "decreases"
+            | "True"
+            | "False"
+            | "None"
+            | "true"
+            | "false"
+            | "by"
+            | "return"
+            | "assert"
+            | "var"
+    )
+}
+
+fn is_arith_value_end(tok: &Tok) -> bool {
+    match tok.kind {
+        TokKind::Number | TokKind::RParen | TokKind::RBracket => true,
+        TokKind::Op => tok.text == "|",
+        TokKind::Ident => !is_non_value_keyword(&tok.text),
+        _ => false,
+    }
+}
+
+fn is_floor_div_position(prev_tokens: &[Tok], input: &str, after_slashes: usize) -> bool {
+    // Must be preceded on the same line by an arithmetic value-ending token.
+    let mut prev_val = false;
+    for tok in prev_tokens.iter().rev() {
+        match tok.kind {
+            TokKind::Ws => {
+                if tok.text.contains('\n') {
+                    return false;
+                }
+            }
+            TokKind::Comment => return false,
+            _ => {
+                prev_val = is_arith_value_end(tok);
+                break;
+            }
+        }
+    }
+    if !prev_val {
+        return false;
+    }
+
+    // Must be followed on the same line by an arithmetic operand start.
+    let bytes = input.as_bytes();
+    let mut j = after_slashes;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+        return false;
+    }
+    let b = bytes[j];
+    if b.is_ascii_digit() || matches!(b, b'(' | b'|' | b'-' | b'+') {
+        return true;
+    }
+    if is_ident_start(b) {
+        let start = j;
+        j += 1;
+        while j < bytes.len() && is_ident_cont(bytes[j]) {
+            j += 1;
+        }
+        let ident = &input[start..j];
+        return !is_non_value_keyword(ident);
+    }
+    false
+}
+
+fn find_matching_pipe_backward(tokens: &[Tok], close_idx: usize) -> Option<usize> {
+    if close_idx == 0 || !tokens[close_idx].is_op("|") {
+        return None;
+    }
+    let mut idx = close_idx - 1;
+    loop {
+        match tokens[idx].kind {
+            TokKind::RParen | TokKind::RBracket | TokKind::RBrace => {
+                idx = find_matching_open_backward(tokens, idx)?;
+            }
+            TokKind::Op if tokens[idx].text == "|" => return Some(idx),
+            _ => {}
+        }
+        if idx == 0 {
+            return None;
+        }
+        idx -= 1;
+    }
+}
+
+fn find_matching_pipe_forward(tokens: &[Tok], open_idx: usize) -> Option<usize> {
+    if !tokens.get(open_idx).is_some_and(|t| t.is_op("|")) {
+        return None;
+    }
+    let mut idx = open_idx + 1;
+    while idx < tokens.len() {
+        match tokens[idx].kind {
+            TokKind::LParen | TokKind::LBracket | TokKind::LBrace => {
+                idx = find_matching_delim(tokens, idx)? + 1;
+                continue;
+            }
+            TokKind::Op if tokens[idx].text == "|" => return Some(idx),
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_prev_arith_factor_start(tokens: &[Tok], end_exclusive: usize) -> Option<usize> {
+    let mut cursor = end_exclusive;
+    while cursor > 0 && tokens[cursor - 1].kind == TokKind::Ws {
+        cursor -= 1;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    // Walk backward over a single postfix atom chain (e.g. `self.xs[0]`, `f(x)`, `(a + b)`, `|xs|`).
+    loop {
+        if cursor == 0 {
+            return None;
+        }
+        let last_idx = cursor - 1;
+        match tokens[last_idx].kind {
+            TokKind::RParen | TokKind::RBracket => {
+                let open = find_matching_open_backward(tokens, last_idx)?;
+                cursor = open;
+                if cursor > 0
+                    && matches!(
+                        tokens[cursor - 1].kind,
+                        TokKind::Ident | TokKind::RParen | TokKind::RBracket
+                    )
+                {
+                    continue;
+                }
+                break;
+            }
+            TokKind::Op if tokens[last_idx].text == "|" => {
+                let open = find_matching_pipe_backward(tokens, last_idx)?;
+                cursor = open;
+                break;
+            }
+            TokKind::Ident | TokKind::Number => {
+                cursor = last_idx;
+                if cursor >= 2 && tokens[cursor - 1].kind == TokKind::Dot {
+                    cursor -= 1;
+                    continue;
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    // Include leading unary `-` / `+` when not preceded by a value-ending token.
+    while let Some(prev_i) = prev_non_trivia(tokens, cursor) {
+        if tokens[prev_i].is_op("-") || tokens[prev_i].is_op("+") {
+            let is_unary = match prev_non_trivia(tokens, prev_i) {
+                None => true,
+                Some(before_sign) => !is_arith_value_end(&tokens[before_sign]),
+            };
+            if is_unary {
+                cursor = prev_i;
+                continue;
+            }
+        }
+        break;
+    }
+    Some(cursor)
+}
+
+fn pop_floor_div_lhs(out: &mut Vec<Tok>) -> Option<Vec<Tok>> {
+    let orig_len = out.len();
+    let mut end = orig_len;
+    while end > 0 && out[end - 1].kind == TokKind::Ws {
+        end -= 1;
+    }
+    let mut start = find_prev_arith_factor_start(out, end)?;
+    // Python `//` has the same left-associative precedence as `*`, `/`, `%`.
+    while let Some(prev_op) = prev_non_trivia(out, start) {
+        if (out[prev_op].is_op("*") || out[prev_op].is_op("/") || out[prev_op].is_op("%"))
+            && let Some(prev_start) = find_prev_arith_factor_start(out, prev_op)
+        {
+            start = prev_start;
+            continue;
+        }
+        break;
+    }
+    out.truncate(end);
+    let lhs = out.split_off(start);
+    Some(trim_ws_slice(&lhs).to_vec())
+}
+
+fn find_floor_div_rhs(tokens: &[Tok], start_after_op: usize) -> Option<(usize, usize)> {
+    let mut i = start_after_op;
+    while i < tokens.len() && tokens[i].kind == TokKind::Ws {
+        i += 1;
+    }
+    if i >= tokens.len() {
+        return None;
+    }
+    let rhs_start = i;
+    // Optional leading unary `-` / `+`
+    while i < tokens.len() && (tokens[i].is_op("-") || tokens[i].is_op("+")) {
+        i += 1;
+        while i < tokens.len() && tokens[i].kind == TokKind::Ws {
+            i += 1;
+        }
+    }
+    if i >= tokens.len() {
+        return None;
+    }
+    // Atomic base
+    match tokens[i].kind {
+        TokKind::LParen => {
+            i = find_matching_delim(tokens, i)? + 1;
+        }
+        TokKind::Op if tokens[i].text == "|" => {
+            i = find_matching_pipe_forward(tokens, i)? + 1;
+        }
+        TokKind::Ident | TokKind::Number => {
+            i += 1;
+        }
+        _ => return None,
+    }
+    // Zero or more postfix suffixes: `.ident`, `.0`, `(...)`, `[...]`
+    loop {
+        if i >= tokens.len() {
+            break;
+        }
+        match tokens[i].kind {
+            TokKind::Dot => {
+                if let Some(next_i) = next_non_trivia(tokens, i + 1)
+                    && matches!(tokens[next_i].kind, TokKind::Ident | TokKind::Number)
+                {
+                    i = next_i + 1;
+                    continue;
+                }
+                break;
+            }
+            TokKind::LParen | TokKind::LBracket => {
+                let Some(close) = find_matching_delim(tokens, i) else {
+                    break;
+                };
+                i = close + 1;
+            }
+            _ => break,
+        }
+    }
+    Some((rhs_start, i))
 }
 
 fn find_matching_open_backward(tokens: &[Tok], close_idx: usize) -> Option<usize> {
@@ -2039,5 +2335,58 @@ mod tests {
         );
         let raw_dafny = "forall i :: 0 <= i < |s| ==> 'A' <= s[i] <= 'Z' && s[0..i] == s[..i]";
         assert_eq!(desugar_contract(raw_dafny, &ctx), raw_dafny);
+    }
+
+    #[test]
+    fn desugars_floor_div_without_truncating_as_comment() {
+        let ctx = ctx_with_options(&["x"]);
+        assert_eq!(
+            desugar_contract("result == x // 2", &empty_ctx()),
+            "result == PyFloorDiv(x, 2)"
+        );
+        assert_eq!(
+            desugar_contract("result == (a + b) // (c + 1)", &empty_ctx()),
+            "result == PyFloorDiv((a + b), (c + 1))"
+        );
+        assert_eq!(
+            desugar_contract("result == a + x // 2", &empty_ctx()),
+            "result == a + PyFloorDiv(x, 2)"
+        );
+        assert_eq!(
+            desugar_contract("result == a - x // 2", &empty_ctx()),
+            "result == a - PyFloorDiv(x, 2)"
+        );
+        assert_eq!(
+            desugar_contract("result == -x // 2", &empty_ctx()),
+            "result == PyFloorDiv(-x, 2)"
+        );
+        assert_eq!(
+            desugar_contract("result == x // -2", &empty_ctx()),
+            "result == PyFloorDiv(x, -2)"
+        );
+        assert_eq!(
+            desugar_contract(
+                "result == len(xs) // 2 and result == x // len(ys)",
+                &empty_ctx()
+            ),
+            "result == PyFloorDiv(|xs|, 2) && result == PyFloorDiv(x, |ys|)"
+        );
+        assert_eq!(
+            desugar_contract("result == x // 2 // 3", &empty_ctx()),
+            "result == PyFloorDiv(PyFloorDiv(x, 2), 3)"
+        );
+        assert_eq!(
+            desugar_contract("result == a * b // c", &empty_ctx()),
+            "result == PyFloorDiv(a * b, c)"
+        );
+        assert_eq!(
+            desugar_contract("x is not None and result == x // 2", &ctx),
+            "x.Some? && result == PyFloorDiv(x.value, 2)"
+        );
+        // Pure comment lines stay untouched.
+        assert_eq!(
+            desugar_contract("// header comment", &empty_ctx()),
+            "// header comment"
+        );
     }
 }

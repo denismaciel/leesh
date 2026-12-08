@@ -139,6 +139,7 @@ pub struct PreludeNeeds {
     pub collapse_whitespace: bool,
     pub slice_prefix: bool,
     pub slice_suffix: bool,
+    pub slice_range: bool,
     pub join_str: bool,
     pub strip_casefold: bool,
     pub casefold: bool,
@@ -214,9 +215,18 @@ impl PreludeNeeds {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnumKind {
+    #[default]
+    Plain,
+    Str,
+    Int,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDecl {
     pub name: String,
+    pub kind: EnumKind,
     pub members: Vec<(String, String)>,
     pub emit_value_fn: bool,
     pub emit_parse_fn: bool,
@@ -614,6 +624,11 @@ pub enum Expr {
     SliceSuffix {
         s: Box<Expr>,
         n: Box<Expr>,
+    },
+    SliceRange {
+        s: Box<Expr>,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
     },
     JoinStr {
         sep: Box<Expr>,

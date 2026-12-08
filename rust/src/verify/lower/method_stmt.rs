@@ -111,7 +111,44 @@ impl Lowerer {
                         py::Expr::Name(target_name) => {
                             let target_py = target_name.id.as_str();
                             if target_py == "_" {
-                                let _ = self.lower_expr(module, &assign.value, env, None)?;
+                                if let Some((receiver, callee, args, call_ret_ty)) = self
+                                    .try_lower_direct_method_call(
+                                        module,
+                                        &assign.value,
+                                        env,
+                                        stmt_line,
+                                    )?
+                                {
+                                    let dafny_var = self.fresh_local_name(env, "discard");
+                                    env.insert_method_var(
+                                        dafny_var.clone(),
+                                        dafny_var.clone(),
+                                        call_ret_ty,
+                                    );
+                                    out.push(Stmt::MethodCallAssign {
+                                        var: dafny_var,
+                                        declare: true,
+                                        receiver: receiver.map(Box::new),
+                                        callee,
+                                        args,
+                                    });
+                                } else {
+                                    let (val_expr, val_ty) =
+                                        self.lower_expr(module, &assign.value, env, None)?;
+                                    if !expr_is_total_trivial(&val_expr) {
+                                        let dafny_var = self.fresh_local_name(env, "discard");
+                                        env.insert_method_var(
+                                            dafny_var.clone(),
+                                            dafny_var.clone(),
+                                            val_ty,
+                                        );
+                                        out.push(Stmt::VarDecl {
+                                            var: dafny_var,
+                                            ty: None,
+                                            val: val_expr,
+                                        });
+                                    }
+                                }
                             } else if let Some((receiver, callee, args, call_ret_ty)) = self
                                 .try_lower_direct_method_call(
                                     module,
@@ -459,6 +496,18 @@ impl Lowerer {
                                         val: val_expr,
                                     });
                                 }
+                            } else if !expr_is_total_trivial(&val_expr) {
+                                let dafny_var = self.fresh_local_name(env, "discard");
+                                env.insert_method_var(
+                                    dafny_var.clone(),
+                                    dafny_var.clone(),
+                                    decl_ty.clone(),
+                                );
+                                out.push(Stmt::VarDecl {
+                                    var: dafny_var,
+                                    ty: Some(decl_ty),
+                                    val: val_expr,
+                                });
                             }
                         }
                     } else if target_py != "_" && !env.declared_in_method.contains(target_py) {
@@ -496,12 +545,28 @@ impl Lowerer {
                             )));
                         }
                     };
-                    let rhs_expr = if matches!(target_ty, Type::Date | Type::DateTime)
+                    let rhs_expr = if target_ty == Type::Date
                         && matches!(aug.op, py::Operator::Add | py::Operator::Sub)
-                        && let Some(td_expr) = self.try_lower_timedelta_for(
+                    {
+                        if let Some(td_expr) = self.try_lower_timedelta_for(
                             module, &aug.value, &target_ty, env, stmt_line,
                         )? {
-                        td_expr
+                            td_expr
+                        } else {
+                            let (rhs_e, rhs_ty) =
+                                self.lower_expr(module, &aug.value, env, Some(&Type::TimeDelta))?;
+                            if rhs_ty == Type::TimeDelta {
+                                Expr::TimeDeltaDays(Box::new(rhs_e))
+                            } else {
+                                self.coerce_expr(rhs_e, &rhs_ty, &target_ty, stmt_line)?
+                            }
+                        }
+                    } else if target_ty == Type::DateTime
+                        && matches!(aug.op, py::Operator::Add | py::Operator::Sub)
+                    {
+                        let (rhs_e, rhs_ty) =
+                            self.lower_expr(module, &aug.value, env, Some(&Type::TimeDelta))?;
+                        self.coerce_expr(rhs_e, &rhs_ty, &Type::TimeDelta, stmt_line)?
                     } else {
                         let (rhs_e, rhs_ty) =
                             self.lower_expr(module, &aug.value, env, Some(&target_ty))?;
@@ -1230,6 +1295,16 @@ impl Lowerer {
         in_loop: bool,
         out: &mut Vec<Stmt>,
     ) -> Result<(), VerifyError> {
+        if !try_stmt.finalbody.is_empty() {
+            return Err(VerifyError::new(format!(
+                "line {stmt_line}: `try ... finally` is not supported"
+            )));
+        }
+        if !try_stmt.orelse.is_empty() {
+            return Err(VerifyError::new(format!(
+                "line {stmt_line}: `try ... else` is not supported"
+            )));
+        }
         if try_stmt.body.len() == 1 && try_stmt.handlers.len() == 1 {
             let uuid_pattern: Option<(Option<String>, &py::Expr)> = match &try_stmt.body[0] {
                 py::Stmt::Return(py::StmtReturn {
@@ -1537,6 +1612,11 @@ impl Lowerer {
                 };
                 seq_exprs.push(seq_e);
                 elem_tys.push(*elem_ty);
+            }
+
+            let strict_cond = self.lower_zip_strict_cond(module, zip_call, env)?;
+            if let Some(strict_assert) = build_zip_strict_assert(&seq_exprs, strict_cond) {
+                out.push(Stmt::Assert(strict_assert));
             }
 
             let idx_var = self.fresh_index_name(env);

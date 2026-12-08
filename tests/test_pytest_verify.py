@@ -5,6 +5,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
 import types
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -12,11 +13,15 @@ from pathlib import Path
 
 import pytest
 
+from leesh import pytest_verify as pv
 from leesh.pytest_verify import (
+    CallableContracts,
+    ContractClause,
     ContractViolationError,
     RuntimeStats,
     extract_module_contracts,
     translate_contract_to_python,
+    wrap_callable_contracts,
     wrap_module_contracts,
 )
 
@@ -867,7 +872,7 @@ def send_step(ok: bool) -> ReturnSendOutcome | DeferSend:
 
 
 def test_bridge_timedelta_and_datetime_int_comparisons_and_skip(tmp_path: Path) -> None:
-    source = """\
+    us_source = """\
 from datetime import datetime, timedelta, timezone
 
 # @ verify
@@ -883,37 +888,44 @@ def from_microseconds(micros: int) -> timedelta:
     return timedelta(microseconds=micros)
 
 # @ verify
-# @ ensures result == seconds
-def from_seconds(seconds: int) -> timedelta:
-    return timedelta(seconds=seconds)
-
-# @ verify
 # @ ensures result == now - 86400
 # @ ensures result < now
 def yesterday(now: datetime) -> datetime:
     return now - timedelta(days=1)
 """
-    mod = _load_temp_module(tmp_path, "mod_datetime_bridge", source)
+    sec_source = """\
+from datetime import timedelta
+
+# @ verify
+# @ ensures result == seconds
+def from_seconds(seconds: int) -> timedelta:
+    return timedelta(seconds=seconds)
+"""
+    mod_us = _load_temp_module(tmp_path, "mod_datetime_bridge_us", us_source)
+    mod_sec = _load_temp_module(tmp_path, "mod_datetime_bridge_sec", sec_source)
     try:
         stats = RuntimeStats()
-        assert wrap_module_contracts(mod, stats=stats) == 4
+        assert wrap_module_contracts(mod_us, stats=stats) == 3
+        assert wrap_module_contracts(mod_sec, stats=stats) == 1
 
-        assert mod.extend_window(timedelta(0)) == timedelta(seconds=5)
+        assert mod_us.extend_window(timedelta(0)) == timedelta(seconds=5)
         with pytest.raises(ContractViolationError) as req_exc:
-            mod.extend_window(timedelta(seconds=-1))
+            mod_us.extend_window(timedelta(seconds=-1))
         assert req_exc.value.kind == "requires"
 
-        assert mod.from_microseconds(0) == timedelta(0)
-        assert mod.from_microseconds(250) == timedelta(microseconds=250)
-        assert mod.from_seconds(12) == timedelta(seconds=12)
+        assert mod_us.from_microseconds(0) == timedelta(0)
+        assert mod_us.from_microseconds(250) == timedelta(microseconds=250)
+        assert mod_sec.from_seconds(12) == timedelta(seconds=12)
 
         now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
-        assert mod.yesterday(now) == now - timedelta(days=1)
-        # `result == now - 86400` skipped as static-only, while `result < now` still ran!
-        assert stats.static_only_skipped == 1
+        assert mod_us.yesterday(now) == now - timedelta(days=1)
+        # `result == now - 86400` skipped as eval-error (TypeError), while `result < now` still ran!
+        assert stats.static_only_skipped == 0
+        assert stats.eval_error_skipped == 1
         assert stats.violations == 1
     finally:
-        sys.modules.pop("mod_datetime_bridge", None)
+        sys.modules.pop("mod_datetime_bridge_us", None)
+        sys.modules.pop("mod_datetime_bridge_sec", None)
 
 
 def test_xdist_worker_and_empty_controller_terminal_summary() -> None:
@@ -1556,3 +1568,727 @@ class WakeFacts:
             pv._leesh_getattr(enabled, "py_nonexistent")
     finally:
         sys.modules.pop("mod_alias_and_private", None)
+
+
+def test_dafny_renamed_parameter_bindings_and_after_create_repro(tmp_path: Path) -> None:
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    status: str
+    value: int
+
+# @ verify
+# @ requires result_ >= 0
+# @ ensures phase == "bump" => result == result_ + 1
+# @ ensures phase != "bump" => result == result_
+def after_create(phase: str, result: int) -> int:
+    if phase == "bump":
+        return result + 1
+    return result
+
+# @ verify
+# @ ensures phase == "bump" => result == result_ + 1
+# @ ensures phase != "bump" => result == result_
+def buggy_after_create(phase: str, result: int) -> int:
+    return result_wrong if (result_wrong := result + 99) else result
+
+# @ verify
+# @ ensures result == old_ + var_ + py_offset
+def reserved_and_private_params(old: int, var: int, _offset: int) -> int:
+    return old + var + _offset
+
+# @ verify
+# @ ensures result_ is not None => result.value == result_.value.value + 1
+# @ ensures result_ is None => result.value == 0
+def transform_optional_result_param(result: StepResult | None) -> StepResult:
+    if result is None:
+        return StepResult(status="empty", value=0)
+    return StepResult(status=result.status, value=result.value + 1)
+"""
+    mod = _load_temp_module(tmp_path, "mod_dafny_param_renames", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 4
+
+        assert mod.after_create("bump", 4) == 5
+        assert mod.after_create("keep", 4) == 4
+        assert stats.ensures_checked == 4
+        assert stats.eval_error_skipped == 0
+        assert stats.static_only_skipped == 0
+
+        # Returning a wrong value in after_create(phase, result) must raise ContractViolationError!
+        with pytest.raises(ContractViolationError) as exc_info:
+            mod.buggy_after_create("bump", 4)
+        assert exc_info.value.kind == "ensures"
+        assert "result_" in exc_info.value.clause
+
+        # Requires referencing `result_` checks pre-call input parameter.
+        with pytest.raises(ContractViolationError) as req_exc:
+            mod.after_create("bump", -1)
+        assert req_exc.value.kind == "requires"
+
+        # Other Dafny reserved words (`old_`, `var_`) and `_offset` -> `py_offset`.
+        assert mod.reserved_and_private_params(10, 20, 5) == 35
+
+        # Optional `result` parameter (`result_`) vs non-optional return (`result`).
+        assert mod.transform_optional_result_param(None) == mod.StepResult(status="empty", value=0)
+        assert mod.transform_optional_result_param(
+            mod.StepResult(status="ok", value=7)
+        ) == mod.StepResult(status="ok", value=8)
+        assert stats.eval_error_skipped == 0
+        assert stats.violations == 2
+    finally:
+        sys.modules.pop("mod_dafny_param_renames", None)
+
+
+def test_floor_division_not_truncated_and_py_floor_div(tmp_path: Path) -> None:
+    assert translate_contract_to_python("result == x // 2") == "result == x // 2"
+    assert translate_contract_to_python("result == PyFloorDiv(x, 2)") == "result == ((x) // (2))"
+    assert translate_contract_to_python("// pure comment") is None
+
+    source = """\
+# @ // pure comment above verified function
+# @ verify
+# @ ensures result == x // 2
+# @ ensures result == PyFloorDiv(x, 2)
+def halve(x: int) -> int:
+    return x // 2
+
+# @ verify
+# @ ensures result == x // 2
+def buggy_halve_returns_x(x: int) -> int:
+    return x
+
+# @ verify
+# @ ensures result == PyFloorDiv(x, 2)
+def buggy_py_floor_div(x: int) -> int:
+    return int(x / 2)
+"""
+    mod = _load_temp_module(tmp_path, "mod_floor_div", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 3
+
+        assert mod.halve(7) == 3
+        assert mod.halve(-7) == -4
+        assert mod.halve(0) == 0
+        assert stats.violations == 0
+
+        # Previously `// 2` was stripped as comment, turning `result == x // 2` into `result == x`!
+        with pytest.raises(ContractViolationError) as exc1:
+            mod.buggy_halve_returns_x(10)
+        assert exc1.value.kind == "ensures"
+        assert "x // 2" in exc1.value.clause
+
+        # Truncating division toward zero disagrees with floor division on negative odd numbers.
+        with pytest.raises(ContractViolationError) as exc2:
+            mod.buggy_py_floor_div(-7)
+        assert exc2.value.kind == "ensures"
+        assert "PyFloorDiv(x, 2)" in exc2.value.clause
+        assert stats.violations == 2
+    finally:
+        sys.modules.pop("mod_floor_div", None)
+
+
+def test_module_consistent_timedelta_scale_and_decimal_conversion(tmp_path: Path) -> None:
+    sec_source = """\
+from datetime import timedelta
+
+# @ verify
+# @ ensures result == 1
+def one_sec_ok() -> timedelta:
+    return timedelta(seconds=1)
+
+# @ verify
+# @ ensures result == 1 and result == 1_000_000
+def contradictory_sec() -> timedelta:
+    return timedelta(seconds=1)
+"""
+    us_source = """\
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+
+# @ verify
+# @ ensures result == 1_000_000
+def one_sec_in_us() -> timedelta:
+    return timedelta(seconds=1)
+
+# @ verify
+# @ ensures result == 1
+def wrong_scale_in_us() -> timedelta:
+    return timedelta(seconds=1)
+
+# @ verify
+# @ ensures result == 1 and result == 1_000_000
+def contradictory_us() -> timedelta:
+    return timedelta(seconds=1)
+
+@dataclass(frozen=True, slots=True)
+class RatePolicy:
+    capacity: int
+    window: timedelta
+
+    # @ verify
+    # @ requires self.window > 0
+    # @ ensures result == Decimal(self.capacity) / Decimal(self.window)
+    # @ ensures result == (self.capacity as real) / (self.window as real)
+    def tokens_per_microsecond(self) -> Decimal:
+        us = self.window // timedelta(microseconds=1)
+        return Decimal(self.capacity) / Decimal(us)
+
+    # @ verify
+    # @ requires self.window > 0
+    # @ ensures result == Decimal(self.capacity) / Decimal(self.window)
+    def buggy_tokens_per_microsecond(self) -> Decimal:
+        return Decimal("999")
+"""
+    mod_sec = _load_temp_module(tmp_path, "mod_td_sec", sec_source)
+    mod_us = _load_temp_module(tmp_path, "mod_td_us", us_source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod_sec, stats=stats) == 2
+        assert wrap_module_contracts(mod_us, stats=stats) == 5
+
+        assert mod_sec.one_sec_ok() == timedelta(seconds=1)
+        with pytest.raises(ContractViolationError):
+            mod_sec.contradictory_sec()
+
+        assert mod_us.one_sec_in_us() == timedelta(seconds=1)
+        with pytest.raises(ContractViolationError):
+            mod_us.wrong_scale_in_us()
+        with pytest.raises(ContractViolationError):
+            mod_us.contradictory_us()
+
+        policy = mod_us.RatePolicy(capacity=500, window=timedelta(milliseconds=2))
+        assert policy.tokens_per_microsecond() == Decimal("500") / Decimal("2000")
+        assert stats.eval_error_skipped == 0
+
+        with pytest.raises(ContractViolationError):
+            policy.buggy_tokens_per_microsecond()
+        assert stats.violations == 4
+    finally:
+        sys.modules.pop("mod_td_sec", None)
+        sys.modules.pop("mod_td_us", None)
+
+
+def test_pre_call_argument_snapshots_for_mutable_inputs(tmp_path: Path) -> None:
+    source = """\
+# @ verify
+# @ ensures result == len(xs)
+def buggy_append_len(xs: list[int]) -> int:
+    xs.append(1)
+    return len(xs)
+
+# @ verify
+# @ ensures result == len(xs) + 1
+def good_append_len(xs: list[int]) -> int:
+    xs.append(1)
+    return len(xs)
+
+# @ verify
+# @ ensures result == len(d["items"])
+def buggy_nested_dict_mutate(d: dict[str, list[int]]) -> int:
+    d["items"].append(99)
+    return len(d["items"])
+
+# @ verify
+# @ ensures result == len(s) and result == len(buf)
+def buggy_set_and_bytearray(s: set[int], buf: bytearray) -> int:
+    s.add(42)
+    buf.extend(b"z")
+    return len(s)
+
+# @ verify
+# @ ensures result == len(xs)
+async def buggy_async_append(xs: list[int]) -> int:
+    xs.append(1)
+    return len(xs)
+
+# @ verify
+# @ ensures result == len(xs)
+def handles_cyclic_and_lock(xs: list[object]) -> int:
+    return len(xs)
+"""
+    mod = _load_temp_module(tmp_path, "mod_mutable_snap", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 6
+
+        caller_list = [10, 20]
+        with pytest.raises(ContractViolationError) as exc1:
+            mod.buggy_append_len(caller_list)
+        assert exc1.value.kind == "ensures"
+        assert caller_list == [10, 20, 1]
+
+        caller_list2 = [10, 20]
+        assert mod.good_append_len(caller_list2) == 3
+        assert caller_list2 == [10, 20, 1]
+
+        nested: dict[str, list[int]] = {"items": [1, 2]}
+        with pytest.raises(ContractViolationError):
+            mod.buggy_nested_dict_mutate(nested)
+        assert nested["items"] == [1, 2, 99]
+
+        with pytest.raises(ContractViolationError):
+            mod.buggy_set_and_bytearray({1}, bytearray(b"a"))
+
+        with pytest.raises(ContractViolationError):
+            asyncio.run(mod.buggy_async_append([1, 2]))
+
+        # Self-referential cycle and uncopyable Lock inside list snapshot cleanly.
+        cyclic: list[object] = [threading.Lock()]
+        cyclic.append(cyclic)
+        assert mod.handles_cyclic_and_lock(cyclic) == 2
+        assert stats.violations == 4
+    finally:
+        sys.modules.pop("mod_mutable_snap", None)
+
+
+def test_property_setter_wrapping_preserves_descriptor_and_catches_violation(
+    tmp_path: Path,
+) -> None:
+    source = """\
+class Counter:
+    def __init__(self, initial: int = 0) -> None:
+        self._x = initial
+
+    @property
+    def x(self) -> int:
+        \"\"\"Current non-negative counter value.\"\"\"
+        return self._x
+
+    # @ verify
+    # @ requires value >= 0
+    @x.setter
+    def x(self, value: int) -> None:
+        self._x = value
+
+    @x.deleter
+    def x(self) -> None:
+        self._x = 0
+
+
+class BothChecked:
+    def __init__(self, initial: int = 0) -> None:
+        self._v = initial
+
+    # @ verify
+    # @ ensures result >= 0
+    @property
+    def v(self) -> int:
+        \"\"\"Checked on both get and set.\"\"\"
+        return self._v
+
+    # @ verify
+    # @ requires value >= 0
+    @v.setter
+    def v(self, value: int) -> None:
+        self._v = value
+"""
+    mod = _load_temp_module(tmp_path, "mod_prop_setter", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 3
+        # Idempotent re-wrap.
+        assert wrap_module_contracts(mod, stats=stats) == 0
+
+        prop_desc = mod.Counter.__dict__["x"]
+        assert isinstance(prop_desc, property)
+        assert prop_desc.__doc__ == "Current non-negative counter value."
+        assert prop_desc.fget is not None
+        assert not pv._is_wrapped(prop_desc.fget)
+        assert prop_desc.fset is not None
+        assert pv._is_wrapped(prop_desc.fset)
+        assert prop_desc.fdel is not None
+
+        c = mod.Counter(5)
+        assert c.x == 5
+        c.x = 12
+        assert c.x == 12
+        with pytest.raises(ContractViolationError) as exc_info:
+            c.x = -1
+        assert exc_info.value.kind == "requires"
+        assert exc_info.value.callable_name == "Counter.x"
+        assert c.x == 12
+        del c.x
+        assert c.x == 0
+
+        # Both getter and setter wrapped on BothChecked.v.
+        both_desc = mod.BothChecked.__dict__["v"]
+        assert isinstance(both_desc, property)
+        assert both_desc.__doc__ == "Checked on both get and set."
+        assert pv._is_wrapped(both_desc.fget)
+        assert pv._is_wrapped(both_desc.fset)
+
+        b = mod.BothChecked(3)
+        assert b.v == 3
+        with pytest.raises(ContractViolationError) as set_exc:
+            b.v = -5
+        assert set_exc.value.kind == "requires"
+        b._v = -9
+        with pytest.raises(ContractViolationError) as get_exc:
+            _ = b.v
+        assert get_exc.value.kind == "ensures"
+    finally:
+        sys.modules.pop("mod_prop_setter", None)
+
+
+def test_swallowed_contract_violation_fails_pytest_session(tmp_path: Path) -> None:
+    (tmp_path / "swallow_app.py").write_text(
+        """\
+# @ verify
+# @ ensures result > 0
+def broken_inner() -> int:
+    return -5
+
+
+def outer_swallowing_exceptions() -> int:
+    try:
+        return broken_inner()
+    except Exception:
+        return 42
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_swallow.py").write_text(
+        """\
+import swallow_app
+
+
+def test_passes_despite_swallowed_violation() -> None:
+    assert swallow_app.outer_swallowing_exceptions() == 42
+""",
+        encoding="utf-8",
+    )
+    res = _run_pytest_subprocess(tmp_path, "--leesh-verify", "test_swallow.py")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "1 violation(s)" in res.stdout
+    assert "swallowed ContractViolationError" in res.stdout
+    assert "leesh ensures violation in broken_inner" in res.stdout
+
+
+def test_err_ensures_excludes_unexpected_python_bug_exceptions(tmp_path: Path) -> None:
+    source = """\
+# @ verify
+# @ ensures x <= 0 => result.Err?
+# @ ensures x > 0 => result.Ok? and result.value == x
+def may_bug(x: int, mode: str) -> int:
+    if mode == "attr":
+        raise AttributeError("unexpected typo")
+    if mode == "assert":
+        raise AssertionError("internal invariant broken")
+    if mode == "name":
+        raise NameError("missing_symbol")
+    if x <= 0:
+        raise ValueError("domain error")
+    return x
+
+# @ verify
+# @ ensures x <= 0 => result.Err? and isinstance(result.error, AttributeError)
+# @ ensures x > 0 => result.Ok? and result.value == x
+def explicit_attr_err(x: int) -> int:
+    if x <= 0:
+        raise AttributeError("explicitly modeled")
+    return x
+"""
+    mod = _load_temp_module(tmp_path, "mod_err_boxing", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 2
+
+        # Ordinary ValueError IS boxed as Result.Err and checked against ensures.
+        with pytest.raises(ValueError, match="domain error"):
+            mod.may_bug(0, "ok")
+        assert stats.ensures_checked == 2
+
+        # Unexpected AttributeError on x <= 0 is NOT boxed as Result.Err!
+        ensures_before = stats.ensures_checked
+        with pytest.raises(AttributeError, match="unexpected typo"):
+            mod.may_bug(0, "attr")
+        assert stats.ensures_checked == ensures_before
+
+        # Unexpected AttributeError on x > 0 propagates untouched (not masked as violation).
+        with pytest.raises(AttributeError, match="unexpected typo"):
+            mod.may_bug(5, "attr")
+        assert stats.violations == 0
+
+        # AssertionError and NameError are also NOT boxed as Result.Err.
+        with pytest.raises(AssertionError, match="internal invariant"):
+            mod.may_bug(0, "assert")
+        with pytest.raises(NameError, match="missing_symbol"):
+            mod.may_bug(0, "name")
+        assert stats.ensures_checked == ensures_before
+
+        # Explicitly referenced AttributeError IS boxed and checked.
+        with pytest.raises(AttributeError, match="explicitly modeled"):
+            mod.explicit_attr_err(0)
+        assert stats.ensures_checked == ensures_before + 2
+    finally:
+        sys.modules.pop("mod_err_boxing", None)
+
+
+def test_assume_pure_flag_opt_in(tmp_path: Path) -> None:
+    (tmp_path / "axioms.py").write_text(
+        """\
+# @ verify
+# @ ensures result == x + 1
+def verified_inc(x: int) -> int:
+    return x + 1
+
+
+# @ assume_pure
+# @ ensures result >= 0
+def buggy_axiom(x: int) -> int:
+    return -abs(x) - 1
+
+
+# @ assume_pure
+def bare_assume_pure(x: int) -> int:
+    return x
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_axioms.py").write_text(
+        """\
+import axioms
+
+
+def test_calls() -> None:
+    assert axioms.verified_inc(1) == 2
+    assert axioms.buggy_axiom(3) == -4
+    assert axioms.bare_assume_pure(5) == 5
+""",
+        encoding="utf-8",
+    )
+    # Default --leesh-verify skips #@ assume_pure functions for backwards compatibility.
+    default_run = _run_pytest_subprocess(tmp_path, "--leesh-verify", "test_axioms.py")
+    assert default_run.returncode == 0, default_run.stdout + default_run.stderr
+    assert "across 1 function(s)" in default_run.stdout
+
+    # Opt-in --leesh-verify-assume-pure wraps #@ assume_pure functions with #@ ensures!
+    axiom_run = _run_pytest_subprocess(
+        tmp_path, "--leesh-verify", "--leesh-verify-assume-pure", "test_axioms.py"
+    )
+    assert axiom_run.returncode == 1, axiom_run.stdout + axiom_run.stderr
+    assert "leesh ensures violation in buggy_axiom" in axiom_run.stdout
+    assert "across 2 function(s)" in axiom_run.stdout
+
+
+def test_xdist_worker_aggregation_and_gates() -> None:
+    lines: list[str] = []
+
+    class _FakeReporter:
+        def write_sep(self, sep: str, title: str) -> None:
+            lines.append(f"{sep} {title}")
+
+        def write_line(self, text: str) -> None:
+            lines.append(text)
+
+    class _FakeConfig:
+        def __init__(
+            self,
+            *,
+            worker: bool = False,
+            numprocesses: int | None = None,
+            report_skips: bool = False,
+        ) -> None:
+            if worker:
+                self.workerinput: dict[str, object] = {"workerid": "gw0"}
+                self.workeroutput: dict[str, object] = {}
+            self._numprocesses = numprocesses
+            self._report_skips = report_skips
+
+        def getoption(self, name: str, default: object = None) -> object:
+            if name == "--leesh-verify":
+                return True
+            if name == "numprocesses":
+                return self._numprocesses
+            if name == "--leesh-verify-report-skips":
+                return self._report_skips
+            return default
+
+    class _FakeSession:
+        def __init__(self, config: _FakeConfig, exitstatus: pytest.ExitCode) -> None:
+            self.config = config
+            self.exitstatus = exitstatus
+
+    class _FakeNode:
+        def __init__(self, workeroutput: dict[str, object]) -> None:
+            self.workerinput: dict[str, object] = {}
+            self.workeroutput = workeroutput
+
+    old_stats = pv._SESSION.stats
+    old_active = pv._SESSION.active
+    old_merged = pv._SESSION.xdist_workers_merged
+    old_min_cov = pv._SESSION.min_coverage
+    old_min_cov_failed = pv._SESSION.min_coverage_failed
+    old_swallowed = pv._SESSION.swallowed_violations
+    old_report_skips = pv._SESSION.report_skips
+    try:
+        # Simulate worker 0 finishing and publishing stats to config.workeroutput.
+        w0_cfg = _FakeConfig(worker=True)
+        pv._SESSION.active = True
+        pv._SESSION.stats = RuntimeStats(
+            calls_checked=3,
+            functions_wrapped=2,
+            requires_checked=3,
+            ensures_checked=4,
+            static_only_skipped=1,
+            eval_error_skipped=0,
+            violations=0,
+            skip_details={"[static-only] a.py:1 (f): Ghost(x) — sidecar helper 'Ghost'": 1},
+            wrapped_function_keys={"a.py:f:1", "a.py:g:10"},
+        )
+        pv.pytest_sessionfinish(_FakeSession(w0_cfg, pytest.ExitCode.OK), pytest.ExitCode.OK)
+        assert "leesh_verify_stats" in w0_cfg.workeroutput
+
+        # Simulate worker 1 wrapping the SAME 2 functions plus 1 swallowed violation.
+        w1_cfg = _FakeConfig(worker=True)
+        pv._SESSION.stats = RuntimeStats(
+            calls_checked=4,
+            functions_wrapped=2,
+            requires_checked=4,
+            ensures_checked=5,
+            static_only_skipped=1,
+            eval_error_skipped=2,
+            violations=1,
+            violation_messages=["leesh ensures violation in g (a.py:10): result > 0"],
+            skip_details={
+                "[static-only] a.py:1 (f): Ghost(x) — sidecar helper 'Ghost'": 1,
+                "[eval-error] a.py:10 (g): missing_var > 0 — NameError: missing_var": 2,
+            },
+            wrapped_function_keys={"a.py:f:1", "a.py:g:10"},
+        )
+        w1_session = _FakeSession(w1_cfg, pytest.ExitCode.OK)
+        pv.pytest_sessionfinish(w1_session, pytest.ExitCode.OK)
+        assert w1_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+
+        # Controller configures nodes, merges both worker outputs, and runs sessionfinish + summary.
+        ctrl_cfg = _FakeConfig(numprocesses=2, report_skips=True)
+        pv._SESSION.stats = RuntimeStats()
+        pv._SESSION.xdist_workers_merged = 0
+        pv._SESSION.min_coverage = 10
+        pv._SESSION.min_coverage_failed = False
+        pv._SESSION.swallowed_violations = False
+        pv._SESSION.report_skips = True
+
+        node0 = _FakeNode(w0_cfg.workeroutput)
+        node1 = _FakeNode(w1_cfg.workeroutput)
+        pv.pytest_configure_node(node0)
+        assert node0.workerinput["leesh_verify_active"] is True
+        pv.pytest_testnodedown(node0, None)
+        pv.pytest_testnodedown(node1, None)
+
+        agg = pv._SESSION.stats
+        assert agg.calls_checked == 7
+        # Deduplicated across both workers (not 2 + 2 = 4)!
+        assert agg.functions_wrapped == 2
+        assert agg.requires_checked == 7
+        assert agg.ensures_checked == 9
+        assert agg.static_only_skipped == 2
+        assert agg.eval_error_skipped == 2
+        assert agg.violations == 1
+
+        ctrl_session = _FakeSession(ctrl_cfg, pytest.ExitCode.OK)
+        pv.pytest_sessionfinish(ctrl_session, pytest.ExitCode.OK)
+        assert ctrl_session.exitstatus == pytest.ExitCode.TESTS_FAILED
+        assert pv._SESSION.swallowed_violations is True
+        assert pv._SESSION.min_coverage_failed is True
+
+        pv.pytest_terminal_summary(_FakeReporter(), ctrl_session.exitstatus, ctrl_cfg)
+        output = "\n".join(lines)
+        assert "7 call(s) checked across 2 function(s)" in output
+        assert "2 static-only clause(s) skipped, 2 eval-error skipped" in output
+        assert "leesh skipped clauses:" in output
+        assert "(2x)" in output
+        assert "swallowed ContractViolationError" in output
+        assert "minimum coverage not met (7 call(s) checked < required 10)" in output
+    finally:
+        pv._SESSION.stats = old_stats
+        pv._SESSION.active = old_active
+        pv._SESSION.xdist_workers_merged = old_merged
+        pv._SESSION.min_coverage = old_min_cov
+        pv._SESSION.min_coverage_failed = old_min_cov_failed
+        pv._SESSION.swallowed_violations = old_swallowed
+        pv._SESSION.report_skips = old_report_skips
+
+
+def test_eval_error_vs_static_only_skips_report_skips_and_min_coverage_e2e(tmp_path: Path) -> None:
+    # Verify compile-error skip tracking directly.
+    bad_clause = ContractClause(
+        kind="ensures",
+        line=1,
+        raw="bad syntax",
+        python_expr="1 +",
+    )
+    bad_contract = CallableContracts(
+        qualname="f",
+        file_path="inline.py",
+        def_line=1,
+        verify=True,
+        requires=(),
+        ensures=(bad_clause,),
+    )
+    compile_stats = RuntimeStats()
+    wrapped = wrap_callable_contracts(lambda x: x, bad_contract, {}, stats=compile_stats)
+    assert wrapped(1) == 1
+    assert compile_stats.eval_error_skipped == 1
+    assert compile_stats.static_only_skipped == 0
+    assert any("compile error" in k for k in compile_stats.skip_details)
+
+    # E2E pytest check for --leesh-verify-report-skips and --leesh-verify-min-coverage.
+    (tmp_path / "skips_mod.py").write_text(
+        """\
+# @ spec predicate local_ghost(x: int) {
+# @   x >= 0
+# @ }
+
+# @ verify
+# @ requires forall i, j :: 0 <= i < j < 2 ==> i < j
+# @ requires local_ghost(x)
+# @ requires SidecarPred(x)
+# @ ensures typo_var == x
+# @ ensures result == x + 1
+def compute(x: int) -> int:
+    return x + 1
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_skips.py").write_text(
+        """\
+import skips_mod
+
+
+def test_compute() -> None:
+    assert skips_mod.compute(4) == 5
+""",
+        encoding="utf-8",
+    )
+
+    rep = _run_pytest_subprocess(
+        tmp_path,
+        "--leesh-verify",
+        "--leesh-verify-report-skips",
+        "--leesh-verify-min-coverage=1",
+        "test_skips.py",
+    )
+    assert rep.returncode == 0, rep.stdout + rep.stderr
+    assert "3 static-only clause(s) skipped, 1 eval-error skipped" in rep.stdout
+    assert "leesh skipped clauses:" in rep.stdout
+    assert "[static-only]" in rep.stdout
+    assert "[eval-error]" in rep.stdout
+    assert "typo_var" in rep.stdout
+
+    # Min coverage gate fails when fewer than N calls were checked.
+    low_cov = _run_pytest_subprocess(
+        tmp_path,
+        "--leesh-verify",
+        "--leesh-verify-min-coverage=5",
+        "test_skips.py",
+    )
+    assert low_cov.returncode == 1, low_cov.stdout + low_cov.stderr
+    assert "minimum coverage not met (1 call(s) checked < required 5)" in low_cov.stdout

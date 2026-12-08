@@ -2,9 +2,9 @@
 
 use crate::verify::emit_dafny::format_expr_for_spec;
 use crate::verify::ir::{
-    BinOp, ConstDecl, DataclassDecl, DataclassField, EnumDecl, Expr, FnBody, FunctionDecl,
-    MatchPattern, ModuleIr, Param, PreludeNeeds, SourceLoc, Stmt, TimeDeltaArg, Type, UnaryOp,
-    UnionDecl, UnionVariant, dafny_module_name, sanitize_ident, to_snake_case_ident,
+    BinOp, ConstDecl, DataclassDecl, DataclassField, EnumDecl, EnumKind, Expr, FnBody,
+    FunctionDecl, MatchPattern, ModuleIr, Param, PreludeNeeds, SourceLoc, Stmt, TimeDeltaArg, Type,
+    UnaryOp, UnionDecl, UnionVariant, dafny_module_name, sanitize_ident, to_snake_case_ident,
 };
 use crate::verify::ir_ops::{
     collect_binder_names, collect_enum_value_uses_expr, collect_enum_value_uses_fn,
@@ -421,22 +421,42 @@ fn line_has_verify_marker(line: &str) -> bool {
     after_at.trim() == "verify"
 }
 
-/// Check whether a target Python file contains any `#@ verify` or `# @ verify` marker.
-pub fn file_has_verify_markers(target_path: &Path) -> bool {
+/// Check whether a target Python file contains any `#@ verify` or `# @ verify` marker,
+/// propagating spec extraction errors instead of swallowing them.
+pub fn check_verify_markers(target_path: &Path) -> Result<bool, VerifyError> {
     let Ok(source) = std::fs::read_to_string(target_path) else {
-        return false;
+        return Ok(false);
     };
     if !source.lines().any(line_has_verify_marker) {
-        return false;
+        return Ok(false);
     }
     let Ok(parsed) = ruff_python_parser::parse_module(&source) else {
-        return true;
+        return Ok(true);
     };
+    // Only treat `#@ verify` / `# @ verify` as real markers when they appear in actual
+    // Python comments (never inside string literals / docstrings).
+    let has_comment_marker = parsed.tokens().iter().any(|tok| {
+        tok.kind() == py::token::TokenKind::Comment
+            && line_has_verify_marker(
+                &source[tok.range().start().to_usize()..tok.range().end().to_usize()],
+            )
+    });
+    if !has_comment_marker {
+        return Ok(false);
+    }
     let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
     let line_index = LineIndex::new(&source);
     extract_file_specs(&source, &stmts, &line_index)
         .map(|s| s.has_any_verify_marker())
-        .unwrap_or_else(|e| !e.contains("not attached to any `def`"))
+        .map_err(VerifyError::new)
+}
+
+/// Check whether a target Python file contains any `#@ verify` or `# @ verify` marker.
+/// Fails closed (`true`) when a file contains a real `#@ verify` comment whose spec
+/// fails extraction (e.g. unattached `#@ requires` / `#@ verify`), so auto-discovery
+/// never silently skips broken verification targets.
+pub fn file_has_verify_markers(target_path: &Path) -> bool {
+    check_verify_markers(target_path).unwrap_or(true)
 }
 
 fn is_top_level_dafny_decl_start(trimmed: &str) -> bool {
@@ -3788,6 +3808,554 @@ def scale(n: int) -> int:
             run_dafny_verify(&dafny_bin, &dir, "custom", &emitted.code);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_dafny_expect_fail(dafny_bin: &Path, dir: &Path, name: &str, code: &str) {
+        let dfy = dir.join(format!("{name}.dfy"));
+        std::fs::write(&dfy, code).unwrap();
+        let output = std::process::Command::new(dafny_bin)
+            .args(["verify", "--verification-time-limit", "30"])
+            .arg(&dfy)
+            .output()
+            .expect("failed to execute dafny");
+        assert!(
+            !output.status.success(),
+            "Dafny verification unexpectedly SUCCEEDED for {name} (expected failure):\n--- Generated Dafny ---\n{code}"
+        );
+    }
+
+    #[test]
+    fn v028_sorted_key_binder_collision_and_reverse_soundness() {
+        // 1. Captured `i` and `j` must NOT collide with `sorted()` quantifier binders
+        // and allow proving `ensures false`!
+        let dir = write_test_dir(
+            "v028_sorted_collision",
+            &[
+                (
+                    "src/unsound_probe.py",
+                    r#"
+# @ verify
+# @ ensures false
+def collide(i: int, j: int) -> list[int]:
+    return sorted([0, 1, 2], key=lambda x: x * (3 - 2 * (j - i)))
+"#,
+                ),
+                (
+                    "src/valid_sorted.py",
+                    r#"
+# @ verify
+# @ ensures len(result) == len(xs)
+# @ ensures not rev => forall a, b :: 0 <= a < b < len(result) => result[a] + ord_i + ord_j <= result[b] + ord_i + ord_j
+# @ ensures rev => forall a, b :: 0 <= a < b < len(result) => result[a] + ord_i + ord_j >= result[b] + ord_i + ord_j
+def dynamic_sorted(ord_i: int, ord_j: int, xs: list[int], rev: bool) -> list[int]:
+    return sorted(xs, key=lambda x: x + ord_i + ord_j, reverse=rev)
+
+# @ verify
+# @ ensures len(result) == len(xs)
+# @ ensures not rev => forall a, b :: 0 <= a < b < len(result) => result[a] <= result[b]
+# @ ensures rev => forall a, b :: 0 <= a < b < len(result) => result[a] >= result[b]
+def dynamic_sorted_plain(xs: list[int], rev: bool) -> list[int]:
+    return sorted(xs, reverse=rev)
+"#,
+                ),
+                (
+                    "src/bad_kwarg.py",
+                    r#"
+# @ verify
+def bad_kw(xs: list[int]) -> list[int]:
+    return sorted(xs, bogus=True)
+"#,
+                ),
+            ],
+        );
+
+        let probe_report = lower_file_with_report(
+            &dir.join("src/unsound_probe.py"),
+            "unsound_probe",
+            "src/unsound_probe.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let probe_emitted = emit_dafny::emit_module_with_map(&probe_report.ir);
+        assert!(
+            probe_emitted.code.contains("forall ord_i, ord_j ::"),
+            "expected fresh ord_i/ord_j binders:\n{}",
+            probe_emitted.code
+        );
+
+        let valid_report = lower_file_with_report(
+            &dir.join("src/valid_sorted.py"),
+            "valid_sorted",
+            "src/valid_sorted.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let valid_emitted = emit_dafny::emit_module_with_map(&valid_report.ir);
+        assert!(
+            valid_emitted.code.contains("ord_i_1") && valid_emitted.code.contains("ord_j_1"),
+            "expected numeric suffixes when ord_i/ord_j are captured:\n{}",
+            valid_emitted.code
+        );
+        assert!(
+            valid_emitted.code.contains("if rev_1 then")
+                || valid_emitted.code.contains("if rev then"),
+            "expected dynamic reverse condition:\n{}",
+            valid_emitted.code
+        );
+
+        let bad_err = lower_file_with_report(
+            &dir.join("src/bad_kwarg.py"),
+            "bad_kwarg",
+            "src/bad_kwarg.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(
+            bad_err
+                .message
+                .contains("unsupported keyword argument `bogus`"),
+            "unexpected error: {}",
+            bad_err.message
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_expect_fail(&dafny_bin, &dir, "unsound_probe", &probe_emitted.code);
+            run_dafny_verify(&dafny_bin, &dir, "valid_sorted", &valid_emitted.code);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v028_floor_div_in_specs_and_negative_str_slices_e2e() {
+        let dir = write_test_dir(
+            "v028_floor_div_and_slices",
+            &[
+                (
+                    "src/good.py",
+                    r#"
+# @ verify
+# @ ensures result == x // 2
+def half(x: int) -> int:
+    return x // 2
+
+# @ verify
+# @ ensures result == "ab"
+def neg_prefix() -> str:
+    return "abc"[:-1]
+
+# @ verify
+# @ ensures result == "bc"
+def neg_suffix() -> str:
+    return "abc"[-2:]
+
+# @ verify
+# @ ensures result == "b"
+def neg_range() -> str:
+    return "abc"[-2:-1]
+
+# @ verify
+# @ ensures result == ""
+def neg_clamp_prefix() -> str:
+    return "abc"[:-5]
+
+# @ verify
+# @ ensures result == "abc"
+def neg_clamp_suffix() -> str:
+    return "abc"[-5:]
+
+# @ verify
+# @ ensures result == "bc"
+def clamp_range() -> str:
+    return "abc"[1:10]
+"#,
+                ),
+                (
+                    "src/bad_half.py",
+                    r#"
+# @ verify
+# @ ensures result == x // 2
+def buggy_half(x: int) -> int:
+    return x
+"#,
+                ),
+            ],
+        );
+
+        let good_report = lower_file_with_report(
+            &dir.join("src/good.py"),
+            "good",
+            "src/good.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let good_emitted = emit_dafny::emit_module_with_map(&good_report.ir);
+        assert!(good_emitted.code.contains("PyFloorDiv(x, 2)"));
+        assert!(good_emitted.code.contains("function SliceRange("));
+
+        let bad_report = lower_file_with_report(
+            &dir.join("src/bad_half.py"),
+            "bad_half",
+            "src/bad_half.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let bad_emitted = emit_dafny::emit_module_with_map(&bad_report.ir);
+        assert!(
+            bad_emitted
+                .code
+                .contains("ensures result == PyFloorDiv(x, 2)"),
+            "expected PyFloorDiv in ensures:\n{}",
+            bad_emitted.code
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "good", &good_emitted.code);
+            run_dafny_expect_fail(&dafny_bin, &dir, "bad_half", &bad_emitted.code);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v028_option_falsy_or_default_and_enum_soundness_e2e() {
+        let dir = write_test_dir(
+            "v028_option_and_enum",
+            &[
+                (
+                    "src/good.py",
+                    r#"
+from enum import Enum, IntEnum, StrEnum
+
+class Color(Enum):
+    RED = "red"
+    EMPTY = ""
+
+class Tag(StrEnum):
+    EMPTY = ""
+    OK = "ok"
+
+class Level(IntEnum):
+    ZERO = 0
+    ONE = 1
+
+# @ verify
+# @ ensures limit == Some(0) => result == 10
+# @ ensures limit == None => result == 10
+# @ ensures limit == Some(5) => result == 5
+def opt_int_or(limit: int | None) -> int:
+    return limit or 10
+
+# @ verify
+# @ ensures flag == Some(False) => result == True
+# @ ensures flag == None => result == True
+def opt_bool_or(flag: bool | None) -> bool:
+    return flag or True
+
+# @ verify
+# @ ensures items == Some([]) => result == [1]
+# @ ensures items == None => result == [1]
+def opt_seq_or(items: list[int] | None) -> list[int]:
+    return items or [1]
+
+# @ verify
+# @ ensures x == Some(0) => result is None
+# @ ensures x == Some(3) => result == Some(3)
+def opt_int_or_none(x: int | None) -> int | None:
+    return x or None
+
+# @ verify
+# @ ensures result == False
+def plain_enum_not_eq_str(c: Color) -> bool:
+    return c == "red"
+
+# @ verify
+# @ ensures result == True
+def plain_enum_always_truthy(c: Color) -> bool:
+    return bool(c)
+
+# @ verify
+# @ ensures t == Tag.EMPTY => result == False
+# @ ensures t == Tag.OK => result == True
+def str_enum_truthiness(t: Tag) -> bool:
+    return bool(t)
+
+# @ verify
+# @ ensures lv == Level.ZERO => result == False
+# @ ensures lv == Level.ONE => result == True
+def int_enum_truthiness(lv: Level) -> bool:
+    return bool(lv)
+
+# @ verify
+# @ ensures result == False
+def int_enum_not_eq_str(lv: Level) -> bool:
+    return lv == "0"
+
+# @ verify
+# @ ensures lv == Level.ZERO => result == True
+def int_enum_eq_int(lv: Level) -> bool:
+    return lv == 0
+
+# @ verify
+# @ ensures result == True
+def bool_is_int(b: bool) -> bool:
+    return isinstance(b, int)
+"#,
+                ),
+                (
+                    "src/bad_auto_enum.py",
+                    r#"
+from enum import Enum, auto
+
+class AutoEnum(Enum):
+    A = auto()
+    B = auto()
+
+# @ verify
+def use_auto(x: AutoEnum) -> bool:
+    return x == AutoEnum.A
+"#,
+                ),
+            ],
+        );
+
+        let good_report = lower_file_with_report(
+            &dir.join("src/good.py"),
+            "good",
+            "src/good.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let good_emitted = emit_dafny::emit_module_with_map(&good_report.ir);
+
+        let auto_err = lower_file_with_report(
+            &dir.join("src/bad_auto_enum.py"),
+            "bad_auto_enum",
+            "src/bad_auto_enum.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(
+            auto_err.message.contains("unsupported non-literal value"),
+            "expected non-literal enum error, got: {}",
+            auto_err.message
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "good", &good_emitted.code);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v028_time_unit_calendar_and_fail_closed_soundness_e2e() {
+        let dir = write_test_dir(
+            "v028_time_and_fail_closed",
+            &[
+                (
+                    "src/time_ok.py",
+                    r#"
+from datetime import date, datetime, time, timedelta
+
+# @ verify
+# @ ensures Weekday(0) == 3
+# @ ensures Weekday(DATE_MAX) == 4
+def check_epoch_and_date_max() -> int:
+    return date.max.weekday()
+
+# @ verify
+# @ ensures result == dt + 3600000000
+def add_hour_in_us_module(dt: datetime) -> datetime:
+    _tiny = timedelta(microseconds=1)
+    cur = dt
+    cur += timedelta(hours=1)
+    return cur
+
+# @ verify
+# @ ensures result == d + 2
+def add_td_var_to_date(d: date) -> date:
+    td = timedelta(days=2)
+    return d + td
+
+# @ verify
+# @ ensures d1 == d2 + 2 => result == True
+# @ ensures d1 == d2 + 1 => result == False
+def date_diff_gt_one_day(d1: date, d2: date) -> bool:
+    return (d1 - d2) > timedelta(days=1)
+
+# @ verify
+# @ ensures result == d * 86400000000 + 3600000500
+def combine_with_us(d: date) -> datetime:
+    return datetime.combine(d, time(1, 0, 0, 500))
+"#,
+                ),
+                (
+                    "src/td_overflow.py",
+                    r#"
+from datetime import timedelta
+
+# @ verify
+def huge_td() -> timedelta:
+    return timedelta(days=10_000_000_000)
+"#,
+                ),
+                (
+                    "src/try_finally.py",
+                    r#"
+from uuid import UUID
+
+# @ verify
+def parse_with_finally(s: str) -> UUID | None:
+    try:
+        return UUID(s)
+    except ValueError:
+        return None
+    finally:
+        x = 1
+"#,
+                ),
+                (
+                    "src/bad_pow.py",
+                    r#"
+# @ verify
+def neg_pow(e: int) -> int:
+    return 2 ** e
+"#,
+                ),
+                (
+                    "src/bad_split.py",
+                    r#"
+# @ verify
+def empty_sep(s: str) -> list[str]:
+    return s.split("", 1)
+"#,
+                ),
+                (
+                    "src/bad_rpartition.py",
+                    r#"
+# @ verify
+def empty_rpart(s: str) -> tuple[str, str, str]:
+    return s.rpartition("")
+"#,
+                ),
+                (
+                    "src/bad_discard.py",
+                    r#"
+# @ verify
+def oob_discard(xs: list[int]) -> int:
+    _ = xs[0]
+    return 1
+"#,
+                ),
+                (
+                    "src/bad_eager_get.py",
+                    r#"
+# @ verify
+# @ requires k in d
+def eager_div_zero(d: dict[str, int], k: str) -> int:
+    return d.get(k, 1 // 0)
+"#,
+                ),
+                (
+                    "src/bad_strict_zip.py",
+                    r#"
+# @ verify
+def mismatched_zip(a: list[int], b: list[int]) -> int:
+    total = 0
+    for x, y in zip(a, b, strict=True):
+        total += x + y
+    return total
+"#,
+                ),
+                (
+                    "src/unattached_marker.py",
+                    r#"
+# @ verify
+# @ requires x > 0
+
+def detached(x: int) -> int:
+    return x
+"#,
+                ),
+            ],
+        );
+
+        let time_report = lower_file_with_report(
+            &dir.join("src/time_ok.py"),
+            "time_ok",
+            "src/time_ok.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let time_emitted = emit_dafny::emit_module_with_map(&time_report.ir);
+
+        // Compile-time rejections
+        let td_err = lower_file_with_report(
+            &dir.join("src/td_overflow.py"),
+            "td_overflow",
+            "src/td_overflow.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(td_err.message.contains("overflow"), "{}", td_err.message);
+
+        let finally_err = lower_file_with_report(
+            &dir.join("src/try_finally.py"),
+            "try_finally",
+            "src/try_finally.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap_err();
+        assert!(
+            finally_err.message.contains("finally"),
+            "{}",
+            finally_err.message
+        );
+
+        // Discovery fail-closed check for unattached `# @ verify`
+        let unattached = dir.join("src/unattached_marker.py");
+        assert!(
+            file_has_verify_markers(&unattached),
+            "unattached # @ verify must NOT be silently skipped by discovery"
+        );
+        assert!(
+            check_verify_markers(&unattached).is_err(),
+            "check_verify_markers must surface unattached spec error"
+        );
+
+        // Dafny verification: `time_ok` MUST pass; all 6 unsound probes MUST fail!
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "time_ok", &time_emitted.code);
+            for probe in [
+                "bad_pow",
+                "bad_split",
+                "bad_rpartition",
+                "bad_discard",
+                "bad_eager_get",
+                "bad_strict_zip",
+            ] {
+                let rel = format!("src/{probe}.py");
+                let rep = lower_file_with_report(
+                    &dir.join(&rel),
+                    probe,
+                    &rel,
+                    vec![dir.join("src")],
+                    Some(&dir),
+                )
+                .unwrap();
+                let em = emit_dafny::emit_module_with_map(&rep.ir);
+                run_dafny_expect_fail(&dafny_bin, &dir, probe, &em.code);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

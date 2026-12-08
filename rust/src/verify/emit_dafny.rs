@@ -1,8 +1,8 @@
 //! Idiomatic, warning-free Dafny 4.11 code emitter from `ModuleIr`, with line-level source mapping.
 
 use crate::verify::ir::{
-    BinOp, ConstDecl, DataclassDecl, EnumDecl, Expr, FnBody, FunctionDecl, MatchPattern, ModuleIr,
-    Param, PreludeNeeds, SourceLoc, Stmt, TimeDeltaArg, UnaryOp, UnionDecl,
+    BinOp, ConstDecl, DataclassDecl, EnumDecl, EnumKind, Expr, FnBody, FunctionDecl, MatchPattern,
+    ModuleIr, Param, PreludeNeeds, SourceLoc, Stmt, TimeDeltaArg, UnaryOp, UnionDecl,
 };
 use crate::verify::spec::normalize_spec_decl_ghost;
 use std::fmt::Write;
@@ -422,6 +422,7 @@ impl Emitter {
             || p.collapse_whitespace
             || p.slice_prefix
             || p.slice_suffix
+            || p.slice_range
             || p.join_str
             || p.strip_casefold
             || p.casefold
@@ -503,14 +504,17 @@ impl Emitter {
         }
         if p.date_max {
             sep(self);
-            self.emit_line("  const DATE_MAX: Date := 3652059");
+            // Days from Unix epoch 1970-01-01 to 9999-12-31 (aligned with DateOf epoch;
+            // Weekday(DATE_MAX) == (2932896 + 3) % 7 == 4 == Friday, matching Python date.max).
+            self.emit_line("  const DATE_MAX: Date := 2932896");
         }
         if p.weekday {
             sep(self);
+            // 1970-01-01 (day 0) is Thursday (weekday 3 in Python: Mon=0..Sun=6).
             self.emit_line("  function Weekday(d: Date): int");
             self.emit_line("    ensures 0 <= Weekday(d) < 7");
             self.emit_line("  {");
-            self.emit_line("    d % 7");
+            self.emit_line("    (d + 3) % 7");
             self.emit_line("  }");
         }
         if p.date_of {
@@ -652,13 +656,12 @@ impl Emitter {
             self.emit_line("  }");
             self.emit_blank();
             self.emit_line("  function SplitFirst(s: string, sep: string): (result: seq<string>)");
+            self.emit_line("    requires |sep| > 0");
             self.emit_line("    ensures 1 <= |result| <= 2");
             self.emit_line("  {");
-            self.emit_line("    if |sep| == 0 then [s]");
-            self.emit_line("    else");
-            self.emit_line("      var idx := FindSubstr(s, sep);");
-            self.emit_line("      if idx < 0 then [s]");
-            self.emit_line("      else [s[..idx], s[idx + |sep|..]]");
+            self.emit_line("    var idx := FindSubstr(s, sep);");
+            self.emit_line("    if idx < 0 then [s]");
+            self.emit_line("    else [s[..idx], s[idx + |sep|..]]");
             self.emit_line("  }");
         }
         if p.rsplit_first || p.rpartition {
@@ -747,14 +750,13 @@ impl Emitter {
         if p.rsplit_first {
             sep(self);
             self.emit_line("  function RsplitFirst(s: string, sep: string): (result: seq<string>)");
+            self.emit_line("    requires |sep| > 0");
             self.emit_line("    ensures 1 <= |result| <= 2");
-            self.emit_line("    ensures |sep| > 0 && ContainsStr(s, sep) ==> |result| == 2");
+            self.emit_line("    ensures ContainsStr(s, sep) ==> |result| == 2");
             self.emit_line("  {");
-            self.emit_line("    if |sep| == 0 then [s]");
-            self.emit_line("    else");
-            self.emit_line("      var idx := RfindSubstr(s, sep);");
-            self.emit_line("      if idx < 0 then [s]");
-            self.emit_line("      else [s[..idx], s[idx + |sep|..]]");
+            self.emit_line("    var idx := RfindSubstr(s, sep);");
+            self.emit_line("    if idx < 0 then [s]");
+            self.emit_line("    else [s[..idx], s[idx + |sep|..]]");
             self.emit_line("  }");
         }
         if p.rpartition {
@@ -762,16 +764,13 @@ impl Emitter {
             self.emit_line(
                 "  function Rpartition(s: string, sep: string): (result: (string, string, string))",
             );
+            self.emit_line("    requires |sep| > 0");
             self.emit_line("    ensures result.0 + result.1 + result.2 == s");
-            self.emit_line(
-                "    ensures |sep| > 0 ==> (result.1 == \"\" <==> !ContainsStr(s, sep))",
-            );
+            self.emit_line("    ensures result.1 == \"\" <==> !ContainsStr(s, sep)");
             self.emit_line("  {");
-            self.emit_line("    if |sep| == 0 then (\"\", \"\", s)");
-            self.emit_line("    else");
-            self.emit_line("      var idx := RfindSubstr(s, sep);");
-            self.emit_line("      if idx < 0 then (\"\", \"\", s)");
-            self.emit_line("      else (s[..idx], sep, s[idx + |sep|..])");
+            self.emit_line("    var idx := RfindSubstr(s, sep);");
+            self.emit_line("    if idx < 0 then (\"\", \"\", s)");
+            self.emit_line("    else (s[..idx], sep, s[idx + |sep|..])");
             self.emit_line("  }");
         }
         if p.isalnum {
@@ -803,8 +802,13 @@ impl Emitter {
             self.emit_line("    ensures n >= 0 ==> |SlicePrefix(s, n)| <= n");
             self.emit_line("    ensures n >= 0 && |s| >= n ==> SlicePrefix(s, n) == s[..n]");
             self.emit_line("    ensures n >= 0 && |s| < n ==> SlicePrefix(s, n) == s");
+            self.emit_line(
+                "    ensures n < 0 && |s| + n > 0 ==> SlicePrefix(s, n) == s[..|s| + n]",
+            );
+            self.emit_line("    ensures n < 0 && |s| + n <= 0 ==> SlicePrefix(s, n) == \"\"");
             self.emit_line("  {");
-            self.emit_line("    if n <= 0 then \"\" else if |s| <= n then s else s[..n]");
+            self.emit_line("    var k := if n < 0 then |s| + n else n;");
+            self.emit_line("    if k <= 0 then \"\" else if |s| <= k then s else s[..k]");
             self.emit_line("  }");
         }
         if p.slice_suffix {
@@ -812,8 +816,28 @@ impl Emitter {
             self.emit_line("  function SliceSuffix(s: string, n: int): string");
             self.emit_line("    ensures |SliceSuffix(s, n)| <= |s|");
             self.emit_line("    ensures n > 0 && |s| > 0 ==> |SliceSuffix(s, n)| < |s|");
+            self.emit_line(
+                "    ensures n < 0 && |s| + n > 0 ==> SliceSuffix(s, n) == s[|s| + n..]",
+            );
+            self.emit_line("    ensures n < 0 && |s| + n <= 0 ==> SliceSuffix(s, n) == s");
             self.emit_line("  {");
-            self.emit_line("    if n <= 0 then s else if |s| <= n then \"\" else s[n..]");
+            self.emit_line("    var k := if n < 0 then |s| + n else n;");
+            self.emit_line("    if k <= 0 then s else if |s| <= k then \"\" else s[k..]");
+            self.emit_line("  }");
+        }
+        if p.slice_range {
+            sep(self);
+            self.emit_line("  function SliceRange(s: string, lo: int, hi: int): string");
+            self.emit_line("    ensures |SliceRange(s, lo, hi)| <= |s|");
+            self.emit_line(
+                "    ensures 0 <= lo <= hi <= |s| ==> SliceRange(s, lo, hi) == s[lo..hi]",
+            );
+            self.emit_line("  {");
+            self.emit_line("    var a := if lo < 0 then |s| + lo else lo;");
+            self.emit_line("    var b := if hi < 0 then |s| + hi else hi;");
+            self.emit_line("    var a_c := if a <= 0 then 0 else if a >= |s| then |s| else a;");
+            self.emit_line("    var b_c := if b <= 0 then 0 else if b >= |s| then |s| else b;");
+            self.emit_line("    if b_c <= a_c then \"\" else s[a_c..b_c]");
             self.emit_line("  }");
         }
         if p.join_str {
@@ -1034,10 +1058,11 @@ impl Emitter {
         if p.pow_int {
             sep(self);
             self.emit_line("  function PowInt(base: int, exp: int): (result: int)");
-            self.emit_line("    ensures base >= 1 && exp >= 0 ==> result >= 1");
-            self.emit_line("    decreases if exp > 0 then exp else 0");
+            self.emit_line("    requires exp >= 0");
+            self.emit_line("    ensures base >= 1 ==> result >= 1");
+            self.emit_line("    decreases exp");
             self.emit_line("  {");
-            self.emit_line("    if exp <= 0 then 1 else base * PowInt(base, exp - 1)");
+            self.emit_line("    if exp == 0 then 1 else base * PowInt(base, exp - 1)");
             self.emit_line("  }");
         }
         if p.map_keys_seq {
@@ -1146,33 +1171,49 @@ impl Emitter {
         }
         if e.emit_value_fn {
             self.emit_blank();
+            let val_ty = if e.kind == EnumKind::Int {
+                "int"
+            } else {
+                "string"
+            };
             self.emit_line(format!(
-                "  function {}_value(e: {}): string",
+                "  function {}_value(e: {}): {val_ty}",
                 e.name, e.name
             ));
             self.emit_line("  {");
             self.emit_line("    match e {");
             for (member, val) in &e.members {
-                self.emit_line(format!(
-                    "      case {member} => {}",
+                let rendered = if e.kind == EnumKind::Int {
+                    val.clone()
+                } else {
                     escape_dafny_string(val)
-                ));
+                };
+                self.emit_line(format!("      case {member} => {rendered}"));
             }
             self.emit_line("    }");
             self.emit_line("  }");
         }
         if e.emit_parse_fn {
             self.emit_blank();
+            let param_decl = if e.kind == EnumKind::Int {
+                "s: int"
+            } else {
+                "s: string"
+            };
             self.emit_line(format!(
-                "  function Parse{}(s: string): Option<{}>",
+                "  function Parse{}({param_decl}): Option<{}>",
                 e.name, e.name
             ));
             self.emit_line("  {");
             for (i, (member, val)) in e.members.iter().enumerate() {
                 let kw = if i == 0 { "if" } else { "else if" };
+                let rendered = if e.kind == EnumKind::Int {
+                    val.clone()
+                } else {
+                    escape_dafny_string(val)
+                };
                 self.emit_line(format!(
-                    "    {kw} s == {} then Some({}.{member})",
-                    escape_dafny_string(val),
+                    "    {kw} s == {rendered} then Some({}.{member})",
                     e.name
                 ));
             }
@@ -1719,7 +1760,7 @@ impl Emitter {
             (microseconds, 1),
         ];
 
-        let mut const_acc: i64 = 0;
+        let mut const_acc: i128 = 0;
         let mut terms: Vec<String> = Vec::new();
         for (opt_arg, factor) in entries {
             let Some(arg) = opt_arg else {
@@ -1727,8 +1768,10 @@ impl Emitter {
             };
             if !arg.is_real
                 && let Expr::IntLit(n) = arg.expr.as_ref()
+                && let Some(prod) = (*n as i128).checked_mul(factor as i128)
+                && let Some(sum) = const_acc.checked_add(prod)
             {
-                const_acc = const_acc.saturating_add(n.saturating_mul(factor));
+                const_acc = sum;
                 continue;
             }
             let term = if arg.is_real {
@@ -2134,14 +2177,17 @@ impl Emitter {
                     (second, sec_scale),
                     (microsecond, 1),
                 ];
-                let mut const_acc: i64 = 0;
+                let mut const_acc: i128 = 0;
                 let mut terms: Vec<String> = Vec::new();
                 for (opt_arg, factor) in entries {
                     let Some(arg) = opt_arg else {
                         continue;
                     };
-                    if let Expr::IntLit(n) = arg.as_ref() {
-                        const_acc = const_acc.saturating_add(n.saturating_mul(factor));
+                    if let Expr::IntLit(n) = arg.as_ref()
+                        && let Some(prod) = (*n as i128).checked_mul(factor as i128)
+                        && let Some(sum) = const_acc.checked_add(prod)
+                    {
+                        const_acc = sum;
                         continue;
                     }
                     let term = if factor == 1 {
@@ -2227,6 +2273,14 @@ impl Emitter {
                     "SliceSuffix({}, {})",
                     self.fmt_expr(s, 0),
                     self.fmt_expr(n, 0)
+                )
+            }
+            Expr::SliceRange { s, lo, hi } => {
+                format!(
+                    "SliceRange({}, {}, {})",
+                    self.fmt_expr(s, 0),
+                    self.fmt_expr(lo, 0),
+                    self.fmt_expr(hi, 0)
                 )
             }
             Expr::JoinStr { sep, xs } => {

@@ -200,6 +200,11 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
             collect_binder_names(old, out);
             collect_binder_names(new_s, out);
         }
+        Expr::SliceRange { s, lo, hi } => {
+            collect_binder_names(s, out);
+            collect_binder_names(lo, out);
+            collect_binder_names(hi, out);
+        }
         Expr::MapUpdate { map, key, val } => {
             collect_binder_names(map, out);
             collect_binder_names(key, out);
@@ -745,6 +750,11 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
             s: Box::new(subst_expr(s, var, replacement)),
             n: Box::new(subst_expr(n, var, replacement)),
         },
+        Expr::SliceRange { s, lo, hi } => Expr::SliceRange {
+            s: Box::new(subst_expr(s, var, replacement)),
+            lo: Box::new(subst_expr(lo, var, replacement)),
+            hi: Box::new(subst_expr(hi, var, replacement)),
+        },
         Expr::JoinStr { sep, xs } => Expr::JoinStr {
             sep: Box::new(subst_expr(sep, var, replacement)),
             xs: Box::new(subst_expr(xs, var, replacement)),
@@ -1258,6 +1268,11 @@ pub fn rewrite_captures(
             s: Box::new(rewrite_captures(s, narrowed_vars, self_var)),
             n: Box::new(rewrite_captures(n, narrowed_vars, self_var)),
         },
+        Expr::SliceRange { s, lo, hi } => Expr::SliceRange {
+            s: Box::new(rewrite_captures(s, narrowed_vars, self_var)),
+            lo: Box::new(rewrite_captures(lo, narrowed_vars, self_var)),
+            hi: Box::new(rewrite_captures(hi, narrowed_vars, self_var)),
+        },
         Expr::JoinStr { sep, xs } => Expr::JoinStr {
             sep: Box::new(rewrite_captures(sep, narrowed_vars, self_var)),
             xs: Box::new(rewrite_captures(xs, narrowed_vars, self_var)),
@@ -1527,6 +1542,11 @@ pub fn collect_free_vars(
             collect_free_vars(s, bound, out_vars, uses_this);
             collect_free_vars(old, bound, out_vars, uses_this);
             collect_free_vars(new_s, bound, out_vars, uses_this);
+        }
+        Expr::SliceRange { s, lo, hi } => {
+            collect_free_vars(s, bound, out_vars, uses_this);
+            collect_free_vars(lo, bound, out_vars, uses_this);
+            collect_free_vars(hi, bound, out_vars, uses_this);
         }
         Expr::TimeCtor {
             hour,
@@ -1944,6 +1964,11 @@ pub fn rewrite_union_expr(
             rewrite_union_expr(old, merged_variants, ambiguous, type_names);
             rewrite_union_expr(new_s, merged_variants, ambiguous, type_names);
         }
+        Expr::SliceRange { s, lo, hi } => {
+            rewrite_union_expr(s, merged_variants, ambiguous, type_names);
+            rewrite_union_expr(lo, merged_variants, ambiguous, type_names);
+            rewrite_union_expr(hi, merged_variants, ambiguous, type_names);
+        }
         Expr::TimeCtor {
             hour,
             minute,
@@ -2245,6 +2270,9 @@ pub fn scan_spec_text_prelude(spec: &str, p: &mut PreludeNeeds) {
     if spec.contains("SliceSuffix(") {
         p.slice_suffix = true;
     }
+    if spec.contains("SliceRange(") {
+        p.slice_range = true;
+    }
     if spec.contains("JoinStr(") {
         p.join_str = true;
     }
@@ -2434,6 +2462,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         Expr::CollapseWhitespace(_) => p.collapse_whitespace = true,
         Expr::SlicePrefix { .. } => p.slice_prefix = true,
         Expr::SliceSuffix { .. } => p.slice_suffix = true,
+        Expr::SliceRange { .. } => p.slice_range = true,
         Expr::JoinStr { .. } => p.join_str = true,
         Expr::StripCasefold(_) => p.strip_casefold = true,
         Expr::Casefold(_) => p.casefold = true,
@@ -2645,6 +2674,11 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             scan_expr_prelude(s, p);
             scan_expr_prelude(old, p);
             scan_expr_prelude(new_s, p);
+        }
+        Expr::SliceRange { s, lo, hi } => {
+            scan_expr_prelude(s, p);
+            scan_expr_prelude(lo, p);
+            scan_expr_prelude(hi, p);
         }
         Expr::TimeCtor {
             hour,
@@ -3002,6 +3036,11 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_enum_value_uses_expr(s, out);
             collect_enum_value_uses_expr(old, out);
             collect_enum_value_uses_expr(new_s, out);
+        }
+        Expr::SliceRange { s, lo, hi } => {
+            collect_enum_value_uses_expr(s, out);
+            collect_enum_value_uses_expr(lo, out);
+            collect_enum_value_uses_expr(hi, out);
         }
         Expr::MapUpdate { map, key, val } => {
             collect_enum_value_uses_expr(map, out);
