@@ -7,4 +7,5 @@ pub mod profile;
 pub mod reporting;
 pub mod rules;
 pub mod symbols;
+pub mod verify;
 pub mod workspace;

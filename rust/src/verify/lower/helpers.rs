@@ -1,0 +1,1435 @@
+//! Pure Python AST inspection and formatting helpers.
+
+use super::imports::{ImportTarget, ModuleLoader};
+use super::{DataclassMeta, VerifyError};
+use crate::verify::ir::{BinOp, Expr, Param, SourceLoc, Stmt, Type, sanitize_ident};
+use ruff_python_ast as py;
+use ruff_text_size::Ranged;
+use std::collections::{HashMap, HashSet};
+
+// =============================================================================
+// Pure AST inspection & formatting helpers
+// =============================================================================
+
+pub(super) fn format_dafny_real(v: f64, line: usize) -> Result<String, VerifyError> {
+    if !v.is_finite() {
+        return Err(VerifyError::new(format!(
+            "line {line}: non-finite float literal `{v}` is not supported"
+        )));
+    }
+    let s = format!("{v}");
+    if s.contains('e') || s.contains('E') {
+        // Convert scientific notation into plain decimal digits.
+        let formatted = format!("{v:.15}");
+        let trimmed = formatted.trim_end_matches('0');
+        let out = if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_string()
+        };
+        Ok(out)
+    } else if s.contains('.') {
+        Ok(s)
+    } else {
+        Ok(format!("{s}.0"))
+    }
+}
+
+pub(super) fn arith_binop(op: py::Operator) -> BinOp {
+    match op {
+        py::Operator::Add => BinOp::Add,
+        py::Operator::Sub => BinOp::Sub,
+        py::Operator::Mult => BinOp::Mul,
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn collect_union_exprs<'a>(expr: &'a py::Expr, out: &mut Vec<&'a py::Expr>) {
+    if let py::Expr::BinOp(b) = expr
+        && b.op == py::Operator::BitOr
+    {
+        collect_union_exprs(&b.left, out);
+        collect_union_exprs(&b.right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+pub(super) fn unpack_subscript_tuple(slice: &py::Expr) -> Vec<&py::Expr> {
+    match slice {
+        py::Expr::Tuple(t) => t.elts.iter().collect(),
+        other => vec![other],
+    }
+}
+
+pub(super) fn is_enum_class(c: &py::StmtClassDef) -> bool {
+    c.arguments.as_ref().is_some_and(|args| {
+        args.args.iter().any(|b| match b {
+            py::Expr::Name(n) => matches!(n.id.as_str(), "StrEnum" | "Enum" | "IntEnum"),
+            py::Expr::Attribute(a) => matches!(a.attr.as_str(), "StrEnum" | "Enum" | "IntEnum"),
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn is_protocol_class(c: &py::StmtClassDef) -> bool {
+    c.arguments.as_ref().is_some_and(|args| {
+        args.args.iter().any(|b| match b {
+            py::Expr::Name(n) => n.id.as_str() == "Protocol",
+            py::Expr::Attribute(a) => a.attr.as_str() == "Protocol",
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn is_dataclass(c: &py::StmtClassDef) -> bool {
+    c.decorator_list.iter().any(|d| match &d.expression {
+        py::Expr::Name(n) => n.id.as_str() == "dataclass",
+        py::Expr::Attribute(a) => a.attr.as_str() == "dataclass",
+        py::Expr::Call(call) => match call.func.as_ref() {
+            py::Expr::Name(n) => n.id.as_str() == "dataclass",
+            py::Expr::Attribute(a) => a.attr.as_str() == "dataclass",
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+pub(super) fn has_decorator(f: &py::StmtFunctionDef, name: &str) -> bool {
+    f.decorator_list.iter().any(|d| match &d.expression {
+        py::Expr::Name(n) => n.id.as_str() == name,
+        py::Expr::Attribute(a) => a.attr.as_str() == name,
+        _ => false,
+    })
+}
+
+pub(super) fn extract_dataclass_field_default(val: Option<&py::Expr>) -> (Option<py::Expr>, bool) {
+    let Some(expr) = val else {
+        return (None, true);
+    };
+    if let py::Expr::Call(call) = expr
+        && matches!(
+            call.func.as_ref(),
+            py::Expr::Name(n) if n.id.as_str() == "field"
+        )
+    {
+        let mut init = true;
+        let mut default_expr = None;
+        for kw in &call.arguments.keywords {
+            if let Some(arg_name) = &kw.arg {
+                match arg_name.as_str() {
+                    "init" => {
+                        if let py::Expr::BooleanLiteral(b) = &kw.value {
+                            init = b.value;
+                        }
+                    }
+                    "default" => {
+                        default_expr = Some(kw.value.clone());
+                    }
+                    "default_factory" => {
+                        if let py::Expr::Name(fn_name) = &kw.value {
+                            match fn_name.id.as_str() {
+                                "list" | "tuple" => {
+                                    default_expr = Some(py::Expr::List(py::ExprList {
+                                        elts: Vec::new(),
+                                        ctx: py::ExprContext::Load,
+                                        range: kw.value.range(),
+                                        node_index: Default::default(),
+                                    }));
+                                }
+                                "set" | "frozenset" => {
+                                    default_expr = Some(py::Expr::Set(py::ExprSet {
+                                        elts: Vec::new(),
+                                        range: kw.value.range(),
+                                        node_index: Default::default(),
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return (default_expr, init);
+    }
+    (Some(expr.clone()), true)
+}
+
+pub(super) fn is_utc_expr(module: &str, loader: &ModuleLoader, expr: &py::Expr) -> bool {
+    match expr {
+        py::Expr::Name(n) => {
+            if n.id.as_str() == "UTC" {
+                return true;
+            }
+            loader
+                .modules
+                .get(module)
+                .and_then(|pm| pm.imports.get(n.id.as_str()))
+                .is_some_and(|imp| imp.module == "datetime" && imp.name == "UTC")
+        }
+        py::Expr::Attribute(a) => a.attr.as_str() == "UTC" || a.attr.as_str() == "utc",
+        _ => false,
+    }
+}
+
+pub(super) fn is_tzinfo_none_check(expr: &py::Expr) -> bool {
+    if let py::Expr::Compare(c) = expr
+        && c.ops.len() == 1
+        && c.operands.len() == 2
+        && matches!(c.ops[0], py::CmpOp::Is | py::CmpOp::IsNot)
+    {
+        let left_tz =
+            matches!(&c.operands[0], py::Expr::Attribute(a) if a.attr.as_str() == "tzinfo");
+        let right_none = matches!(&c.operands[1], py::Expr::NoneLiteral(_));
+        return left_tz && right_none;
+    }
+    false
+}
+
+pub(super) fn is_none_empty_str_tuple(elts: &[py::Expr]) -> bool {
+    if elts.len() != 2 {
+        return false;
+    }
+    let has_none = elts.iter().any(|e| matches!(e, py::Expr::NoneLiteral(_)));
+    let has_empty = elts
+        .iter()
+        .any(|e| matches!(e, py::Expr::StringLiteral(s) if s.value.to_str().is_empty()));
+    has_none && has_empty
+}
+
+pub(super) fn expr_path(expr: &py::Expr) -> Option<String> {
+    match expr {
+        py::Expr::Name(n) => Some(n.id.as_str().to_string()),
+        py::Expr::Attribute(a) => {
+            let base = expr_path(&a.value)?;
+            Some(format!("{base}.{}", a.attr.as_str()))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_cheap_scrutinee(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_) | Expr::This => true,
+        Expr::FieldAccess { target, .. }
+        | Expr::OptionValue(target)
+        | Expr::UnionUnwrap { target, .. } => is_cheap_scrutinee(target),
+        _ => false,
+    }
+}
+
+pub(super) fn needs_explicit_var_type(expr: &Expr) -> bool {
+    match expr {
+        Expr::SeqLit(v) | Expr::SetLit(v) => v.is_empty(),
+        Expr::MapLit(v) => v.is_empty(),
+        Expr::NoneLit => true,
+        _ => false,
+    }
+}
+
+pub(super) fn pick_non_colliding_name(base: &str, params: &[Param], loop_var: &str) -> String {
+    let empty = HashSet::new();
+    pick_non_colliding_name_avoiding(base, params, loop_var, &empty)
+}
+
+pub(super) fn pick_non_colliding_name_avoiding(
+    base: &str,
+    params: &[Param],
+    loop_var: &str,
+    avoid: &HashSet<String>,
+) -> String {
+    let taken = |cand: &str| {
+        cand == loop_var || avoid.contains(cand) || params.iter().any(|p| p.name == cand)
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut n = 1;
+    loop {
+        let cand = format!("{base}_{n}");
+        if !taken(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+pub(super) fn is_wildcard_pattern(pat: &py::Pattern) -> bool {
+    matches!(pat, py::Pattern::MatchAs(ma) if ma.pattern.is_none())
+}
+
+pub(super) fn simple_empty_class_pattern_name(pat: &py::Pattern) -> Option<String> {
+    if let py::Pattern::MatchClass(mc) = pat
+        && mc.arguments.patterns.is_empty()
+        && mc.arguments.keywords.is_empty()
+        && let py::Expr::Name(n) = mc.cls.as_ref()
+    {
+        return Some(n.id.as_str().to_string());
+    }
+    None
+}
+
+pub(super) fn is_assert_never_expr(expr: &py::Expr) -> bool {
+    if let py::Expr::Call(call) = expr {
+        match call.func.as_ref() {
+            py::Expr::Name(n) => n.id.as_str() == "assert_never",
+            py::Expr::Attribute(a) => a.attr.as_str() == "assert_never",
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub(super) fn is_assert_never_body(stmts: &[&py::Stmt]) -> bool {
+    stmts.len() == 1 && matches!(stmts[0], py::Stmt::Expr(e) if is_assert_never_expr(&e.value))
+}
+
+pub(super) fn extract_positive_some(expr: &py::Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    match expr {
+        py::Expr::Name(_) | py::Expr::Attribute(_) => {
+            if let Some(p) = expr_path(expr) {
+                out.insert(p);
+            }
+        }
+        py::Expr::Compare(c) if c.ops.len() == 1 && c.operands.len() == 2 => {
+            if matches!(c.ops[0], py::CmpOp::IsNot | py::CmpOp::NotEq) {
+                if matches!(&c.operands[1], py::Expr::NoneLiteral(_))
+                    && let Some(p) = expr_path(&c.operands[0])
+                {
+                    out.insert(p);
+                } else if matches!(&c.operands[0], py::Expr::NoneLiteral(_))
+                    && let Some(p) = expr_path(&c.operands[1])
+                {
+                    out.insert(p);
+                }
+            } else if c.ops[0] == py::CmpOp::NotIn
+                && container_contains_none(&c.operands[1])
+                && let Some(p) = expr_path(&c.operands[0])
+            {
+                out.insert(p);
+            }
+        }
+        py::Expr::BoolOp(b) if b.op == py::BoolOp::And => {
+            for v in &b.values {
+                out.extend(extract_positive_some(v));
+            }
+        }
+        py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+            out.extend(extract_negative_some(&u.operand));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(super) fn extract_negative_some(expr: &py::Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    match expr {
+        py::Expr::Compare(c) if c.ops.len() == 1 && c.operands.len() == 2 => {
+            if matches!(c.ops[0], py::CmpOp::Is | py::CmpOp::Eq) {
+                if matches!(&c.operands[1], py::Expr::NoneLiteral(_))
+                    && let Some(p) = expr_path(&c.operands[0])
+                {
+                    out.insert(p);
+                } else if matches!(&c.operands[0], py::Expr::NoneLiteral(_))
+                    && let Some(p) = expr_path(&c.operands[1])
+                {
+                    out.insert(p);
+                }
+            } else if c.ops[0] == py::CmpOp::In
+                && container_contains_none(&c.operands[1])
+                && let Some(p) = expr_path(&c.operands[0])
+            {
+                out.insert(p);
+            }
+        }
+        py::Expr::BoolOp(b) if b.op == py::BoolOp::Or => {
+            for v in &b.values {
+                out.extend(extract_negative_some(v));
+            }
+        }
+        py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+            out.extend(extract_positive_some(&u.operand));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(super) fn container_contains_none(expr: &py::Expr) -> bool {
+    match expr {
+        py::Expr::Tuple(t) => t.elts.iter().any(|e| matches!(e, py::Expr::NoneLiteral(_))),
+        py::Expr::List(l) => l.elts.iter().any(|e| matches!(e, py::Expr::NoneLiteral(_))),
+        py::Expr::Set(s) => s.elts.iter().any(|e| matches!(e, py::Expr::NoneLiteral(_))),
+        _ => false,
+    }
+}
+
+pub(super) fn branch_definitely_returns(stmts: &[&py::Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Return(_) | py::Stmt::Raise(_) => return true,
+            py::Stmt::If(if_stmt) => {
+                let then_ret = branch_definitely_returns(&if_stmt.body.iter().collect::<Vec<_>>());
+                let has_else = if_stmt.elif_else_clauses.iter().any(|c| c.test.is_none());
+                let all_clauses_ret = has_else
+                    && if_stmt
+                        .elif_else_clauses
+                        .iter()
+                        .all(|c| branch_definitely_returns(&c.body.iter().collect::<Vec<_>>()));
+                if then_ret && all_clauses_ret {
+                    return true;
+                }
+            }
+            py::Stmt::Match(m) => {
+                let has_wildcard = m
+                    .cases
+                    .iter()
+                    .any(|c| is_wildcard_pattern(&c.pattern) && c.guard.is_none());
+                if has_wildcard
+                    && m.cases.iter().all(|c| {
+                        let b: Vec<&py::Stmt> = c.body.iter().collect();
+                        branch_definitely_returns(&b) || is_assert_never_body(&b)
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn branch_ends_with_continue(stmts: &[&py::Stmt]) -> bool {
+    matches!(stmts.last(), Some(py::Stmt::Continue(_)))
+}
+
+pub(super) fn branch_ends_with_break(stmts: &[&py::Stmt]) -> bool {
+    matches!(stmts.last(), Some(py::Stmt::Break(_)))
+}
+
+pub(super) fn if_has_top_level_continue(if_stmt: &py::StmtIf) -> bool {
+    if branch_ends_with_continue(&if_stmt.body.iter().collect::<Vec<_>>()) {
+        return true;
+    }
+    if_stmt
+        .elif_else_clauses
+        .iter()
+        .any(|c| branch_ends_with_continue(&c.body.iter().collect::<Vec<_>>()))
+}
+
+pub(super) fn is_simple_local_append_stmt(stmt: &py::Stmt) -> bool {
+    matches!(
+        stmt,
+        py::Stmt::Expr(e)
+            if matches!(
+                e.value.as_ref(),
+                py::Expr::Call(c)
+                    if c.arguments.args.len() == 1
+                        && c.arguments.keywords.is_empty()
+                        && matches!(
+                            c.func.as_ref(),
+                            py::Expr::Attribute(a)
+                                if a.attr.as_str() == "append"
+                                    && matches!(a.value.as_ref(), py::Expr::Name(_))
+                        )
+            )
+    )
+}
+
+pub(super) fn expr_is_setdefault_call(expr: &py::Expr) -> bool {
+    let py::Expr::Call(c) = expr else {
+        return false;
+    };
+    let py::Expr::Attribute(a) = c.func.as_ref() else {
+        return false;
+    };
+    if a.attr.as_str() == "setdefault" {
+        return true;
+    }
+    if matches!(a.attr.as_str(), "append" | "add") {
+        return expr_is_setdefault_call(&a.value);
+    }
+    false
+}
+
+pub(super) fn stmts_have_imperative_construct(stmts: &[py::Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::For(_) | py::Stmt::While(_) | py::Stmt::AugAssign(_) => return true,
+            py::Stmt::Assign(a)
+                if matches!(a.targets.first(), Some(py::Expr::Subscript(_)))
+                    || expr_is_setdefault_call(&a.value) =>
+            {
+                return true;
+            }
+            py::Stmt::AnnAssign(a) if a.value.as_deref().is_some_and(expr_is_setdefault_call) => {
+                return true;
+            }
+            py::Stmt::Expr(e) => {
+                if expr_is_setdefault_call(&e.value) {
+                    return true;
+                }
+                if let py::Expr::Call(c) = e.value.as_ref()
+                    && let py::Expr::Attribute(a) = c.func.as_ref()
+                    && matches!(a.attr.as_str(), "add")
+                {
+                    return true;
+                }
+                if let py::Expr::Call(c) = e.value.as_ref()
+                    && let py::Expr::Attribute(a) = c.func.as_ref()
+                    && a.attr.as_str() == "append"
+                    && !is_simple_local_append_stmt(stmt)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::If(if_stmt) => {
+                if if_stmt.elif_else_clauses.is_empty()
+                    && if_stmt.body.len() == 1
+                    && is_simple_local_append_stmt(&if_stmt.body[0])
+                {
+                    continue;
+                }
+                if stmts_have_imperative_construct(&if_stmt.body)
+                    || if_stmt
+                        .elif_else_clauses
+                        .iter()
+                        .any(|c| stmts_have_imperative_construct(&c.body))
+                {
+                    return true;
+                }
+            }
+            py::Stmt::Match(m)
+                if m.cases
+                    .iter()
+                    .any(|c| stmts_have_imperative_construct(&c.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn collect_direct_callees_in_stmts(stmts: &[py::Stmt], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    collect_direct_callees_in_expr(v, out);
+                }
+            }
+            py::Stmt::Assign(a) => collect_direct_callees_in_expr(&a.value, out),
+            py::Stmt::AnnAssign(a) => {
+                if let Some(v) = &a.value {
+                    collect_direct_callees_in_expr(v, out);
+                }
+            }
+            py::Stmt::AugAssign(a) => collect_direct_callees_in_expr(&a.value, out),
+            py::Stmt::Expr(e) => collect_direct_callees_in_expr(&e.value, out),
+            py::Stmt::If(i) => {
+                collect_direct_callees_in_expr(&i.test, out);
+                collect_direct_callees_in_stmts(&i.body, out);
+                for c in &i.elif_else_clauses {
+                    if let Some(t) = &c.test {
+                        collect_direct_callees_in_expr(t, out);
+                    }
+                    collect_direct_callees_in_stmts(&c.body, out);
+                }
+            }
+            py::Stmt::Match(m) => {
+                collect_direct_callees_in_expr(&m.subject, out);
+                for c in &m.cases {
+                    if let Some(g) = &c.guard {
+                        collect_direct_callees_in_expr(g, out);
+                    }
+                    collect_direct_callees_in_stmts(&c.body, out);
+                }
+            }
+            py::Stmt::For(f) => {
+                collect_direct_callees_in_expr(&f.iter, out);
+                collect_direct_callees_in_stmts(&f.body, out);
+            }
+            py::Stmt::While(w) => {
+                collect_direct_callees_in_expr(&w.test, out);
+                collect_direct_callees_in_stmts(&w.body, out);
+            }
+            py::Stmt::Raise(r) => {
+                if let Some(exc) = &r.exc {
+                    collect_direct_callees_in_expr(exc, out);
+                }
+            }
+            py::Stmt::Try(t) => {
+                collect_direct_callees_in_stmts(&t.body, out);
+                for h in &t.handlers {
+                    let py::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_direct_callees_in_stmts(&eh.body, out);
+                }
+                collect_direct_callees_in_stmts(&t.orelse, out);
+                collect_direct_callees_in_stmts(&t.finalbody, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn collect_direct_callees_in_expr(expr: &py::Expr, out: &mut Vec<String>) {
+    match expr {
+        py::Expr::Call(c) => {
+            if let py::Expr::Name(n) = c.func.as_ref() {
+                let s = n.id.as_str().to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            } else {
+                collect_direct_callees_in_expr(&c.func, out);
+            }
+            for a in &c.arguments.args {
+                collect_direct_callees_in_expr(a, out);
+            }
+            for kw in &c.arguments.keywords {
+                collect_direct_callees_in_expr(&kw.value, out);
+            }
+        }
+        py::Expr::BoolOp(b) => {
+            for v in &b.values {
+                collect_direct_callees_in_expr(v, out);
+            }
+        }
+        py::Expr::BinOp(b) => {
+            collect_direct_callees_in_expr(&b.left, out);
+            collect_direct_callees_in_expr(&b.right, out);
+        }
+        py::Expr::UnaryOp(u) => collect_direct_callees_in_expr(&u.operand, out),
+        py::Expr::If(i) => {
+            collect_direct_callees_in_expr(&i.test, out);
+            collect_direct_callees_in_expr(&i.body, out);
+            collect_direct_callees_in_expr(&i.orelse, out);
+        }
+        py::Expr::Compare(c) => {
+            for op in &c.operands {
+                collect_direct_callees_in_expr(op, out);
+            }
+        }
+        py::Expr::Attribute(a) => collect_direct_callees_in_expr(&a.value, out),
+        py::Expr::Subscript(s) => {
+            collect_direct_callees_in_expr(&s.value, out);
+            collect_direct_callees_in_expr(&s.slice, out);
+        }
+        py::Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_direct_callees_in_expr(e, out);
+            }
+        }
+        py::Expr::List(l) => {
+            for e in &l.elts {
+                collect_direct_callees_in_expr(e, out);
+            }
+        }
+        py::Expr::Set(s) => {
+            for e in &s.elts {
+                collect_direct_callees_in_expr(e, out);
+            }
+        }
+        py::Expr::Generator(g) => {
+            collect_direct_callees_in_expr(&g.elt, out);
+            for comp in &g.generators {
+                collect_direct_callees_in_expr(&comp.iter, out);
+                for i in &comp.ifs {
+                    collect_direct_callees_in_expr(i, out);
+                }
+            }
+        }
+        py::Expr::SetComp(sc) => {
+            collect_direct_callees_in_expr(&sc.elt, out);
+            for comp in &sc.generators {
+                collect_direct_callees_in_expr(&comp.iter, out);
+                for i in &comp.ifs {
+                    collect_direct_callees_in_expr(i, out);
+                }
+            }
+        }
+        py::Expr::ListComp(lc) => {
+            collect_direct_callees_in_expr(&lc.elt, out);
+            for comp in &lc.generators {
+                collect_direct_callees_in_expr(&comp.iter, out);
+                for i in &comp.ifs {
+                    collect_direct_callees_in_expr(i, out);
+                }
+            }
+        }
+        py::Expr::Dict(d) => {
+            for item in &d.items {
+                if let Some(k) = &item.key {
+                    collect_direct_callees_in_expr(k, out);
+                }
+                collect_direct_callees_in_expr(&item.value, out);
+            }
+        }
+        py::Expr::FString(fs) => {
+            for part in fs.value.iter() {
+                if let py::FStringPartRef::FString(fstr) = part {
+                    for elem in &fstr.elements {
+                        if let py::InterpolatedStringElement::Interpolation(interp) = elem {
+                            collect_direct_callees_in_expr(&interp.expression, out);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn stmts_use_unsupported_runtime(
+    stmts: &[py::Stmt],
+    module_imports: &HashMap<String, String>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Return(r) => {
+                if let Some(v) = &r.value
+                    && expr_uses_unsupported_runtime(v, module_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::Assign(a) => {
+                if expr_uses_unsupported_runtime(&a.value, module_imports) {
+                    return true;
+                }
+            }
+            py::Stmt::AnnAssign(a) => {
+                if let Some(v) = &a.value
+                    && expr_uses_unsupported_runtime(v, module_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::Expr(e) => {
+                if expr_uses_unsupported_runtime(&e.value, module_imports) {
+                    return true;
+                }
+            }
+            py::Stmt::If(i)
+                if expr_uses_unsupported_runtime(&i.test, module_imports)
+                    || stmts_use_unsupported_runtime(&i.body, module_imports)
+                    || i.elif_else_clauses
+                        .iter()
+                        .any(|c| stmts_use_unsupported_runtime(&c.body, module_imports)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn expr_uses_unsupported_runtime(
+    expr: &py::Expr,
+    module_imports: &HashMap<String, String>,
+) -> bool {
+    match expr {
+        py::Expr::FString(_) | py::Expr::Lambda(_) => true,
+        py::Expr::Call(c) => {
+            if let py::Expr::Attribute(a) = c.func.as_ref()
+                && let py::Expr::Name(m) = a.value.as_ref()
+                && let Some(real_mod) = module_imports.get(m.id.as_str())
+                && (matches!(real_mod.as_str(), "json" | "hashlib" | "base64" | "re")
+                    || (real_mod.as_str() == "uuid" && a.attr.as_str() != "uuid5"))
+            {
+                return true;
+            }
+            if let py::Expr::Name(n) = c.func.as_ref()
+                && matches!(n.id.as_str(), "asdict" | "uuid4")
+            {
+                return true;
+            }
+            expr_uses_unsupported_runtime(&c.func, module_imports)
+                || c.arguments
+                    .args
+                    .iter()
+                    .any(|a| expr_uses_unsupported_runtime(a, module_imports))
+                || c.arguments
+                    .keywords
+                    .iter()
+                    .any(|kw| expr_uses_unsupported_runtime(&kw.value, module_imports))
+        }
+        py::Expr::Attribute(a) => expr_uses_unsupported_runtime(&a.value, module_imports),
+        py::Expr::Subscript(s) => {
+            expr_uses_unsupported_runtime(&s.value, module_imports)
+                || expr_uses_unsupported_runtime(&s.slice, module_imports)
+        }
+        py::Expr::BinOp(b) => {
+            expr_uses_unsupported_runtime(&b.left, module_imports)
+                || expr_uses_unsupported_runtime(&b.right, module_imports)
+        }
+        py::Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .any(|v| expr_uses_unsupported_runtime(v, module_imports)),
+        py::Expr::If(i) => {
+            expr_uses_unsupported_runtime(&i.test, module_imports)
+                || expr_uses_unsupported_runtime(&i.body, module_imports)
+                || expr_uses_unsupported_runtime(&i.orelse, module_imports)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn has_conflicting_dataclass_fields(
+    members: &[Type],
+    meta: &HashMap<String, DataclassMeta>,
+) -> bool {
+    let mut seen: HashMap<String, Type> = HashMap::new();
+    for m in members {
+        if let Type::Dataclass(name) = m
+            && let Some(dc) = meta.get(name)
+        {
+            for f in &dc.fields {
+                if let Some(prev) = seen.get(&f.name) {
+                    if prev != &f.ty {
+                        return true;
+                    }
+                } else {
+                    seen.insert(f.name.clone(), f.ty.clone());
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn unify_optional_types(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (Type::NoneOnly, Type::Option(inner)) | (Type::Option(inner), Type::NoneOnly) => {
+            Some(Type::Option(inner.clone()))
+        }
+        (Type::NoneOnly, other) | (other, Type::NoneOnly) => {
+            Some(Type::Option(Box::new(other.clone())))
+        }
+        (Type::Option(inner), other) | (other, Type::Option(inner)) if inner.as_ref() == other => {
+            Some(Type::Option(inner.clone()))
+        }
+        (Type::Int, Type::Real) | (Type::Real, Type::Int) => Some(Type::Real),
+        _ => None,
+    }
+}
+
+pub(super) fn is_pure_map_diff_body(stmts: &[&py::Stmt]) -> bool {
+    if stmts.len() != 3 {
+        return false;
+    }
+    let res_name = match stmts[0] {
+        py::Stmt::Assign(a)
+            if a.targets.len() == 1
+                && matches!(a.value.as_ref(), py::Expr::Dict(d) if d.items.is_empty()) =>
+        {
+            let py::Expr::Name(n) = &a.targets[0] else {
+                return false;
+            };
+            n.id.as_str()
+        }
+        py::Stmt::AnnAssign(a) if matches!(a.value.as_deref(), Some(py::Expr::Dict(d)) if d.items.is_empty()) =>
+        {
+            let py::Expr::Name(n) = a.target.as_ref() else {
+                return false;
+            };
+            n.id.as_str()
+        }
+        _ => return false,
+    };
+
+    let py::Stmt::For(for_stmt) = stmts[1] else {
+        return false;
+    };
+    if !for_stmt.orelse.is_empty() || for_stmt.body.is_empty() {
+        return false;
+    }
+    let py::Expr::Tuple(target_tup) = for_stmt.target.as_ref() else {
+        return false;
+    };
+    if target_tup.elts.len() != 2 {
+        return false;
+    }
+    let (py::Expr::Name(k_name), py::Expr::Name(_)) = (&target_tup.elts[0], &target_tup.elts[1])
+    else {
+        return false;
+    };
+    let py::Expr::Call(iter_call) = for_stmt.iter.as_ref() else {
+        return false;
+    };
+    if !iter_call.arguments.args.is_empty() || !iter_call.arguments.keywords.is_empty() {
+        return false;
+    }
+    let py::Expr::Attribute(iter_attr) = iter_call.func.as_ref() else {
+        return false;
+    };
+    if iter_attr.attr.as_str() != "items" {
+        return false;
+    }
+
+    let body_len = for_stmt.body.len();
+    for stmt in &for_stmt.body[..body_len - 1] {
+        let py::Stmt::Assign(a) = stmt else {
+            return false;
+        };
+        if a.targets.len() != 1 || !matches!(a.targets[0], py::Expr::Name(_)) {
+            return false;
+        }
+    }
+    let py::Stmt::If(if_stmt) = &for_stmt.body[body_len - 1] else {
+        return false;
+    };
+    if !if_stmt.elif_else_clauses.is_empty() || if_stmt.body.len() != 1 {
+        return false;
+    }
+    let py::Stmt::Assign(set_assign) = &if_stmt.body[0] else {
+        return false;
+    };
+    if set_assign.targets.len() != 1 {
+        return false;
+    }
+    let py::Expr::Subscript(sub) = &set_assign.targets[0] else {
+        return false;
+    };
+    let matches_target = matches!(sub.value.as_ref(), py::Expr::Name(n) if n.id.as_str() == res_name)
+        && matches!(sub.slice.as_ref(), py::Expr::Name(n) if n.id.as_str() == k_name.id.as_str());
+    if !matches_target {
+        return false;
+    }
+
+    matches!(
+        stmts[2],
+        py::Stmt::Return(r) if matches!(r.value.as_deref(), Some(py::Expr::Name(n)) if n.id.as_str() == res_name)
+    )
+}
+
+pub(super) fn extract_spec_identifiers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip line comments `// ...`
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip string literals `"..."`
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if !out.iter().any(|x| x == ident) {
+                out.push(ident.to_string());
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn stmts_use_unsupported_stdlib(
+    stmts: &[py::Stmt],
+    module_imports: &HashMap<String, String>,
+    from_imports: &HashMap<String, ImportTarget>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Return(r) => {
+                if let Some(v) = &r.value
+                    && expr_uses_unsupported_stdlib(v, module_imports, from_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::Assign(a) => {
+                if expr_uses_unsupported_stdlib(&a.value, module_imports, from_imports) {
+                    return true;
+                }
+            }
+            py::Stmt::AnnAssign(a) => {
+                if let Some(v) = &a.value
+                    && expr_uses_unsupported_stdlib(v, module_imports, from_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::AugAssign(a) => {
+                if expr_uses_unsupported_stdlib(&a.value, module_imports, from_imports) {
+                    return true;
+                }
+            }
+            py::Stmt::Expr(e) => {
+                if expr_uses_unsupported_stdlib(&e.value, module_imports, from_imports) {
+                    return true;
+                }
+            }
+            py::Stmt::If(i) => {
+                if expr_uses_unsupported_stdlib(&i.test, module_imports, from_imports)
+                    || stmts_use_unsupported_stdlib(&i.body, module_imports, from_imports)
+                    || i.elif_else_clauses.iter().any(|c| {
+                        c.test.as_ref().is_some_and(|t| {
+                            expr_uses_unsupported_stdlib(t, module_imports, from_imports)
+                        }) || stmts_use_unsupported_stdlib(&c.body, module_imports, from_imports)
+                    })
+                {
+                    return true;
+                }
+            }
+            py::Stmt::For(f) => {
+                if expr_uses_unsupported_stdlib(&f.iter, module_imports, from_imports)
+                    || stmts_use_unsupported_stdlib(&f.body, module_imports, from_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::While(w) => {
+                if expr_uses_unsupported_stdlib(&w.test, module_imports, from_imports)
+                    || stmts_use_unsupported_stdlib(&w.body, module_imports, from_imports)
+                {
+                    return true;
+                }
+            }
+            py::Stmt::Try(t)
+                if stmts_use_unsupported_stdlib(&t.body, module_imports, from_imports)
+                    || t.handlers.iter().any(|h| {
+                        let py::ExceptHandler::ExceptHandler(eh) = h;
+                        stmts_use_unsupported_stdlib(&eh.body, module_imports, from_imports)
+                    }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn is_unsupported_stdlib_mod(mod_name: &str) -> bool {
+    let root = mod_name.split('.').next().unwrap_or(mod_name);
+    matches!(
+        root,
+        "re" | "hashlib" | "json" | "base64" | "html" | "markdown_it"
+    ) || mod_name.starts_with("email.parser")
+        || mod_name.starts_with("email.policy")
+        || mod_name.starts_with("email.utils")
+}
+
+pub(super) fn expr_uses_unsupported_stdlib(
+    expr: &py::Expr,
+    module_imports: &HashMap<String, String>,
+    from_imports: &HashMap<String, ImportTarget>,
+) -> bool {
+    match expr {
+        py::Expr::Call(c) => {
+            if let py::Expr::Attribute(a) = c.func.as_ref() {
+                if matches!(
+                    a.attr.as_str(),
+                    "strftime"
+                        | "rpartition"
+                        | "partition"
+                        | "rstrip"
+                        | "lstrip"
+                        | "match"
+                        | "fullmatch"
+                        | "search"
+                        | "sub"
+                        | "findall"
+                        | "parsebytes"
+                        | "render"
+                        | "hexdigest"
+                        | "digest"
+                        | "encode"
+                        | "decode"
+                ) {
+                    return true;
+                }
+                if let py::Expr::Name(m) = a.value.as_ref()
+                    && let Some(real_mod) = module_imports.get(m.id.as_str())
+                    && (is_unsupported_stdlib_mod(real_mod)
+                        || (real_mod == "uuid" && a.attr.as_str() != "uuid5"))
+                {
+                    return true;
+                }
+            }
+            if let py::Expr::Name(n) = c.func.as_ref() {
+                if matches!(
+                    n.id.as_str(),
+                    "asdict" | "uuid4" | "sha256" | "BytesHeaderParser" | "MarkdownIt"
+                ) {
+                    return true;
+                }
+                if let Some(imp) = from_imports.get(n.id.as_str())
+                    && is_unsupported_stdlib_mod(&imp.module)
+                {
+                    return true;
+                }
+            }
+            expr_uses_unsupported_stdlib(&c.func, module_imports, from_imports)
+                || c.arguments
+                    .args
+                    .iter()
+                    .any(|a| expr_uses_unsupported_stdlib(a, module_imports, from_imports))
+                || c.arguments
+                    .keywords
+                    .iter()
+                    .any(|kw| expr_uses_unsupported_stdlib(&kw.value, module_imports, from_imports))
+        }
+        py::Expr::Attribute(a) => {
+            expr_uses_unsupported_stdlib(&a.value, module_imports, from_imports)
+        }
+        py::Expr::Subscript(s) => {
+            expr_uses_unsupported_stdlib(&s.value, module_imports, from_imports)
+                || expr_uses_unsupported_stdlib(&s.slice, module_imports, from_imports)
+        }
+        py::Expr::BinOp(b) => {
+            expr_uses_unsupported_stdlib(&b.left, module_imports, from_imports)
+                || expr_uses_unsupported_stdlib(&b.right, module_imports, from_imports)
+        }
+        py::Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .any(|v| expr_uses_unsupported_stdlib(v, module_imports, from_imports)),
+        py::Expr::UnaryOp(u) => {
+            expr_uses_unsupported_stdlib(&u.operand, module_imports, from_imports)
+        }
+        py::Expr::Compare(c) => c
+            .operands
+            .iter()
+            .any(|o| expr_uses_unsupported_stdlib(o, module_imports, from_imports)),
+        py::Expr::If(i) => {
+            expr_uses_unsupported_stdlib(&i.test, module_imports, from_imports)
+                || expr_uses_unsupported_stdlib(&i.body, module_imports, from_imports)
+                || expr_uses_unsupported_stdlib(&i.orelse, module_imports, from_imports)
+        }
+        py::Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .any(|e| expr_uses_unsupported_stdlib(e, module_imports, from_imports)),
+        py::Expr::List(l) => l
+            .elts
+            .iter()
+            .any(|e| expr_uses_unsupported_stdlib(e, module_imports, from_imports)),
+        py::Expr::FString(fs) => fs.value.iter().any(|part| {
+            if let py::FStringPartRef::FString(fstr) = part {
+                fstr.elements.iter().any(|elem| {
+                    if let py::InterpolatedStringElement::Interpolation(interp) = elem {
+                        expr_uses_unsupported_stdlib(
+                            &interp.expression,
+                            module_imports,
+                            from_imports,
+                        )
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn wrap_stmts_located(out: &mut [Stmt], start_len: usize, loc: &SourceLoc) {
+    for stmt in &mut out[start_len..] {
+        if !matches!(stmt, Stmt::Located(_, _)) {
+            let owned = std::mem::replace(stmt, Stmt::Break);
+            *stmt = Stmt::Located(loc.clone(), Box::new(owned));
+        }
+    }
+}
+
+/// Extract method/property names appearing as `.ident(` inside `#@` spec text
+/// (skipping string literals and `//` comments) so `@property`/method references
+/// in specs keep their Dafny member functions alive even if removed from Python bodies.
+pub(super) fn extract_spec_dot_calls(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'.' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            i += 1;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'(' {
+                out.push(ident.to_string());
+                if let Some(rest) = ident.strip_prefix("py_") {
+                    out.push(format!("_{rest}"));
+                }
+                if let Some(stripped) = ident.strip_suffix('_') {
+                    out.push(stripped.to_string());
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn collect_unconstrained_class_patterns(
+    pattern: &py::Pattern,
+    out: &mut HashSet<String>,
+) {
+    match pattern {
+        py::Pattern::MatchClass(mc) => {
+            if let py::Expr::Name(cls) = mc.cls.as_ref() {
+                let all_wild_or_bind = mc.arguments.patterns.iter().all(is_wildcard_pattern)
+                    && mc
+                        .arguments
+                        .keywords
+                        .iter()
+                        .all(|kw| is_wildcard_pattern(&kw.pattern));
+                if all_wild_or_bind {
+                    out.insert(sanitize_ident(cls.id.as_str()));
+                }
+            }
+        }
+        py::Pattern::MatchOr(mo) => {
+            for sub in &mo.patterns {
+                collect_unconstrained_class_patterns(sub, out);
+            }
+        }
+        py::Pattern::MatchAs(ma) => {
+            if let Some(inner) = ma.pattern.as_deref() {
+                collect_unconstrained_class_patterns(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn extract_attr_chain(expr: &py::Expr) -> Option<Vec<String>> {
+    match expr {
+        py::Expr::Name(n) => Some(vec![n.id.as_str().to_string()]),
+        py::Expr::Attribute(a) => {
+            let mut chain = extract_attr_chain(&a.value)?;
+            chain.push(a.attr.as_str().to_string());
+            Some(chain)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn collect_attr_calls_in_stmts(
+    stmts: &[py::Stmt],
+    out: &mut Vec<(Vec<String>, String)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Return(r) => {
+                if let Some(v) = r.value.as_deref() {
+                    collect_attr_calls_in_expr(v, out);
+                }
+            }
+            py::Stmt::Assign(a) => collect_attr_calls_in_expr(&a.value, out),
+            py::Stmt::AnnAssign(a) => {
+                if let Some(v) = a.value.as_deref() {
+                    collect_attr_calls_in_expr(v, out);
+                }
+            }
+            py::Stmt::AugAssign(a) => collect_attr_calls_in_expr(&a.value, out),
+            py::Stmt::Expr(e) => collect_attr_calls_in_expr(&e.value, out),
+            py::Stmt::If(i) => {
+                collect_attr_calls_in_expr(&i.test, out);
+                collect_attr_calls_in_stmts(&i.body, out);
+                for c in &i.elif_else_clauses {
+                    if let Some(t) = c.test.as_ref() {
+                        collect_attr_calls_in_expr(t, out);
+                    }
+                    collect_attr_calls_in_stmts(&c.body, out);
+                }
+            }
+            py::Stmt::Match(m) => {
+                collect_attr_calls_in_expr(&m.subject, out);
+                for case in &m.cases {
+                    if let Some(g) = case.guard.as_deref() {
+                        collect_attr_calls_in_expr(g, out);
+                    }
+                    collect_attr_calls_in_stmts(&case.body, out);
+                }
+            }
+            py::Stmt::For(f) => {
+                collect_attr_calls_in_expr(&f.iter, out);
+                collect_attr_calls_in_stmts(&f.body, out);
+            }
+            py::Stmt::While(w) => {
+                collect_attr_calls_in_expr(&w.test, out);
+                collect_attr_calls_in_stmts(&w.body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn collect_attr_calls_in_expr(expr: &py::Expr, out: &mut Vec<(Vec<String>, String)>) {
+    match expr {
+        py::Expr::Call(c) => {
+            if let py::Expr::Attribute(a) = c.func.as_ref()
+                && let Some(chain) = extract_attr_chain(&a.value)
+            {
+                out.push((chain, a.attr.as_str().to_string()));
+            }
+            collect_attr_calls_in_expr(&c.func, out);
+            for arg in &c.arguments.args {
+                collect_attr_calls_in_expr(arg, out);
+            }
+            for kw in &c.arguments.keywords {
+                collect_attr_calls_in_expr(&kw.value, out);
+            }
+        }
+        py::Expr::If(i) => {
+            collect_attr_calls_in_expr(&i.test, out);
+            collect_attr_calls_in_expr(&i.body, out);
+            collect_attr_calls_in_expr(&i.orelse, out);
+        }
+        py::Expr::UnaryOp(u) => collect_attr_calls_in_expr(&u.operand, out),
+        py::Expr::BinOp(b) => {
+            collect_attr_calls_in_expr(&b.left, out);
+            collect_attr_calls_in_expr(&b.right, out);
+        }
+        py::Expr::BoolOp(b) => {
+            for v in &b.values {
+                collect_attr_calls_in_expr(v, out);
+            }
+        }
+        py::Expr::Compare(c) => {
+            for op in &c.operands {
+                collect_attr_calls_in_expr(op, out);
+            }
+        }
+        py::Expr::Subscript(s) => {
+            collect_attr_calls_in_expr(&s.value, out);
+            collect_attr_calls_in_expr(&s.slice, out);
+        }
+        py::Expr::Attribute(a) => collect_attr_calls_in_expr(&a.value, out),
+        py::Expr::Starred(s) => collect_attr_calls_in_expr(&s.value, out),
+        py::Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_attr_calls_in_expr(e, out);
+            }
+        }
+        py::Expr::List(l) => {
+            for e in &l.elts {
+                collect_attr_calls_in_expr(e, out);
+            }
+        }
+        py::Expr::Set(s) => {
+            for e in &s.elts {
+                collect_attr_calls_in_expr(e, out);
+            }
+        }
+        py::Expr::Dict(d) => {
+            for item in &d.items {
+                if let Some(k) = &item.key {
+                    collect_attr_calls_in_expr(k, out);
+                }
+                collect_attr_calls_in_expr(&item.value, out);
+            }
+        }
+        py::Expr::Generator(g) => {
+            collect_attr_calls_in_expr(&g.elt, out);
+            for comp in &g.generators {
+                collect_attr_calls_in_expr(&comp.iter, out);
+                for ifc in &comp.ifs {
+                    collect_attr_calls_in_expr(ifc, out);
+                }
+            }
+        }
+        py::Expr::ListComp(g) => {
+            collect_attr_calls_in_expr(&g.elt, out);
+            for comp in &g.generators {
+                collect_attr_calls_in_expr(&comp.iter, out);
+                for ifc in &comp.ifs {
+                    collect_attr_calls_in_expr(ifc, out);
+                }
+            }
+        }
+        py::Expr::SetComp(g) => {
+            collect_attr_calls_in_expr(&g.elt, out);
+            for comp in &g.generators {
+                collect_attr_calls_in_expr(&comp.iter, out);
+                for ifc in &comp.ifs {
+                    collect_attr_calls_in_expr(ifc, out);
+                }
+            }
+        }
+        py::Expr::DictComp(g) => {
+            if let Some(k) = g.key.as_deref() {
+                collect_attr_calls_in_expr(k, out);
+            }
+            collect_attr_calls_in_expr(&g.value, out);
+            for comp in &g.generators {
+                collect_attr_calls_in_expr(&comp.iter, out);
+                for ifc in &comp.ifs {
+                    collect_attr_calls_in_expr(ifc, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}

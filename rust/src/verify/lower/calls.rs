@@ -1,0 +1,3474 @@
+//! Call lowering, builtins, stdlib constructors, `isinstance` narrowing, and f-strings.
+
+use super::*;
+
+impl Lowerer {
+    // -------------------------------------------------------------------------
+    // Call lowering
+    // -------------------------------------------------------------------------
+
+    pub(super) fn lower_call(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        expected_ty: Option<&Type>,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        // 1. Method / module-qualified calls (`obj.method(...)` or `math.ceil(...)`)
+        if let py::Expr::Attribute(attr) = call.func.as_ref() {
+            let method = attr.attr.as_str();
+
+            // Module-qualified stdlib calls like `math.ceil(x)`, `dataclasses.replace(...)`,
+            // `datetime.timedelta(...)`, `decimal.Decimal(...)`
+            if let py::Expr::Name(mod_alias) = attr.value.as_ref()
+                && !env.vars.contains_key(mod_alias.id.as_str())
+                && let Some(real_mod) = self
+                    .loader
+                    .get(module)
+                    .module_imports
+                    .get(mod_alias.id.as_str())
+                    .cloned()
+            {
+                if real_mod == "math"
+                    && method == "ceil"
+                    && call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (arg_e, arg_ty) =
+                        self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Real))?;
+                    let arg_real = self.coerce_expr(arg_e, &arg_ty, &Type::Real, line)?;
+                    return Ok((Expr::MathCeil(Box::new(arg_real)), Type::Int));
+                }
+                if real_mod == "dataclasses" && method == "replace" {
+                    return self.lower_dataclasses_replace(module, call, env, line);
+                }
+                if real_mod == "datetime" && method == "timedelta" {
+                    return self.lower_timedelta_ctor(module, call, env, line);
+                }
+                if real_mod == "decimal" && method == "Decimal" {
+                    return self.lower_decimal_ctor(module, call, env, line);
+                }
+                if real_mod == "uuid" && method == "uuid5" {
+                    return self.lower_uuid5_call(module, call, env, line);
+                }
+            }
+
+            // `dict.fromkeys(seq[, val])`
+            if method == "fromkeys"
+                && let py::Expr::Name(base) = attr.value.as_ref()
+                && base.id.as_str() == "dict"
+                && !env.vars.contains_key("dict")
+                && (call.arguments.args.len() == 1 || call.arguments.args.len() == 2)
+                && call.arguments.keywords.is_empty()
+            {
+                let (raw_iter, raw_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                let (iter_expr, iter_ty) =
+                    self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, line)?;
+                let k_ty = match iter_ty {
+                    Type::Seq(inner) | Type::Set(inner) => *inner,
+                    other => {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "`dict.fromkeys(...)` requires a sequence or set, got `{}`",
+                                other.dafny_name()
+                            ),
+                        ));
+                    }
+                };
+                let (val_expr, val_ty) = if call.arguments.args.len() == 2 {
+                    self.lower_expr(module, &call.arguments.args[1], env, None)?
+                } else {
+                    let v_ty = match expected_ty {
+                        Some(Type::Map(_, v)) if matches!(v.as_ref(), Type::Option(_)) => {
+                            (**v).clone()
+                        }
+                        _ => Type::Option(Box::new(Type::Unit)),
+                    };
+                    (Expr::NoneLit, v_ty)
+                };
+                let k_var = self.fresh_local_name(env, "k");
+                return Ok((
+                    Expr::MapComp {
+                        var: k_var,
+                        map: Box::new(iter_expr),
+                        cond: None,
+                        val: Box::new(val_expr),
+                    },
+                    Type::Map(Box::new(k_ty), Box::new(val_ty)),
+                ));
+            }
+
+            // `cls.<classmethod>(...)` inside a `@classmethod` (Dataclass or StrEnum)
+            if let py::Expr::Name(base) = attr.value.as_ref()
+                && base.id.as_str() == "cls"
+                && let Some(ref cls_name) = env.current_cls
+            {
+                if self
+                    .dataclass_meta
+                    .get(cls_name)
+                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                {
+                    let dc_mod = self.dataclass_meta[cls_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_dataclass_method(cls_name, method)?;
+                    if self
+                        .dataclass_method_is_method
+                        .get(&(cls_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "classmethod `{cls_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                            ),
+                        ));
+                    }
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &dc_mod,
+                        &format!("{cls_name}.{method}"),
+                        &param_metas
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{cls_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
+                if self
+                    .enum_meta
+                    .get(cls_name)
+                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                {
+                    let em_mod = self.enum_meta[cls_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_enum_method(cls_name, method)?;
+                    if self
+                        .enum_method_is_method
+                        .get(&(cls_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "classmethod `{cls_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                            ),
+                        ));
+                    }
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &em_mod,
+                        &format!("{cls_name}.{method}"),
+                        &param_metas
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{cls_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!("class `{cls_name}` has no supported classmethod `{method}`"),
+                ));
+            }
+
+            // `ClassName.<classmethod>(...)` (Dataclass or StrEnum)
+            if let py::Expr::Name(base) = attr.value.as_ref()
+                && !env.vars.contains_key(base.id.as_str())
+                && base.id.as_str() != "self"
+                && base.id.as_str() != "cls"
+                && let Some(ResolvedSymbol::Class {
+                    module: def_mod,
+                    stmt_idx,
+                }) = self.loader.resolve_symbol(module, base.id.as_str())?
+            {
+                let ty = self.register_class_type(&def_mod, stmt_idx)?;
+                if let Type::Dataclass(ref dc_name) = ty
+                    && self
+                        .dataclass_meta
+                        .get(dc_name)
+                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                {
+                    let dc_mod = self.dataclass_meta[dc_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_dataclass_method(dc_name, method)?;
+                    if self
+                        .dataclass_method_is_method
+                        .get(&(dc_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "classmethod `{dc_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                            ),
+                        ));
+                    }
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &dc_mod,
+                        &format!("{dc_name}.{method}"),
+                        &param_metas
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{dc_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
+                if let Type::Enum(ref enum_name) = ty
+                    && self
+                        .enum_meta
+                        .get(enum_name)
+                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                {
+                    let em_mod = self.enum_meta[enum_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_enum_method(enum_name, method)?;
+                    if self
+                        .enum_method_is_method
+                        .get(&(enum_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "classmethod `{enum_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                            ),
+                        ));
+                    }
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &em_mod,
+                        &format!("{enum_name}.{method}"),
+                        &param_metas
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{enum_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!(
+                        "class `{}` has no supported classmethod `{method}`",
+                        ty.dafny_name()
+                    ),
+                ));
+            }
+
+            // `datetime.combine(d, t[, tzinfo=UTC])`
+            if method == "combine"
+                && let py::Expr::Name(base) = attr.value.as_ref()
+                && !env.vars.contains_key(base.id.as_str())
+                && matches!(
+                    self.loader.resolve_symbol(module, base.id.as_str())?,
+                    Some(ResolvedSymbol::Stdlib(ref fqn)) if fqn == "datetime.datetime"
+                )
+                && call.arguments.args.len() == 2
+            {
+                let (d_expr, d_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Date))?;
+                let d_expr = self.coerce_expr(d_expr, &d_ty, &Type::Date, line)?;
+                if let Ok((t_expr, Type::Time)) =
+                    self.lower_expr(module, &call.arguments.args[1], env, Some(&Type::Time))
+                {
+                    return Ok((
+                        Expr::DateTimeCombine {
+                            date: Box::new(d_expr),
+                            time: Box::new(t_expr),
+                        },
+                        Type::DateTime,
+                    ));
+                }
+                let sec_of_day =
+                    self.lower_time_call_seconds(module, &call.arguments.args[1], env, line)?;
+                let combined = Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        left: Box::new(d_expr),
+                        right: Box::new(Expr::IntLit(86400)),
+                    }),
+                    right: Box::new(sec_of_day),
+                };
+                return Ok((combined, Type::DateTime));
+            }
+
+            // `" ".join(value.split())` -> `CollapseWhitespace(value)`,
+            // `sep.join(filter(None, (...)))` / `sep.join(xs)` -> `JoinStr(sep, xs)`.
+            if method == "join"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (sep_expr, sep_ty) =
+                    self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                if sep_ty == Type::Str {
+                    let arg0 = &call.arguments.args[0];
+                    // `" ".join(x.split())`
+                    if matches!(&sep_expr, Expr::StrLit(s) if s == " ")
+                        && let py::Expr::Call(split_call) = arg0
+                        && let py::Expr::Attribute(split_attr) = split_call.func.as_ref()
+                        && split_attr.attr.as_str() == "split"
+                        && split_call.arguments.args.is_empty()
+                        && split_call.arguments.keywords.is_empty()
+                    {
+                        let (s_expr, s_ty) =
+                            self.lower_expr(module, &split_attr.value, env, Some(&Type::Str))?;
+                        let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                        return Ok((Expr::CollapseWhitespace(Box::new(s_expr)), Type::Str));
+                    }
+                    // `sep.join(filter(None, iterable))`
+                    if let py::Expr::Call(flt_call) = arg0
+                        && matches!(flt_call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "filter")
+                        && flt_call.arguments.args.len() == 2
+                        && matches!(flt_call.arguments.args[0], py::Expr::NoneLiteral(_))
+                    {
+                        let xs_expr = self.lower_filter_none_strs(
+                            module,
+                            &flt_call.arguments.args[1],
+                            env,
+                            line,
+                        )?;
+                        return Ok((
+                            Expr::JoinStr {
+                                sep: Box::new(sep_expr),
+                                xs: Box::new(xs_expr),
+                            },
+                            Type::Str,
+                        ));
+                    }
+                    let (xs_expr, xs_ty) =
+                        self.lower_expr(module, arg0, env, Some(&Type::Seq(Box::new(Type::Str))))?;
+                    let xs_expr =
+                        self.coerce_expr(xs_expr, &xs_ty, &Type::Seq(Box::new(Type::Str)), line)?;
+                    return Ok((
+                        Expr::JoinStr {
+                            sep: Box::new(sep_expr),
+                            xs: Box::new(xs_expr),
+                        },
+                        Type::Str,
+                    ));
+                }
+            }
+
+            // `s.strip()` -> `Strip(s)`
+            if method == "strip"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                return Ok((Expr::Strip(Box::new(s_expr)), Type::Str));
+            }
+
+            // `s.strip().casefold()` -> `StripCasefold(s)`
+            if method == "casefold"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+                && let py::Expr::Call(inner_call) = attr.value.as_ref()
+                && let py::Expr::Attribute(inner_attr) = inner_call.func.as_ref()
+                && inner_attr.attr.as_str() == "strip"
+                && inner_call.arguments.args.is_empty()
+                && inner_call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) =
+                    self.lower_expr(module, &inner_attr.value, env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                return Ok((Expr::StripCasefold(Box::new(s_expr)), Type::Str));
+            }
+
+            // `s.casefold()` -> `Casefold(s)`
+            if method == "casefold"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                return Ok((Expr::Casefold(Box::new(s_expr)), Type::Str));
+            }
+
+            // `s.lower()` -> `Lower(s)`
+            if method == "lower"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                return Ok((Expr::Lower(Box::new(s_expr)), Type::Str));
+            }
+
+            // `s.upper()` -> `Upper(s)`
+            if method == "upper"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                return Ok((Expr::Upper(Box::new(s_expr)), Type::Str));
+            }
+
+            // `s.rstrip(chars)` -> `Rstrip(s, chars)`
+            if method == "rstrip"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (c_expr, c_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let c_expr = self.coerce_expr(c_expr, &c_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Rstrip {
+                        s: Box::new(s_expr),
+                        chars: Box::new(c_expr),
+                    },
+                    Type::Str,
+                ));
+            }
+
+            // `s.lstrip(chars)` -> `Lstrip(s, chars)`
+            if method == "lstrip"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (c_expr, c_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let c_expr = self.coerce_expr(c_expr, &c_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Lstrip {
+                        s: Box::new(s_expr),
+                        chars: Box::new(c_expr),
+                    },
+                    Type::Str,
+                ));
+            }
+
+            // `s.split(sep, maxsplit=1)` / `s.split(sep, 1)` -> `SplitFirst(s, sep)`
+            if method == "split" {
+                let mut sep_ast: Option<&py::Expr> = None;
+                let mut maxsplit_is_one = false;
+                if call.arguments.args.len() == 2 && call.arguments.keywords.is_empty() {
+                    sep_ast = Some(&call.arguments.args[0]);
+                    if let py::Expr::NumberLiteral(n) = &call.arguments.args[1]
+                        && let py::Number::Int(i) = &n.value
+                        && i.as_i64() == Some(1)
+                    {
+                        maxsplit_is_one = true;
+                    }
+                } else if call.arguments.args.len() == 1
+                    && call.arguments.keywords.len() == 1
+                    && call.arguments.keywords[0].arg.as_deref() == Some("maxsplit")
+                {
+                    sep_ast = Some(&call.arguments.args[0]);
+                    if let py::Expr::NumberLiteral(n) = &call.arguments.keywords[0].value
+                        && let py::Number::Int(i) = &n.value
+                        && i.as_i64() == Some(1)
+                    {
+                        maxsplit_is_one = true;
+                    }
+                } else if call.arguments.args.is_empty() && call.arguments.keywords.len() == 2 {
+                    for kw in &call.arguments.keywords {
+                        match kw.arg.as_deref() {
+                            Some("sep") => sep_ast = Some(&kw.value),
+                            Some("maxsplit") => {
+                                if let py::Expr::NumberLiteral(n) = &kw.value
+                                    && let py::Number::Int(i) = &n.value
+                                    && i.as_i64() == Some(1)
+                                {
+                                    maxsplit_is_one = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if maxsplit_is_one && let Some(sep_a) = sep_ast {
+                    let (s_expr, s_ty) =
+                        self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                    let (sep_expr, sep_ty) =
+                        self.lower_expr(module, sep_a, env, Some(&Type::Str))?;
+                    let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                    let sep_expr = self.coerce_expr(sep_expr, &sep_ty, &Type::Str, line)?;
+                    return Ok((
+                        Expr::SplitFirst {
+                            s: Box::new(s_expr),
+                            sep: Box::new(sep_expr),
+                        },
+                        Type::Seq(Box::new(Type::Str)),
+                    ));
+                }
+            }
+
+            // `s.startswith(prefix)` -> `StartsWith(s, prefix)`
+            if method == "startswith"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (p_expr, p_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let p_expr = self.coerce_expr(p_expr, &p_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::StartsWith {
+                        s: Box::new(s_expr),
+                        prefix: Box::new(p_expr),
+                    },
+                    Type::Bool,
+                ));
+            }
+
+            // `s.endswith(suffix)` -> `EndsWith(s, suffix)`
+            if method == "endswith"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (p_expr, p_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let p_expr = self.coerce_expr(p_expr, &p_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::EndsWith {
+                        s: Box::new(s_expr),
+                        suffix: Box::new(p_expr),
+                    },
+                    Type::Bool,
+                ));
+            }
+
+            // `s.replace(old, new)` -> `ReplaceStr(s, old, new)` (works for `str` and `StrEnum`)
+            if method == "replace"
+                && call.arguments.args.len() == 2
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (old_e, old_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let (new_e, new_ty) =
+                    self.lower_expr(module, &call.arguments.args[1], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let old_e = self.coerce_expr(old_e, &old_ty, &Type::Str, line)?;
+                let new_e = self.coerce_expr(new_e, &new_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::ReplaceStr {
+                        s: Box::new(s_expr),
+                        old: Box::new(old_e),
+                        new_s: Box::new(new_e),
+                    },
+                    Type::Str,
+                ));
+            }
+
+            // Lower receiver for Date/DateTime/Map/Dataclass methods.
+            let (recv_expr, recv_ty) = self.lower_expr(module, &attr.value, env, None)?;
+
+            if recv_ty == Type::Date {
+                if method == "weekday"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((Expr::Weekday(Box::new(recv_expr)), Type::Int));
+                }
+                if method == "isoformat"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((Expr::FormatDateIso(Box::new(recv_expr)), Type::Str));
+                }
+            }
+
+            if recv_ty == Type::DateTime {
+                if method == "date"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((Expr::DateOf(Box::new(recv_expr)), Type::Date));
+                }
+                if method == "weekday"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((
+                        Expr::Weekday(Box::new(Expr::DateOf(Box::new(recv_expr)))),
+                        Type::Int,
+                    ));
+                }
+                if method == "timestamp"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((Expr::DateTimeTimestamp(Box::new(recv_expr)), Type::Real));
+                }
+                if method == "astimezone"
+                    && call.arguments.args.len() == 1
+                    && is_utc_expr(module, &self.loader, &call.arguments.args[0])
+                {
+                    return Ok((recv_expr, Type::DateTime));
+                }
+                if method == "replace"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.len() == 1
+                    && call.arguments.keywords[0]
+                        .arg
+                        .as_ref()
+                        .is_some_and(|k| k.as_str() == "tzinfo")
+                    && is_utc_expr(module, &self.loader, &call.arguments.keywords[0].value)
+                {
+                    return Ok((recv_expr, Type::DateTime));
+                }
+            }
+
+            if recv_ty == Type::TimeDelta
+                && method == "total_seconds"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                return Ok((Expr::TimeDeltaTotalSeconds(Box::new(recv_expr)), Type::Real));
+            }
+
+            if recv_ty == Type::Real
+                && method == "to_integral_value"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.len() == 1
+                && call.arguments.keywords[0].arg.as_deref() == Some("rounding")
+                && self.is_round_ceiling_expr(module, &call.arguments.keywords[0].value)?
+            {
+                return Ok((
+                    Expr::IntToReal(Box::new(Expr::MathCeil(Box::new(recv_expr)))),
+                    Type::Real,
+                ));
+            }
+
+            if let Type::Map(ref k_ty, ref v_ty) = recv_ty {
+                if method == "get"
+                    && (call.arguments.args.len() == 1 || call.arguments.args.len() == 2)
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (k_e, k_actual) =
+                        self.lower_expr(module, &call.arguments.args[0], env, Some(k_ty))?;
+                    let k_e = self.coerce_expr(k_e, &k_actual, k_ty, line)?;
+                    if let Expr::Var(ref map_name) = recv_expr
+                        && self.total_enum_maps.contains_key(map_name)
+                    {
+                        let val_call = Expr::Call {
+                            callee: map_name.clone(),
+                            args: vec![k_e],
+                        };
+                        if call.arguments.args.len() == 1 {
+                            return Ok((
+                                Expr::Some(Box::new(val_call)),
+                                Type::Option(v_ty.clone()),
+                            ));
+                        } else {
+                            return Ok((val_call, (**v_ty).clone()));
+                        }
+                    }
+                    let get_e = Expr::MapGet {
+                        map: Box::new(recv_expr),
+                        key: Box::new(k_e),
+                    };
+                    if call.arguments.args.len() == 1 {
+                        return Ok((get_e, Type::Option(v_ty.clone())));
+                    } else {
+                        let (def_e, def_ty) =
+                            self.lower_expr(module, &call.arguments.args[1], env, Some(v_ty))?;
+                        let def_e = self.coerce_expr(def_e, &def_ty, v_ty, line)?;
+                        return Ok((
+                            Expr::OptionOrElse {
+                                opt: Box::new(get_e),
+                                fallback: Box::new(def_e),
+                                empty_str_is_falsy: false,
+                            },
+                            (**v_ty).clone(),
+                        ));
+                    }
+                }
+                if method == "keys"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return Ok((Expr::MapKeys(Box::new(recv_expr)), Type::Set(k_ty.clone())));
+                }
+                if method == "values"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (map_bind, map_ref) = if is_cheap_scrutinee(&recv_expr) {
+                        (None, recv_expr)
+                    } else {
+                        let tmp = self.fresh_local_name(env, "src_map");
+                        (Some((tmp.clone(), recv_expr)), Expr::Var(tmp))
+                    };
+                    let keys_tmp = self.fresh_local_name(env, "map_keys");
+                    let idx_var = self.fresh_index_name(env);
+                    let mut expr = Expr::Let {
+                        var: keys_tmp.clone(),
+                        val: Box::new(Expr::MapKeysSeq(Box::new(map_ref.clone()))),
+                        body: Box::new(Expr::SeqMap {
+                            idx_var: idx_var.clone(),
+                            len: Box::new(Expr::Len(Box::new(Expr::Var(keys_tmp.clone())))),
+                            body: Box::new(Expr::Index {
+                                target: Box::new(map_ref),
+                                index: Box::new(Expr::Index {
+                                    target: Box::new(Expr::Var(keys_tmp)),
+                                    index: Box::new(Expr::Var(idx_var)),
+                                }),
+                            }),
+                        }),
+                    };
+                    if let Some((var, val)) = map_bind {
+                        expr = Expr::Let {
+                            var,
+                            val: Box::new(val),
+                            body: Box::new(expr),
+                        };
+                    }
+                    return Ok((expr, Type::Seq(v_ty.clone())));
+                }
+                if method == "items"
+                    && call.arguments.args.is_empty()
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (map_bind, map_ref) = if is_cheap_scrutinee(&recv_expr) {
+                        (None, recv_expr)
+                    } else {
+                        let tmp = self.fresh_local_name(env, "src_map");
+                        (Some((tmp.clone(), recv_expr)), Expr::Var(tmp))
+                    };
+                    let keys_tmp = self.fresh_local_name(env, "map_keys");
+                    let idx_var = self.fresh_index_name(env);
+                    let k_at_i = Expr::Index {
+                        target: Box::new(Expr::Var(keys_tmp.clone())),
+                        index: Box::new(Expr::Var(idx_var.clone())),
+                    };
+                    let mut expr = Expr::Let {
+                        var: keys_tmp.clone(),
+                        val: Box::new(Expr::MapKeysSeq(Box::new(map_ref.clone()))),
+                        body: Box::new(Expr::SeqMap {
+                            idx_var,
+                            len: Box::new(Expr::Len(Box::new(Expr::Var(keys_tmp)))),
+                            body: Box::new(Expr::TupleLit(vec![
+                                k_at_i.clone(),
+                                Expr::Index {
+                                    target: Box::new(map_ref),
+                                    index: Box::new(k_at_i),
+                                },
+                            ])),
+                        }),
+                    };
+                    if let Some((var, val)) = map_bind {
+                        expr = Expr::Let {
+                            var,
+                            val: Box::new(val),
+                            body: Box::new(expr),
+                        };
+                    }
+                    return Ok((
+                        expr,
+                        Type::Seq(Box::new(Type::Tuple(vec![
+                            (**k_ty).clone(),
+                            (**v_ty).clone(),
+                        ]))),
+                    ));
+                }
+            }
+
+            // Set methods: `s1.issubset(other)`, `s1.issuperset(other)`, `s1.isdisjoint(other)`
+            if let Type::Set(ref elem_ty) = recv_ty
+                && matches!(method, "issubset" | "issuperset" | "isdisjoint")
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (other_raw, other_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                let other_set = match other_ty {
+                    Type::Set(ref o_elem) if o_elem == elem_ty => other_raw,
+                    Type::Seq(ref o_elem) if o_elem == elem_ty => {
+                        let v = self.fresh_local_name(env, "x");
+                        Expr::SetComp {
+                            var: v.clone(),
+                            iter: Box::new(other_raw),
+                            cond: None,
+                            elt: Box::new(Expr::Var(v)),
+                        }
+                    }
+                    Type::Map(ref k_ty, _) if k_ty == elem_ty => Expr::MapKeys(Box::new(other_raw)),
+                    _ => {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "`.{method}(...)` argument type `{}` is incompatible with `set<{}>`",
+                                other_ty.dafny_name(),
+                                elem_ty.dafny_name()
+                            ),
+                        ));
+                    }
+                };
+                let res = match method {
+                    "issubset" => Expr::BinOp {
+                        op: BinOp::Le,
+                        left: Box::new(recv_expr),
+                        right: Box::new(other_set),
+                    },
+                    "issuperset" => Expr::BinOp {
+                        op: BinOp::Le,
+                        left: Box::new(other_set),
+                        right: Box::new(recv_expr),
+                    },
+                    "isdisjoint" => Expr::BinOp {
+                        op: BinOp::Eq,
+                        left: Box::new(Expr::BinOp {
+                            op: BinOp::SetInter,
+                            left: Box::new(recv_expr),
+                            right: Box::new(other_set),
+                        }),
+                        right: Box::new(Expr::SetLit(Vec::new())),
+                    },
+                    _ => unreachable!(),
+                };
+                return Ok((res, Type::Bool));
+            }
+
+            if let Type::Dataclass(ref dc_name) = recv_ty
+                && self
+                    .dataclass_meta
+                    .get(dc_name)
+                    .is_some_and(|m| m.methods.contains_key(method))
+            {
+                let dc_mod = self.dataclass_meta[dc_name].module.clone();
+                let (dafny_m, param_metas, ret_ty) =
+                    self.ensure_dataclass_method(dc_name, method)?;
+                if self
+                    .dataclass_method_is_method
+                    .get(&(dc_name.clone(), method.to_string()))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "instance method `{dc_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                        ),
+                    ));
+                }
+                let args = self.lower_bound_call_args(
+                    module,
+                    &dc_mod,
+                    &format!("{dc_name}.{method}"),
+                    &param_metas
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.py_name.clone(),
+                                p.ty.clone(),
+                                p.default_expr.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    &call.arguments,
+                    env,
+                    line,
+                )?;
+                return Ok((
+                    Expr::MethodCall {
+                        target: Box::new(recv_expr),
+                        method: dafny_m,
+                        args,
+                    },
+                    ret_ty,
+                ));
+            }
+
+            if let Type::Enum(ref enum_name) = recv_ty
+                && self
+                    .enum_meta
+                    .get(enum_name)
+                    .is_some_and(|m| m.methods.contains_key(method))
+            {
+                let enum_mod = self.enum_meta[enum_name].module.clone();
+                let (dafny_m, param_metas, ret_ty) = self.ensure_enum_method(enum_name, method)?;
+                if self
+                    .enum_method_is_method
+                    .get(&(enum_name.clone(), method.to_string()))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "instance method `{enum_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                        ),
+                    ));
+                }
+                let args = self.lower_bound_call_args(
+                    module,
+                    &enum_mod,
+                    &format!("{enum_name}.{method}"),
+                    &param_metas
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.py_name.clone(),
+                                p.ty.clone(),
+                                p.default_expr.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    &call.arguments,
+                    env,
+                    line,
+                )?;
+                return Ok((
+                    Expr::MethodCall {
+                        target: Box::new(recv_expr),
+                        method: dafny_m,
+                        args,
+                    },
+                    ret_ty,
+                ));
+            }
+
+            return Err(self.err_node(
+                module,
+                call.range(),
+                format!(
+                    "unsupported method call `.{method}(...)` on `{}`",
+                    recv_ty.dafny_name()
+                ),
+            ));
+        }
+
+        // 2. Named calls (`f(...)`, `Dataclass(...)`, builtins)
+        let py::Expr::Name(callee) = call.func.as_ref() else {
+            return Err(self.err_node(module, call.range(), "unsupported call target"));
+        };
+        let callee_name = callee.id.as_str();
+
+        // `cls(...)` inside a `@classmethod` constructs the enclosing dataclass or casts/parses an enum.
+        if callee_name == "cls"
+            && let Some(ref cls_name) = env.current_cls
+        {
+            if self.enum_indices.contains_key(cls_name) {
+                return self.lower_enum_cast_call(module, cls_name, call, env, line);
+            }
+            let meta = self.dataclass_meta[cls_name].clone();
+            let args = self.lower_bound_call_args(
+                module,
+                &meta.module,
+                cls_name,
+                &meta
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.py_name.clone(),
+                            f.ty.clone(),
+                            f.default_expr.clone(),
+                            f.init,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                &call.arguments,
+                env,
+                line,
+            )?;
+            return Ok((
+                Expr::DataclassCtor {
+                    type_name: cls_name.clone(),
+                    qualified: false,
+                    args,
+                },
+                Type::Dataclass(cls_name.clone()),
+            ));
+        }
+
+        // Lifted nested functions (e.g. `normalize` inside `conversation_mode`).
+        if let Some((helper_name, param_metas, ret_ty)) = env.local_fns.get(callee_name).cloned() {
+            let args = self.lower_bound_call_args(
+                module,
+                module,
+                callee_name,
+                &param_metas
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.py_name.clone(),
+                            p.ty.clone(),
+                            p.default_expr.clone(),
+                            true,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                &call.arguments,
+                env,
+                line,
+            )?;
+            return Ok((
+                Expr::Call {
+                    callee: helper_name,
+                    args,
+                },
+                ret_ty,
+            ));
+        }
+
+        // Builtin calls
+        match callee_name {
+            "dict" | "frozendict" => {
+                if call.arguments.args.is_empty() && call.arguments.keywords.is_empty() {
+                    let ty = expected_ty
+                        .cloned()
+                        .unwrap_or_else(|| Type::Map(Box::new(Type::Str), Box::new(Type::Str)));
+                    return Ok((Expr::MapLit(Vec::new()), ty));
+                }
+                if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() {
+                    return self.lower_expr(module, &call.arguments.args[0], env, expected_ty);
+                }
+                return Err(VerifyError::new(format!(
+                    "line {line}: unsupported `frozendict(...)` argument"
+                )));
+            }
+            "frozenset" | "set" => {
+                if call.arguments.args.is_empty() {
+                    let ty = expected_ty
+                        .cloned()
+                        .unwrap_or_else(|| Type::Set(Box::new(Type::Int)));
+                    return Ok((Expr::SetLit(Vec::new()), ty));
+                }
+                if call.arguments.args.len() == 1 {
+                    let arg = &call.arguments.args[0];
+                    let elem_exp = match expected_ty {
+                        Some(Type::Set(inner)) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    // `frozenset(EnumClass)` -> set of all enum members
+                    if let py::Expr::Name(en) = arg
+                        && !env.vars.contains_key(en.id.as_str())
+                        && let Some(ResolvedSymbol::Class {
+                            module: def_mod,
+                            stmt_idx,
+                        }) = self.loader.resolve_symbol(module, en.id.as_str())?
+                    {
+                        let ty = self.register_class_type(&def_mod, stmt_idx)?;
+                        if let Type::Enum(enum_name) = ty {
+                            let eidx = self.enum_indices[&enum_name];
+                            let elts: Vec<Expr> = self.enums[eidx]
+                                .members
+                                .iter()
+                                .map(|(m, _)| Expr::EnumLit {
+                                    enum_name: enum_name.clone(),
+                                    member: m.clone(),
+                                })
+                                .collect();
+                            return Ok((
+                                Expr::SetLit(elts),
+                                Type::Set(Box::new(Type::Enum(enum_name))),
+                            ));
+                        }
+                    }
+                    match arg {
+                        py::Expr::Generator(gen_expr) => {
+                            return self.lower_set_comp_from_gen(module, gen_expr, env, line);
+                        }
+                        py::Expr::Set(_) => {
+                            return self.lower_expr(
+                                module,
+                                arg,
+                                env,
+                                elem_exp.map(|_| expected_ty.unwrap()),
+                            );
+                        }
+                        py::Expr::List(l) => {
+                            let mut elts = Vec::with_capacity(l.elts.len());
+                            let mut elem_ty = elem_exp.cloned();
+                            for e in &l.elts {
+                                let (le, lt) = self.lower_expr(module, e, env, elem_ty.as_ref())?;
+                                if elem_ty.is_none() {
+                                    elem_ty = Some(lt.clone());
+                                }
+                                elts.push(le);
+                            }
+                            return Ok((
+                                Expr::SetLit(elts),
+                                Type::Set(Box::new(elem_ty.unwrap_or(Type::Int))),
+                            ));
+                        }
+                        py::Expr::Tuple(t) => {
+                            let mut elts = Vec::with_capacity(t.elts.len());
+                            let mut elem_ty = elem_exp.cloned();
+                            for e in &t.elts {
+                                let (le, lt) = self.lower_expr(module, e, env, elem_ty.as_ref())?;
+                                if elem_ty.is_none() {
+                                    elem_ty = Some(lt.clone());
+                                }
+                                elts.push(le);
+                            }
+                            return Ok((
+                                Expr::SetLit(elts),
+                                Type::Set(Box::new(elem_ty.unwrap_or(Type::Int))),
+                            ));
+                        }
+                        _ => {
+                            let (inner_e, inner_ty) =
+                                self.lower_expr(module, arg, env, expected_ty)?;
+                            match inner_ty {
+                                Type::Set(_) => return Ok((inner_e, inner_ty)),
+                                Type::Seq(elem) => {
+                                    let v = self.fresh_local_name(env, "x");
+                                    return Ok((
+                                        Expr::SetComp {
+                                            var: v.clone(),
+                                            iter: Box::new(inner_e),
+                                            cond: None,
+                                            elt: Box::new(Expr::Var(v)),
+                                        },
+                                        Type::Set(elem),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                return Err(VerifyError::new(format!(
+                    "line {line}: unsupported `{callee_name}(...)` argument"
+                )));
+            }
+            "sorted" if call.arguments.args.len() == 1 => {
+                return self.lower_sorted_call(module, call, env, line);
+            }
+            "str" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (arg_expr, arg_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                return Ok((self.format_value_as_str(arg_expr, &arg_ty), Type::Str));
+            }
+            "abs" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (arg_expr, arg_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, expected_ty)?;
+                let zero = match arg_ty {
+                    Type::Int | Type::TimeDelta => Expr::IntLit(0),
+                    Type::Real => Expr::RealLit("0.0".into()),
+                    other => {
+                        return Err(VerifyError::new(format!(
+                            "line {line}: `abs(...)` requires int, float, or timedelta, got `{}`",
+                            other.dafny_name()
+                        )));
+                    }
+                };
+                let res = if is_cheap_scrutinee(&arg_expr) {
+                    Expr::If {
+                        cond: Box::new(Expr::BinOp {
+                            op: BinOp::Lt,
+                            left: Box::new(arg_expr.clone()),
+                            right: Box::new(zero),
+                        }),
+                        then_br: Box::new(Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(arg_expr.clone()),
+                        }),
+                        else_br: Box::new(arg_expr),
+                    }
+                } else {
+                    let tmp = self.fresh_local_name(env, "x");
+                    Expr::Let {
+                        var: tmp.clone(),
+                        val: Box::new(arg_expr),
+                        body: Box::new(Expr::If {
+                            cond: Box::new(Expr::BinOp {
+                                op: BinOp::Lt,
+                                left: Box::new(Expr::Var(tmp.clone())),
+                                right: Box::new(zero),
+                            }),
+                            then_br: Box::new(Expr::UnaryOp {
+                                op: UnaryOp::Neg,
+                                expr: Box::new(Expr::Var(tmp.clone())),
+                            }),
+                            else_br: Box::new(Expr::Var(tmp)),
+                        }),
+                    }
+                };
+                return Ok((res, arg_ty));
+            }
+            "bool" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let b = self.lower_as_bool(module, &call.arguments.args[0], env)?;
+                return Ok((b, Type::Bool));
+            }
+            "tuple" | "list" => {
+                if call.arguments.args.is_empty() {
+                    let ty = expected_ty
+                        .cloned()
+                        .unwrap_or_else(|| Type::Seq(Box::new(Type::Int)));
+                    return Ok((Expr::SeqLit(Vec::new()), ty));
+                }
+                if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() {
+                    let arg = &call.arguments.args[0];
+                    // `list(dict.fromkeys(seq))` / `tuple(dict.fromkeys(seq))`
+                    // -> order-preserving deduplication `DedupeSeq(seq)`!
+                    if let py::Expr::Call(fk_call) = arg
+                        && let py::Expr::Attribute(fk_attr) = fk_call.func.as_ref()
+                        && fk_attr.attr.as_str() == "fromkeys"
+                        && let py::Expr::Name(dn) = fk_attr.value.as_ref()
+                        && dn.id.as_str() == "dict"
+                        && !env.vars.contains_key("dict")
+                        && fk_call.arguments.args.len() == 1
+                        && fk_call.arguments.keywords.is_empty()
+                    {
+                        let inner_arg = &fk_call.arguments.args[0];
+                        let (seq_expr, seq_ty) = if let py::Expr::Generator(gen_expr) = inner_arg {
+                            if gen_expr.generators.len() != 1 {
+                                return Err(VerifyError::new(format!(
+                                    "line {line}: multi-generator `dict.fromkeys(...)` is not supported"
+                                )));
+                            }
+                            self.lower_seq_comp(
+                                module,
+                                &gen_expr.generators[0],
+                                &gen_expr.elt,
+                                env,
+                                line,
+                            )?
+                        } else {
+                            let (raw_e, raw_t) =
+                                self.lower_expr(module, inner_arg, env, expected_ty)?;
+                            self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_t, line)?
+                        };
+                        let (seq_expr, elem_ty) = match seq_ty {
+                            Type::Seq(inner) => (seq_expr, *inner),
+                            Type::Set(inner) => (Expr::SetToSeq(Box::new(seq_expr)), *inner),
+                            other => {
+                                return Err(VerifyError::new(format!(
+                                    "line {line}: `dict.fromkeys(...)` requires a sequence or set, got `{}`",
+                                    other.dafny_name()
+                                )));
+                            }
+                        };
+                        return Ok((
+                            Expr::DedupeSeq(Box::new(seq_expr)),
+                            Type::Seq(Box::new(elem_ty)),
+                        ));
+                    }
+                    if let py::Expr::Generator(gen_expr) = arg {
+                        if gen_expr.generators.len() != 1 {
+                            return Err(VerifyError::new(format!(
+                                "line {line}: multi-generator `{callee_name}(...)` is not supported"
+                            )));
+                        }
+                        return self.lower_seq_comp(
+                            module,
+                            &gen_expr.generators[0],
+                            &gen_expr.elt,
+                            env,
+                            line,
+                        );
+                    }
+                    let (inner_expr, inner_ty) = self.lower_expr(module, arg, env, expected_ty)?;
+                    if matches!(inner_ty, Type::Seq(_)) {
+                        return Ok((inner_expr, inner_ty));
+                    }
+                }
+                return Err(VerifyError::new(format!(
+                    "line {line}: unsupported `{callee_name}(...)` argument"
+                )));
+            }
+            "next"
+                if (call.arguments.args.len() == 1 || call.arguments.args.len() == 2)
+                    && call.arguments.keywords.is_empty()
+                    && let py::Expr::Call(iter_call) = &call.arguments.args[0]
+                    && matches!(iter_call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "iter")
+                    && iter_call.arguments.args.len() == 1
+                    && iter_call.arguments.keywords.is_empty() =>
+            {
+                let (raw_e, raw_t) =
+                    self.lower_expr(module, &iter_call.arguments.args[0], env, None)?;
+                let (iter_e, iter_t) = self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_t, line)?;
+                let (seq_e, elem_ty) = match iter_t {
+                    Type::Seq(inner) => (iter_e, *inner),
+                    Type::Set(inner) => (Expr::SetToSeq(Box::new(iter_e)), *inner),
+                    Type::Map(k, _) => (Expr::MapKeysSeq(Box::new(iter_e)), *k),
+                    other => {
+                        return Err(VerifyError::new(format!(
+                            "line {line}: `next(iter(...))` requires sequence, set, or map, got `{}`",
+                            other.dafny_name()
+                        )));
+                    }
+                };
+                if call.arguments.args.len() == 1 {
+                    return Ok((
+                        Expr::Index {
+                            target: Box::new(seq_e),
+                            index: Box::new(Expr::IntLit(0)),
+                        },
+                        elem_ty,
+                    ));
+                }
+                let (def_e, def_t) =
+                    self.lower_expr(module, &call.arguments.args[1], env, expected_ty)?;
+                let res_ty = if def_t == Type::NoneOnly && !matches!(elem_ty, Type::Option(_)) {
+                    Type::Option(Box::new(elem_ty.clone()))
+                } else {
+                    elem_ty.clone()
+                };
+                let tmp = self.fresh_local_name(env, "it");
+                let head = self.coerce_expr(
+                    Expr::Index {
+                        target: Box::new(Expr::Var(tmp.clone())),
+                        index: Box::new(Expr::IntLit(0)),
+                    },
+                    &elem_ty,
+                    &res_ty,
+                    line,
+                )?;
+                let def_c = self.coerce_expr(def_e, &def_t, &res_ty, line)?;
+                return Ok((
+                    Expr::Let {
+                        var: tmp.clone(),
+                        val: Box::new(seq_e),
+                        body: Box::new(Expr::If {
+                            cond: Box::new(Expr::BinOp {
+                                op: BinOp::Gt,
+                                left: Box::new(Expr::Len(Box::new(Expr::Var(tmp)))),
+                                right: Box::new(Expr::IntLit(0)),
+                            }),
+                            then_br: Box::new(head),
+                            else_br: Box::new(def_c),
+                        }),
+                    },
+                    res_ty,
+                ));
+            }
+            "next"
+                if call.arguments.args.len() == 2
+                    && call.arguments.keywords.is_empty()
+                    && matches!(call.arguments.args[0], py::Expr::Generator(_)) =>
+            {
+                let py::Expr::Generator(gen_expr) = &call.arguments.args[0] else {
+                    unreachable!()
+                };
+                return self.lower_next_call(module, gen_expr, &call.arguments.args[1], env, line);
+            }
+            "sum" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                return self.lower_sum_call(module, &call.arguments.args[0], env, line);
+            }
+            "any"
+                if call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                    && matches!(call.arguments.args[0], py::Expr::Generator(_)) =>
+            {
+                let py::Expr::Generator(gen_expr) = &call.arguments.args[0] else {
+                    unreachable!()
+                };
+                return self.lower_any_all_call(module, gen_expr, true, env, line);
+            }
+            "all"
+                if call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                    && matches!(call.arguments.args[0], py::Expr::Generator(_)) =>
+            {
+                let py::Expr::Generator(gen_expr) = &call.arguments.args[0] else {
+                    unreachable!()
+                };
+                return self.lower_any_all_call(module, gen_expr, false, env, line);
+            }
+            "len" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (arg_expr, _) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                return Ok((Expr::Len(Box::new(arg_expr)), Type::Int));
+            }
+            "int" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (arg_expr, arg_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                return match arg_ty {
+                    Type::Int => Ok((arg_expr, Type::Int)),
+                    Type::Real => Ok((Expr::IntFromReal(Box::new(arg_expr)), Type::Int)),
+                    Type::Bool => Ok((
+                        Expr::If {
+                            cond: Box::new(arg_expr),
+                            then_br: Box::new(Expr::IntLit(1)),
+                            else_br: Box::new(Expr::IntLit(0)),
+                        },
+                        Type::Int,
+                    )),
+                    other => Err(VerifyError::new(format!(
+                        "line {line}: unsupported `int(...)` conversion from `{}`",
+                        other.dafny_name()
+                    ))),
+                };
+            }
+            "float" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (arg_expr, arg_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                return match arg_ty {
+                    Type::Real => Ok((arg_expr, Type::Real)),
+                    Type::Int => Ok((Expr::IntToReal(Box::new(arg_expr)), Type::Real)),
+                    other => Err(VerifyError::new(format!(
+                        "line {line}: unsupported `float(...)` conversion from `{}`",
+                        other.dafny_name()
+                    ))),
+                };
+            }
+            "zip"
+                if call.arguments.args.len() >= 2
+                    && call
+                        .arguments
+                        .keywords
+                        .iter()
+                        .all(|k| k.arg.as_deref() == Some("strict")) =>
+            {
+                let mut seq_exprs = Vec::with_capacity(call.arguments.args.len());
+                let mut elem_tys = Vec::with_capacity(call.arguments.args.len());
+                for (k, arg) in call.arguments.args.iter().enumerate() {
+                    let (raw_e, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                    let (iter_e, iter_ty) =
+                        self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
+                    let Type::Seq(elem_ty) = iter_ty else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "`zip(...)` argument {} must be a sequence, got `{}`",
+                                k + 1,
+                                iter_ty.dafny_name()
+                            ),
+                        ));
+                    };
+                    seq_exprs.push(iter_e);
+                    elem_tys.push(*elem_ty);
+                }
+                let idx_var = self.fresh_index_name(env);
+                let mut len_expr = Expr::Len(Box::new(seq_exprs[0].clone()));
+                for s in &seq_exprs[1..] {
+                    len_expr =
+                        Expr::MinInt(Box::new(len_expr), Box::new(Expr::Len(Box::new(s.clone()))));
+                }
+                let tuple_body = Expr::TupleLit(
+                    seq_exprs
+                        .iter()
+                        .map(|s| Expr::Index {
+                            target: Box::new(s.clone()),
+                            index: Box::new(Expr::Var(idx_var.clone())),
+                        })
+                        .collect(),
+                );
+                return Ok((
+                    Expr::SeqMap {
+                        idx_var,
+                        len: Box::new(len_expr),
+                        body: Box::new(tuple_body),
+                    },
+                    Type::Seq(Box::new(Type::Tuple(elem_tys))),
+                ));
+            }
+            "enumerate"
+                if (call.arguments.args.len() == 1 || call.arguments.args.len() == 2)
+                    && call
+                        .arguments
+                        .keywords
+                        .iter()
+                        .all(|k| k.arg.as_deref() == Some("start")) =>
+            {
+                let (raw_e, raw_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                let (iter_e, iter_ty) =
+                    self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
+                let (seq_e, elem_ty) = match iter_ty {
+                    Type::Seq(inner) => (iter_e, *inner),
+                    Type::Set(inner) => (Expr::SetToSeq(Box::new(iter_e)), *inner),
+                    other => {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "`enumerate(...)` iterable must be a sequence or set, got `{}`",
+                                other.dafny_name()
+                            ),
+                        ));
+                    }
+                };
+                let start_ast = call.arguments.args.get(1).or_else(|| {
+                    call.arguments
+                        .keywords
+                        .iter()
+                        .find(|k| k.arg.as_deref() == Some("start"))
+                        .map(|k| &k.value)
+                });
+                let start_expr = if let Some(sa) = start_ast {
+                    let (se, st) = self.lower_expr(module, sa, env, Some(&Type::Int))?;
+                    self.coerce_expr(se, &st, &Type::Int, line)?
+                } else {
+                    Expr::IntLit(0)
+                };
+                let idx_var = self.fresh_index_name(env);
+                let idx_val = if matches!(start_expr, Expr::IntLit(0)) {
+                    Expr::Var(idx_var.clone())
+                } else {
+                    Expr::BinOp {
+                        op: BinOp::Add,
+                        left: Box::new(start_expr),
+                        right: Box::new(Expr::Var(idx_var.clone())),
+                    }
+                };
+                let (binding, seq_ref) = if is_cheap_scrutinee(&seq_e) {
+                    (None, seq_e)
+                } else {
+                    let tmp = self.fresh_local_name(env, "enum_seq");
+                    (Some((tmp.clone(), seq_e)), Expr::Var(tmp))
+                };
+                let map_expr = Expr::SeqMap {
+                    idx_var: idx_var.clone(),
+                    len: Box::new(Expr::Len(Box::new(seq_ref.clone()))),
+                    body: Box::new(Expr::TupleLit(vec![
+                        idx_val,
+                        Expr::Index {
+                            target: Box::new(seq_ref),
+                            index: Box::new(Expr::Var(idx_var)),
+                        },
+                    ])),
+                };
+                let res = match binding {
+                    Some((var, val)) => Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(map_expr),
+                    },
+                    None => map_expr,
+                };
+                return Ok((
+                    res,
+                    Type::Seq(Box::new(Type::Tuple(vec![Type::Int, elem_ty]))),
+                ));
+            }
+            "min" | "max"
+                if call.arguments.args.len() == 1
+                    && call.arguments.keywords.len() == 1
+                    && call.arguments.keywords[0]
+                        .arg
+                        .as_ref()
+                        .is_some_and(|k| k.as_str() == "key") =>
+            {
+                return self.lower_max_by_call(
+                    module,
+                    &call.arguments.args[0],
+                    &call.arguments.keywords[0].value,
+                    callee_name == "min",
+                    env,
+                    line,
+                );
+            }
+            "min" | "max"
+                if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() =>
+            {
+                return self.lower_min_max_seq_call(
+                    module,
+                    &call.arguments.args[0],
+                    callee_name == "min",
+                    env,
+                    line,
+                );
+            }
+            "min" | "max"
+                if call.arguments.args.len() >= 2 && call.arguments.keywords.is_empty() =>
+            {
+                let is_min = callee_name == "min";
+                let mut lowered = Vec::with_capacity(call.arguments.args.len());
+                let mut any_real = false;
+                let mut first_int_like: Option<Type> = None;
+                for arg in &call.arguments.args {
+                    let (e, ty) = self.lower_expr(module, arg, env, None)?;
+                    match ty {
+                        Type::Int | Type::Date | Type::DateTime | Type::TimeDelta => {
+                            if first_int_like.is_none() {
+                                first_int_like = Some(ty.clone());
+                            }
+                        }
+                        Type::Real => any_real = true,
+                        other => {
+                            return Err(self.err_at(
+                                module,
+                                line,
+                                format!(
+                                    "`{callee_name}(...)` requires int, float, date, datetime, or timedelta, got `{}`",
+                                    other.dafny_name()
+                                ),
+                            ));
+                        }
+                    }
+                    lowered.push((e, ty));
+                }
+                let res_ty = if any_real {
+                    Type::Real
+                } else {
+                    first_int_like.unwrap_or(Type::Int)
+                };
+                let mut iter = lowered.into_iter().map(|(e, ty)| {
+                    if any_real && ty == Type::Int {
+                        Expr::IntToReal(Box::new(e))
+                    } else {
+                        e
+                    }
+                });
+                let mut acc = iter.next().unwrap();
+                for next in iter {
+                    acc = match (is_min, any_real) {
+                        (true, false) => Expr::MinInt(Box::new(acc), Box::new(next)),
+                        (false, false) => Expr::MaxInt(Box::new(acc), Box::new(next)),
+                        (true, true) => Expr::MinReal(Box::new(acc), Box::new(next)),
+                        (false, true) => Expr::MaxReal(Box::new(acc), Box::new(next)),
+                    };
+                }
+                return Ok((acc, res_ty));
+            }
+            "isinstance"
+                if call.arguments.args.len() == 2 && call.arguments.keywords.is_empty() =>
+            {
+                return self.lower_isinstance(
+                    module,
+                    &call.arguments.args[0],
+                    &call.arguments.args[1],
+                    env,
+                    line,
+                );
+            }
+            _ => {}
+        }
+
+        // Workspace class (dataclass/enum constructor), stdlib function, or workspace function call
+        match self.loader.resolve_symbol(module, callee_name)? {
+            Some(ResolvedSymbol::Stdlib(fqn)) => {
+                if fqn == "types.MappingProxyType"
+                    && call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                {
+                    return self.lower_expr(module, &call.arguments.args[0], env, expected_ty);
+                }
+                if fqn == "math.ceil"
+                    && call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (arg_e, arg_ty) =
+                        self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Real))?;
+                    let arg_real = self.coerce_expr(arg_e, &arg_ty, &Type::Real, line)?;
+                    return Ok((Expr::MathCeil(Box::new(arg_real)), Type::Int));
+                }
+                if fqn == "dataclasses.replace" {
+                    return self.lower_dataclasses_replace(module, call, env, line);
+                }
+                if fqn == "datetime.timedelta" {
+                    return self.lower_timedelta_ctor(module, call, env, line);
+                }
+                if fqn == "datetime.time" {
+                    return self.lower_time_ctor(module, call, env, line);
+                }
+                if fqn == "decimal.Decimal" {
+                    return self.lower_decimal_ctor(module, call, env, line);
+                }
+                if fqn == "uuid.uuid5" {
+                    return self.lower_uuid5_call(module, call, env, line);
+                }
+                Err(self.err_node(
+                    module,
+                    call.range(),
+                    format!("unsupported stdlib call `{fqn}(...)`"),
+                ))
+            }
+            Some(ResolvedSymbol::Class {
+                module: def_mod,
+                stmt_idx,
+            }) => {
+                let ty = self.register_class_type(&def_mod, stmt_idx)?;
+                if let Type::Enum(enum_name) = ty {
+                    return self.lower_enum_cast_call(module, &enum_name, call, env, line);
+                }
+                let Type::Dataclass(dc_name) = ty else {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: cannot call non-dataclass type `{callee_name}`"
+                    )));
+                };
+                let meta = self.dataclass_meta[&dc_name].clone();
+                let args = self.lower_bound_call_args(
+                    module,
+                    &meta.module,
+                    &dc_name,
+                    &meta
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.py_name.clone(),
+                                f.ty.clone(),
+                                f.default_expr.clone(),
+                                f.init,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    &call.arguments,
+                    env,
+                    line,
+                )?;
+                Ok((
+                    Expr::DataclassCtor {
+                        type_name: dc_name.clone(),
+                        qualified: false,
+                        args,
+                    },
+                    Type::Dataclass(dc_name),
+                ))
+            }
+            Some(ResolvedSymbol::Function {
+                module: def_mod,
+                stmt_idx,
+            }) => {
+                let meta = self.register_fn_sig(&def_mod, callee_name, stmt_idx)?;
+                if meta.is_method {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: method `{callee_name}` cannot be called inside a nested expression; bind its result to a local variable"
+                    )));
+                }
+                self.enqueue_fn((def_mod.clone(), callee_name.to_string()));
+                let args = self.lower_bound_call_args(
+                    module,
+                    &meta.module,
+                    callee_name,
+                    &meta
+                        .params
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.py_name.clone(),
+                                p.ty.clone(),
+                                p.default_expr.clone(),
+                                true,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    &call.arguments,
+                    env,
+                    line,
+                )?;
+                Ok((
+                    Expr::Call {
+                        callee: meta.name,
+                        args,
+                    },
+                    meta.ret_ty,
+                ))
+            }
+            _ => Err(VerifyError::new(format!(
+                "line {line}: unresolved callable `{callee_name}` in `{module}`"
+            ))),
+        }
+    }
+
+    pub(super) fn lower_isinstance(
+        &mut self,
+        module: &str,
+        obj_ast: &py::Expr,
+        ty_ast: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let (obj_expr, obj_ty) = self.lower_expr(module, obj_ast, env, None)?;
+        let target_tys: Vec<Type> = match ty_ast {
+            py::Expr::Tuple(t) => {
+                let mut v = Vec::with_capacity(t.elts.len());
+                for e in &t.elts {
+                    v.push(self.lower_type(module, e)?);
+                }
+                v
+            }
+            other => vec![self.lower_type(module, other)?],
+        };
+
+        let mut checks = Vec::with_capacity(target_tys.len());
+        for tty in target_tys {
+            let check = self.build_isinstance_check(&obj_expr, &obj_ty, &tty, line)?;
+            checks.push(check);
+        }
+        let mut iter = checks.into_iter();
+        let mut acc = iter.next().unwrap_or(Expr::BoolLit(false));
+        for next in iter {
+            acc = Expr::BinOp {
+                op: BinOp::Or,
+                left: Box::new(acc),
+                right: Box::new(next),
+            };
+        }
+        Ok((acc, Type::Bool))
+    }
+
+    pub(super) fn build_isinstance_check(
+        &self,
+        obj_expr: &Expr,
+        obj_ty: &Type,
+        target_ty: &Type,
+        _line: usize,
+    ) -> Result<Expr, VerifyError> {
+        if obj_ty == target_ty {
+            return Ok(Expr::BoolLit(true));
+        }
+        match obj_ty {
+            Type::Union(union_name) => {
+                if let Some(&uidx) = self.union_indices.get(union_name)
+                    && self.unions[uidx].member_types.contains(target_ty)
+                {
+                    return Ok(Expr::UnionVariantTest {
+                        target: Box::new(obj_expr.clone()),
+                        union_name: union_name.clone(),
+                        ctor_name: target_ty.union_member_name(),
+                    });
+                }
+                Ok(Expr::BoolLit(false))
+            }
+            Type::Option(inner) => {
+                let inner_check = self.build_isinstance_check(
+                    &Expr::OptionValue(Box::new(obj_expr.clone())),
+                    inner,
+                    target_ty,
+                    _line,
+                )?;
+                if inner_check == Expr::BoolLit(true) {
+                    Ok(Expr::OptionIsSome(Box::new(obj_expr.clone())))
+                } else if inner_check == Expr::BoolLit(false) {
+                    Ok(Expr::BoolLit(false))
+                } else {
+                    Ok(Expr::BinOp {
+                        op: BinOp::And,
+                        left: Box::new(Expr::OptionIsSome(Box::new(obj_expr.clone()))),
+                        right: Box::new(inner_check),
+                    })
+                }
+            }
+            _ => Ok(Expr::BoolLit(false)),
+        }
+    }
+
+    pub(super) fn apply_isinstance_narrowing(
+        &mut self,
+        module: &str,
+        test: &py::Expr,
+        orig_env: &LocalEnv,
+        target_env: &mut LocalEnv,
+    ) -> Result<(), VerifyError> {
+        match test {
+            py::Expr::Call(call)
+                if matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "isinstance")
+                    && call.arguments.args.len() == 2
+                    && call.arguments.keywords.is_empty() =>
+            {
+                let obj_ast = &call.arguments.args[0];
+                let ty_ast = &call.arguments.args[1];
+                if let Some(path) = expr_path(obj_ast)
+                    && !matches!(ty_ast, py::Expr::Tuple(_))
+                    && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
+                    && let Ok(target_ty) = self.lower_type(module, ty_ast)
+                {
+                    match obj_ty {
+                        Type::Union(union_name) => {
+                            if let Some(&uidx) = self.union_indices.get(&union_name)
+                                && self.unions[uidx].member_types.contains(&target_ty)
+                            {
+                                target_env.narrowed_variant.insert(
+                                    path,
+                                    VariantNarrowing {
+                                        target_expr: obj_expr,
+                                        union_name,
+                                        ctor_name: target_ty.union_member_name(),
+                                        variant_ty: target_ty,
+                                    },
+                                );
+                            }
+                        }
+                        Type::Option(inner) => match inner.as_ref() {
+                            Type::Union(union_name) => {
+                                if let Some(&uidx) = self.union_indices.get(union_name)
+                                    && self.unions[uidx].member_types.contains(&target_ty)
+                                {
+                                    target_env.narrowed_variant.insert(
+                                        path,
+                                        VariantNarrowing {
+                                            target_expr: Expr::OptionValue(Box::new(obj_expr)),
+                                            union_name: union_name.clone(),
+                                            ctor_name: target_ty.union_member_name(),
+                                            variant_ty: target_ty,
+                                        },
+                                    );
+                                }
+                            }
+                            other if other == &target_ty => {
+                                target_env.narrowed_some.insert(path);
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            py::Expr::Compare(c)
+                if c.ops.len() == 1
+                    && c.operands.len() == 2
+                    && matches!(c.ops[0], py::CmpOp::Is | py::CmpOp::Eq) =>
+            {
+                if let Some(p) = expr_path(&c.operands[0])
+                    && let Ok((_, Type::Option(_))) =
+                        self.lower_expr(module, &c.operands[0], orig_env, None)
+                    && let Ok((_, rhs_ty)) = self.lower_expr(module, &c.operands[1], orig_env, None)
+                    && !matches!(rhs_ty, Type::Option(_) | Type::NoneOnly)
+                {
+                    target_env.narrowed_some.insert(p);
+                } else if let Some(p) = expr_path(&c.operands[1])
+                    && let Ok((_, Type::Option(_))) =
+                        self.lower_expr(module, &c.operands[1], orig_env, None)
+                    && let Ok((_, lhs_ty)) = self.lower_expr(module, &c.operands[0], orig_env, None)
+                    && !matches!(lhs_ty, Type::Option(_) | Type::NoneOnly)
+                {
+                    target_env.narrowed_some.insert(p);
+                }
+            }
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+                self.apply_negative_isinstance_narrowing(module, &u.operand, orig_env, target_env)?;
+            }
+            py::Expr::BoolOp(b) if b.op == py::BoolOp::And => {
+                for v in &b.values {
+                    self.apply_isinstance_narrowing(module, v, orig_env, target_env)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_negative_isinstance_narrowing(
+        &mut self,
+        module: &str,
+        test: &py::Expr,
+        orig_env: &LocalEnv,
+        target_env: &mut LocalEnv,
+    ) -> Result<(), VerifyError> {
+        match test {
+            py::Expr::Call(call)
+                if matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "isinstance")
+                    && call.arguments.args.len() == 2
+                    && call.arguments.keywords.is_empty() =>
+            {
+                let obj_ast = &call.arguments.args[0];
+                let ty_ast = &call.arguments.args[1];
+                if let Some(path) = expr_path(obj_ast)
+                    && !matches!(ty_ast, py::Expr::Tuple(_))
+                    && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
+                    && let Ok(target_ty) = self.lower_type(module, ty_ast)
+                    && let Type::Union(union_name) = obj_ty
+                    && let Some(&uidx) = self.union_indices.get(&union_name)
+                {
+                    target_env
+                        .excluded_variants
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(target_ty);
+                    let excluded = &target_env.excluded_variants[&path];
+                    let remaining: Vec<Type> = self.unions[uidx]
+                        .member_types
+                        .iter()
+                        .filter(|m| !excluded.contains(*m))
+                        .cloned()
+                        .collect();
+                    if remaining.len() == 1 {
+                        let rem_ty = remaining.into_iter().next().unwrap();
+                        target_env.narrowed_variant.insert(
+                            path,
+                            VariantNarrowing {
+                                target_expr: obj_expr,
+                                union_name,
+                                ctor_name: rem_ty.union_member_name(),
+                                variant_ty: rem_ty,
+                            },
+                        );
+                    }
+                }
+            }
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+                self.apply_isinstance_narrowing(module, &u.operand, orig_env, target_env)?;
+            }
+            py::Expr::BoolOp(b) if b.op == py::BoolOp::Or => {
+                for v in &b.values {
+                    self.apply_negative_isinstance_narrowing(module, v, orig_env, target_env)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn format_value_as_str(&self, expr: Expr, ty: &Type) -> Expr {
+        match ty {
+            Type::Str => expr,
+            Type::Int => Expr::IntToString(Box::new(expr)),
+            Type::Real => Expr::RealToString(Box::new(expr)),
+            Type::Uuid => Expr::UuidToString(Box::new(expr)),
+            Type::Date => Expr::FormatDateIso(Box::new(expr)),
+            Type::DateTime => Expr::IntToString(Box::new(expr)),
+            Type::Enum(enum_name) => Expr::EnumValue {
+                enum_name: enum_name.clone(),
+                expr: Box::new(expr),
+            },
+            Type::Bool => Expr::If {
+                cond: Box::new(expr),
+                then_br: Box::new(Expr::StrLit("True".into())),
+                else_br: Box::new(Expr::StrLit("False".into())),
+            },
+            Type::NoneOnly => Expr::StrLit("None".into()),
+            Type::Option(inner) => {
+                let inner_str =
+                    self.format_value_as_str(Expr::OptionValue(Box::new(expr.clone())), inner);
+                Expr::If {
+                    cond: Box::new(Expr::OptionIsSome(Box::new(expr))),
+                    then_br: Box::new(inner_str),
+                    else_br: Box::new(Expr::StrLit("None".into())),
+                }
+            }
+            _ => Expr::StrLit(String::new()),
+        }
+    }
+
+    pub(super) fn lower_fstring(
+        &mut self,
+        module: &str,
+        fs: &py::ExprFString,
+        env: &LocalEnv,
+        _line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let mut parts: Vec<Expr> = Vec::new();
+        for part in fs.value.iter() {
+            match part {
+                py::FStringPartRef::Literal(lit) => {
+                    let s = lit.as_str();
+                    if !s.is_empty() {
+                        parts.push(Expr::StrLit(s.to_string()));
+                    }
+                }
+                py::FStringPartRef::FString(fstr) => {
+                    for elem in &fstr.elements {
+                        match elem {
+                            py::InterpolatedStringElement::Literal(lit) => {
+                                let s = &lit.value;
+                                if !s.is_empty() {
+                                    parts.push(Expr::StrLit(s.to_string()));
+                                }
+                            }
+                            py::InterpolatedStringElement::Interpolation(interp) => {
+                                let (e, ty) =
+                                    self.lower_expr(module, &interp.expression, env, None)?;
+                                parts.push(self.format_value_as_str(e, &ty));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut iter = parts.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok((Expr::StrLit(String::new()), Type::Str));
+        };
+        let acc = iter.fold(first, |left, right| Expr::BinOp {
+            op: BinOp::Add,
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+        Ok((acc, Type::Str))
+    }
+
+    pub(super) fn try_lower_timedelta_for(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        target_ty: &Type,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Option<Expr>, VerifyError> {
+        let py::Expr::Call(call) = expr else {
+            return Ok(None);
+        };
+        let is_timedelta = match call.func.as_ref() {
+            py::Expr::Name(n) => {
+                !env.vars.contains_key(n.id.as_str())
+                    && matches!(
+                        self.loader.resolve_symbol(module, n.id.as_str())?,
+                        Some(ResolvedSymbol::Stdlib(ref fqn)) if fqn == "datetime.timedelta"
+                    )
+            }
+            py::Expr::Attribute(a) if a.attr.as_str() == "timedelta" => true,
+            _ => false,
+        };
+        if !is_timedelta {
+            return Ok(None);
+        }
+
+        let mut days: Option<Expr> = None;
+        let mut seconds: Option<Expr> = None;
+        let mut minutes: Option<Expr> = None;
+        let mut hours: Option<Expr> = None;
+        let mut weeks: Option<Expr> = None;
+
+        // Positional args: timedelta(days=0, seconds=0, microseconds=0, milliseconds=0, minutes=0, hours=0, weeks=0)
+        for (idx, arg) in call.arguments.args.iter().enumerate() {
+            let (e, ty) = self.lower_expr(module, arg, env, Some(&Type::Int))?;
+            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+            match idx {
+                0 => days = Some(e),
+                1 => seconds = Some(e),
+                4 => minutes = Some(e),
+                5 => hours = Some(e),
+                6 => weeks = Some(e),
+                _ => {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: unsupported positional argument {idx} to `timedelta`"
+                    )));
+                }
+            }
+        }
+        for kw in &call.arguments.keywords {
+            let Some(arg_name) = kw.arg.as_ref() else {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `**kwargs` in `timedelta(...)` is not supported"
+                )));
+            };
+            let (e, ty) = self.lower_expr(module, &kw.value, env, Some(&Type::Int))?;
+            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+            match arg_name.as_str() {
+                "days" => days = Some(e),
+                "seconds" => seconds = Some(e),
+                "minutes" => minutes = Some(e),
+                "hours" => hours = Some(e),
+                "weeks" => weeks = Some(e),
+                other => {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: unsupported keyword argument `{other}` to `timedelta`"
+                    )));
+                }
+            }
+        }
+
+        let scale_add = |acc: Option<Expr>, val: Option<Expr>, factor: i64| -> Option<Expr> {
+            let Some(v) = val else {
+                return acc;
+            };
+            let term = match (v, factor) {
+                (Expr::IntLit(n), f) => Expr::IntLit(n * f),
+                (e, 1) => e,
+                (e, f) => Expr::BinOp {
+                    op: BinOp::Mul,
+                    left: Box::new(e),
+                    right: Box::new(Expr::IntLit(f)),
+                },
+            };
+            Some(match acc {
+                None => term,
+                Some(Expr::IntLit(a)) if matches!(term, Expr::IntLit(_)) => {
+                    let Expr::IntLit(b) = term else {
+                        unreachable!()
+                    };
+                    Expr::IntLit(a + b)
+                }
+                Some(prev) => Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(prev),
+                    right: Box::new(term),
+                },
+            })
+        };
+
+        let result = match target_ty {
+            Type::Date => {
+                if seconds.is_some() || minutes.is_some() || hours.is_some() {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: sub-day `timedelta` cannot be applied to `date`"
+                    )));
+                }
+                let mut acc = None;
+                acc = scale_add(acc, weeks, 7);
+                acc = scale_add(acc, days, 1);
+                acc.unwrap_or(Expr::IntLit(0))
+            }
+            Type::DateTime => {
+                let mut acc = None;
+                acc = scale_add(acc, weeks, 7 * 86400);
+                acc = scale_add(acc, days, 86400);
+                acc = scale_add(acc, hours, 3600);
+                acc = scale_add(acc, minutes, 60);
+                acc = scale_add(acc, seconds, 1);
+                acc.unwrap_or(Expr::IntLit(0))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+
+    pub(super) fn lower_time_call_seconds(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        let py::Expr::Call(call) = expr else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `datetime.combine` second argument must be a `time(...)` call"
+            )));
+        };
+        let mut hour: Option<Expr> = None;
+        let mut minute: Option<Expr> = None;
+        let mut second: Option<Expr> = None;
+        for (idx, arg) in call.arguments.args.iter().enumerate() {
+            let (e, ty) = self.lower_expr(module, arg, env, Some(&Type::Int))?;
+            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+            match idx {
+                0 => hour = Some(e),
+                1 => minute = Some(e),
+                2 => second = Some(e),
+                _ => {}
+            }
+        }
+        for kw in &call.arguments.keywords {
+            if let Some(arg_name) = kw.arg.as_ref() {
+                if arg_name.as_str() == "tzinfo" {
+                    continue;
+                }
+                let (e, ty) = self.lower_expr(module, &kw.value, env, Some(&Type::Int))?;
+                let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+                match arg_name.as_str() {
+                    "hour" => hour = Some(e),
+                    "minute" => minute = Some(e),
+                    "second" => second = Some(e),
+                    _ => {}
+                }
+            }
+        }
+        if let (
+            Some(Expr::IntLit(_)) | None,
+            Some(Expr::IntLit(_)) | None,
+            Some(Expr::IntLit(_)) | None,
+        ) = (&hour, &minute, &second)
+        {
+            let h_val = match hour {
+                Some(Expr::IntLit(v)) => v,
+                _ => 0,
+            };
+            let m_val = match minute {
+                Some(Expr::IntLit(v)) => v,
+                _ => 0,
+            };
+            let s_val = match second {
+                Some(Expr::IntLit(v)) => v,
+                _ => 0,
+            };
+            return Ok(Expr::IntLit(h_val * 3600 + m_val * 60 + s_val));
+        }
+        let mut acc: Option<Expr> = None;
+        let mut push_term = |val: Option<Expr>, factor: i64| {
+            if let Some(v) = val {
+                let term = if factor == 1 {
+                    v
+                } else {
+                    Expr::BinOp {
+                        op: BinOp::Mul,
+                        left: Box::new(v),
+                        right: Box::new(Expr::IntLit(factor)),
+                    }
+                };
+                acc = Some(match acc.take() {
+                    None => term,
+                    Some(prev) => Expr::BinOp {
+                        op: BinOp::Add,
+                        left: Box::new(prev),
+                        right: Box::new(term),
+                    },
+                });
+            }
+        };
+        push_term(hour, 3600);
+        push_term(minute, 60);
+        push_term(second, 1);
+        Ok(acc.unwrap_or(Expr::IntLit(0)))
+    }
+
+    pub(super) fn lower_filter_none_strs(
+        &mut self,
+        module: &str,
+        arg: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        let elts: Option<&[py::Expr]> = match arg {
+            py::Expr::Tuple(t) => Some(&t.elts),
+            py::Expr::List(l) => Some(&l.elts),
+            _ => None,
+        };
+        if let Some(items) = elts {
+            let mut parts: Vec<Expr> = Vec::new();
+            for item in items {
+                let (e, ty) = self.lower_expr(module, item, env, None)?;
+                let piece = match ty {
+                    Type::Str => Expr::If {
+                        cond: Box::new(Expr::BinOp {
+                            op: BinOp::Gt,
+                            left: Box::new(Expr::Len(Box::new(e.clone()))),
+                            right: Box::new(Expr::IntLit(0)),
+                        }),
+                        then_br: Box::new(Expr::SeqLit(vec![e])),
+                        else_br: Box::new(Expr::SeqLit(Vec::new())),
+                    },
+                    Type::Option(inner) if *inner == Type::Str => Expr::If {
+                        cond: Box::new(Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(Expr::OptionIsSome(Box::new(e.clone()))),
+                            right: Box::new(Expr::BinOp {
+                                op: BinOp::Gt,
+                                left: Box::new(Expr::Len(Box::new(Expr::OptionValue(Box::new(
+                                    e.clone(),
+                                ))))),
+                                right: Box::new(Expr::IntLit(0)),
+                            }),
+                        }),
+                        then_br: Box::new(Expr::SeqLit(vec![Expr::OptionValue(Box::new(e))])),
+                        else_br: Box::new(Expr::SeqLit(Vec::new())),
+                    },
+                    Type::NoneOnly => continue,
+                    other => {
+                        return Err(VerifyError::new(format!(
+                            "line {line}: `filter(None, ...)` element must be `str` or `str | None`, got `{}`",
+                            other.dafny_name()
+                        )));
+                    }
+                };
+                parts.push(piece);
+            }
+            let mut iter = parts.into_iter();
+            let Some(first) = iter.next() else {
+                return Ok(Expr::SeqLit(Vec::new()));
+            };
+            return Ok(iter.fold(first, |left, right| Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(left),
+                right: Box::new(right),
+            }));
+        }
+        Err(VerifyError::new(format!(
+            "line {line}: `filter(None, ...)` requires a tuple or list literal of strings"
+        )))
+    }
+
+    pub(super) fn lower_sorted_call(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let arg0 = &call.arguments.args[0];
+        let (iter_expr, iter_ty) = if let py::Expr::Generator(gen_expr) = arg0 {
+            if gen_expr.generators.len() != 1 {
+                return Err(VerifyError::new(format!(
+                    "line {line}: multi-generator `sorted(...)` is not supported"
+                )));
+            }
+            self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+        } else {
+            self.lower_expr(module, arg0, env, None)?
+        };
+        let (elem_ty, input_is_set) = match iter_ty {
+            Type::Seq(inner) => (*inner, false),
+            Type::Set(inner) => (*inner, true),
+            other => {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `sorted(...)` requires a sequence or set iterable, got `{}`",
+                    other.dafny_name()
+                )));
+            }
+        };
+
+        let mut reverse = false;
+        let mut key_ast: Option<&py::Expr> = None;
+        for kw in &call.arguments.keywords {
+            match kw.arg.as_deref() {
+                Some("key") => key_ast = Some(&kw.value),
+                Some("reverse") => {
+                    if let py::Expr::BooleanLiteral(b) = &kw.value {
+                        reverse = b.value;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let helper_name = self.alloc_helper_name("sorted");
+        let xs_name = "xs".to_string();
+        let ret_ty = Type::Seq(Box::new(elem_ty.clone()));
+        let input_ty = if input_is_set {
+            Type::Set(Box::new(elem_ty.clone()))
+        } else {
+            ret_ty.clone()
+        };
+
+        let mut ensures = vec![
+            format!("|result| == |{xs_name}|"),
+            format!("multiset(result) == multiset({xs_name})"),
+            format!("forall x :: x in result <==> x in {xs_name}"),
+        ];
+        if input_is_set {
+            ensures.push(
+                "forall i, j :: 0 <= i < j < |result| ==> result[i] != result[j]".to_string(),
+            );
+        }
+        let cmp_op = if reverse { ">=" } else { "<=" };
+
+        let mut extra_params: Vec<Param> = Vec::new();
+        let mut extra_args: Vec<Expr> = Vec::new();
+
+        if let Some(key_expr) = key_ast {
+            // Try to extract primary ordered sort key from `lambda x: ...` or `fn_name`.
+            if let py::Expr::Lambda(lam) = key_expr
+                && let Some(params) = lam.parameters.as_deref()
+                && params.args.len() == 1
+            {
+                let param_py = params.args[0].parameter.name.as_str().to_string();
+                let param_dafny = sanitize_ident(&param_py);
+                let primary_ast = match lam.body.as_ref() {
+                    py::Expr::Tuple(t) if !t.elts.is_empty() => &t.elts[0],
+                    other => other,
+                };
+                let mut key_env = env.clone();
+                key_env.insert(param_py, param_dafny.clone(), elem_ty.clone());
+                if let Ok((k_expr, k_ty)) = self.lower_expr(module, primary_ast, &key_env, None)
+                    && matches!(
+                        k_ty,
+                        Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
+                    )
+                {
+                    let (cap_params, cap_args, narrowed_vars, self_param) =
+                        self.collect_helper_captures(&[&k_expr], &param_dafny, env);
+                    let k_clean = rewrite_captures(&k_expr, &narrowed_vars, self_param.as_deref());
+                    let res_i = Expr::Index {
+                        target: Box::new(Expr::Var("result".into())),
+                        index: Box::new(Expr::Var("i".into())),
+                    };
+                    let res_j = Expr::Index {
+                        target: Box::new(Expr::Var("result".into())),
+                        index: Box::new(Expr::Var("j".into())),
+                    };
+                    let ki = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_i));
+                    let kj = format_expr_for_spec(&subst_expr(&k_clean, &param_dafny, &res_j));
+                    ensures.push(format!(
+                        "forall i, j :: 0 <= i < j < |result| ==> {ki} {cmp_op} {kj}"
+                    ));
+                    extra_params = cap_params;
+                    extra_args = cap_args;
+                }
+            }
+        } else if matches!(
+            elem_ty,
+            Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
+        ) {
+            ensures.push(format!(
+                "forall i, j :: 0 <= i < j < |result| ==> result[i] {cmp_op} result[j]"
+            ));
+        }
+
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name,
+            ty: input_ty,
+            default: None,
+        }];
+        params.extend(extra_params);
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: ret_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures,
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: true,
+            is_method: false,
+            is_static: false,
+            body: None,
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr];
+        call_args.extend(extra_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            ret_ty,
+        ))
+    }
+
+    pub(super) fn lower_starred_seq_literal(
+        &mut self,
+        module: &str,
+        elts: &[py::Expr],
+        env: &LocalEnv,
+        expected_elem: Option<&Type>,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let mut elem_ty: Option<Type> = expected_elem.cloned();
+        let mut chunks: Vec<Expr> = Vec::new();
+        let mut pending: Vec<Expr> = Vec::new();
+
+        for elt in elts {
+            if let py::Expr::Starred(starred) = elt {
+                if !pending.is_empty() {
+                    chunks.push(Expr::SeqLit(std::mem::take(&mut pending)));
+                }
+                let seq_exp = elem_ty.as_ref().map(|t| Type::Seq(Box::new(t.clone())));
+                let (raw_e, raw_t) = if let py::Expr::Generator(gen_expr) = starred.value.as_ref() {
+                    if gen_expr.generators.len() != 1 {
+                        return Err(VerifyError::new(format!(
+                            "line {line}: multi-generator starred expression is not supported"
+                        )));
+                    }
+                    self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+                } else {
+                    let (e, t) = self.lower_expr(module, &starred.value, env, seq_exp.as_ref())?;
+                    self.coerce_tuple_to_seq_if_unifiable(e, t, line)?
+                };
+                let (chunk_e, chunk_elem) = match raw_t {
+                    Type::Seq(inner) => (raw_e, *inner),
+                    Type::Set(inner) => (Expr::SetToSeq(Box::new(raw_e)), *inner),
+                    other => {
+                        return Err(VerifyError::new(format!(
+                            "line {line}: starred unpacking requires a sequence or set, got `{}`",
+                            other.dafny_name()
+                        )));
+                    }
+                };
+                if elem_ty.is_none() {
+                    elem_ty = Some(chunk_elem.clone());
+                } else if let Some(ref et) = elem_ty
+                    && et != &chunk_elem
+                {
+                    let target_seq = Type::Seq(Box::new(et.clone()));
+                    let coerced = self.coerce_expr(
+                        chunk_e,
+                        &Type::Seq(Box::new(chunk_elem)),
+                        &target_seq,
+                        line,
+                    )?;
+                    chunks.push(coerced);
+                    continue;
+                }
+                chunks.push(chunk_e);
+            } else {
+                let (le, lt) = self.lower_expr(module, elt, env, elem_ty.as_ref())?;
+                if elem_ty.is_none() {
+                    elem_ty = Some(lt.clone());
+                }
+                let le = if let Some(ref et) = elem_ty {
+                    self.coerce_expr(le, &lt, et, line)?
+                } else {
+                    le
+                };
+                pending.push(le);
+            }
+        }
+        if !pending.is_empty() {
+            chunks.push(Expr::SeqLit(pending));
+        }
+
+        let res_ty = Type::Seq(Box::new(elem_ty.unwrap_or(Type::Int)));
+        let mut iter = chunks.into_iter();
+        let Some(mut acc) = iter.next() else {
+            return Ok((Expr::SeqLit(Vec::new()), res_ty));
+        };
+        for chunk in iter {
+            acc = Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(acc),
+                right: Box::new(chunk),
+            };
+        }
+        Ok((acc, res_ty))
+    }
+
+    pub(super) fn lower_uuid5_call(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let mut ns_ast: Option<&py::Expr> = None;
+        let mut name_ast: Option<&py::Expr> = None;
+        if call.arguments.args.len() == 2 && call.arguments.keywords.is_empty() {
+            ns_ast = Some(&call.arguments.args[0]);
+            name_ast = Some(&call.arguments.args[1]);
+        } else if call.arguments.args.len() + call.arguments.keywords.len() == 2 {
+            if let Some(a0) = call.arguments.args.first() {
+                ns_ast = Some(a0);
+            }
+            for kw in &call.arguments.keywords {
+                match kw.arg.as_deref() {
+                    Some("namespace") => ns_ast = Some(&kw.value),
+                    Some("name") => name_ast = Some(&kw.value),
+                    _ => {}
+                }
+            }
+        }
+        let (Some(ns_a), Some(name_a)) = (ns_ast, name_ast) else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `uuid5(...)` expects `(namespace, name)`"
+            )));
+        };
+        let (ns_e, ns_t) = self.lower_expr(module, ns_a, env, Some(&Type::Uuid))?;
+        let ns_e = self.coerce_expr(ns_e, &ns_t, &Type::Uuid, line)?;
+        let (name_e, name_t) = self.lower_expr(module, name_a, env, Some(&Type::Str))?;
+        let name_e = self.coerce_expr(name_e, &name_t, &Type::Str, line)?;
+        Ok((
+            Expr::Uuid5 {
+                ns: Box::new(ns_e),
+                name: Box::new(name_e),
+            },
+            Type::Uuid,
+        ))
+    }
+
+    pub(super) fn lower_dataclasses_replace(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if call.arguments.args.len() != 1 {
+            return Err(self.err_node(
+                module,
+                call.range(),
+                "`dataclasses.replace(...)` expects 1 positional dataclass argument plus keyword field updates",
+            ));
+        }
+        let (target_expr, target_ty) =
+            self.lower_expr(module, &call.arguments.args[0], env, None)?;
+        let Type::Dataclass(ref dc_name) = target_ty else {
+            return Err(self.err_at(
+                module,
+                line,
+                format!(
+                    "`dataclasses.replace(...)` target must be a dataclass, got `{}`",
+                    target_ty.dafny_name()
+                ),
+            ));
+        };
+        let meta = self.dataclass_meta[dc_name].clone();
+        let mut updates = Vec::with_capacity(call.arguments.keywords.len());
+        for kw in &call.arguments.keywords {
+            let Some(field_py) = kw.arg.as_deref() else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "`**kwargs` in `dataclasses.replace(...)` is not supported",
+                ));
+            };
+            let Some(field_meta) = meta.fields.iter().find(|f| f.py_name == field_py) else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!("dataclass `{dc_name}` has no field `{field_py}`"),
+                ));
+            };
+            let (val_e, val_ty) = self.lower_expr(module, &kw.value, env, Some(&field_meta.ty))?;
+            let val_e = self.coerce_expr(val_e, &val_ty, &field_meta.ty, line)?;
+            updates.push((field_meta.name.clone(), val_e));
+        }
+        Ok((
+            Expr::DatatypeUpdate {
+                target: Box::new(target_expr),
+                updates,
+            },
+            target_ty,
+        ))
+    }
+
+    pub(super) fn lower_enum_cast_call(
+        &mut self,
+        module: &str,
+        enum_name: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if call.arguments.args.len() != 1 || !call.arguments.keywords.is_empty() {
+            return Err(VerifyError::new(format!(
+                "line {line}: enum constructor `{enum_name}` expects 1 argument"
+            )));
+        }
+        let (arg_e, arg_ty) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
+        // Idempotent cast `Enum(enum_val)` returns `enum_val` directly.
+        if arg_ty == Type::Enum(enum_name.to_string()) {
+            return Ok((arg_e, Type::Enum(enum_name.to_string())));
+        }
+        let eidx = self.enum_indices[enum_name];
+        self.enums[eidx].emit_parse_fn = true;
+        let arg_e = self.coerce_expr(arg_e, &arg_ty, &Type::Str, line)?;
+        let err_ty = self.register_error_type("ValueError");
+        let v_name = self.fresh_local_name(env, "parsed");
+        let parsed = Expr::Match {
+            scrutinee: Box::new(Expr::EnumParse {
+                enum_name: enum_name.to_string(),
+                expr: Box::new(arg_e),
+            }),
+            arms: vec![
+                (
+                    MatchPattern::CtorBind("Some".into(), v_name.clone()),
+                    Expr::Ok(Box::new(Expr::Var(v_name))),
+                ),
+                (
+                    MatchPattern::Ctor("None".into()),
+                    Expr::Err(Box::new(Expr::DataclassCtor {
+                        type_name: "ValueError".into(),
+                        qualified: false,
+                        args: vec![Expr::StrLit(format!("invalid {enum_name}"))],
+                    })),
+                ),
+            ],
+        };
+        Ok((
+            parsed,
+            Type::Result(
+                Box::new(Type::Enum(enum_name.to_string())),
+                Box::new(err_ty),
+            ),
+        ))
+    }
+
+    pub(super) fn lower_time_ctor(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let mut hour: Option<Box<Expr>> = None;
+        let mut minute: Option<Box<Expr>> = None;
+        let mut second: Option<Box<Expr>> = None;
+        let mut microsecond: Option<Box<Expr>> = None;
+
+        let pos_names = ["hour", "minute", "second", "microsecond"];
+        if call.arguments.args.len() > pos_names.len() {
+            return Err(self.err_at(module, line, "too many positional arguments to `time(...)`"));
+        }
+        for (i, arg) in call.arguments.args.iter().enumerate() {
+            let (e, ty) = self.lower_expr(module, arg, env, Some(&Type::Int))?;
+            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+            match pos_names[i] {
+                "hour" => hour = Some(Box::new(e)),
+                "minute" => minute = Some(Box::new(e)),
+                "second" => second = Some(Box::new(e)),
+                "microsecond" => microsecond = Some(Box::new(e)),
+                _ => {}
+            }
+        }
+        for kw in &call.arguments.keywords {
+            let Some(kname) = kw.arg.as_deref() else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "`**kwargs` in `time(...)` is not supported",
+                ));
+            };
+            if kname == "tzinfo" {
+                continue;
+            }
+            let (e, ty) = self.lower_expr(module, &kw.value, env, Some(&Type::Int))?;
+            let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
+            match kname {
+                "hour" => hour = Some(Box::new(e)),
+                "minute" => minute = Some(Box::new(e)),
+                "second" => second = Some(Box::new(e)),
+                "microsecond" => microsecond = Some(Box::new(e)),
+                other => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!("unsupported `time(...)` keyword argument `{other}`"),
+                    ));
+                }
+            }
+        }
+        Ok((
+            Expr::TimeCtor {
+                hour,
+                minute,
+                second,
+                microsecond,
+            },
+            Type::Time,
+        ))
+    }
+
+    pub(super) fn lower_timedelta_ctor(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let mut weeks: Option<TimeDeltaArg> = None;
+        let mut days: Option<TimeDeltaArg> = None;
+        let mut hours: Option<TimeDeltaArg> = None;
+        let mut minutes: Option<TimeDeltaArg> = None;
+        let mut seconds: Option<TimeDeltaArg> = None;
+        let mut milliseconds: Option<TimeDeltaArg> = None;
+        let mut microseconds: Option<TimeDeltaArg> = None;
+
+        let lower_num = |this: &mut Self, expr: &py::Expr| -> Result<TimeDeltaArg, VerifyError> {
+            let (e, ty) = this.lower_expr(module, expr, env, None)?;
+            match ty {
+                Type::Int => Ok(TimeDeltaArg {
+                    expr: Box::new(e),
+                    is_real: false,
+                }),
+                Type::Real => Ok(TimeDeltaArg {
+                    expr: Box::new(e),
+                    is_real: true,
+                }),
+                other => Err(this.err_at(
+                    module,
+                    line,
+                    format!(
+                        "`timedelta(...)` argument must be `int` or `float`, got `{}`",
+                        other.dafny_name()
+                    ),
+                )),
+            }
+        };
+
+        // Positional order: timedelta(days=0, seconds=0, microseconds=0, milliseconds=0, minutes=0, hours=0, weeks=0)
+        for (idx, arg) in call.arguments.args.iter().enumerate() {
+            let td_arg = lower_num(self, arg)?;
+            match idx {
+                0 => days = Some(td_arg),
+                1 => seconds = Some(td_arg),
+                2 => microseconds = Some(td_arg),
+                3 => milliseconds = Some(td_arg),
+                4 => minutes = Some(td_arg),
+                5 => hours = Some(td_arg),
+                6 => weeks = Some(td_arg),
+                _ => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "too many positional arguments ({}) to `timedelta(...)`",
+                            idx + 1
+                        ),
+                    ));
+                }
+            }
+        }
+        for kw in &call.arguments.keywords {
+            let Some(arg_name) = kw.arg.as_deref() else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "`**kwargs` in `timedelta(...)` is not supported",
+                ));
+            };
+            let td_arg = lower_num(self, &kw.value)?;
+            match arg_name {
+                "weeks" => weeks = Some(td_arg),
+                "days" => days = Some(td_arg),
+                "hours" => hours = Some(td_arg),
+                "minutes" => minutes = Some(td_arg),
+                "seconds" => seconds = Some(td_arg),
+                "milliseconds" => milliseconds = Some(td_arg),
+                "microseconds" => microseconds = Some(td_arg),
+                other => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!("unsupported keyword argument `{other}` to `timedelta(...)`"),
+                    ));
+                }
+            }
+        }
+
+        Ok((
+            Expr::TimeDeltaCtor {
+                weeks,
+                days,
+                hours,
+                minutes,
+                seconds,
+                milliseconds,
+                microseconds,
+            },
+            Type::TimeDelta,
+        ))
+    }
+
+    pub(super) fn lower_decimal_ctor(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if !call.arguments.keywords.is_empty() || call.arguments.args.len() > 1 {
+            return Err(self.err_node(
+                module,
+                call.range(),
+                "`Decimal(...)` expects 0 or 1 positional argument",
+            ));
+        }
+        if call.arguments.args.is_empty() {
+            return Ok((Expr::RealLit("0.0".into()), Type::Real));
+        }
+        let arg = &call.arguments.args[0];
+        if let py::Expr::StringLiteral(s) = arg {
+            let raw = s.value.to_str().trim();
+            let (neg, unsigned) = match raw.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+            };
+            if unsigned.is_empty() {
+                return Err(self.err_at(module, line, "empty string passed to `Decimal(...)`"));
+            }
+            let dafny_lit = if let Some((whole, frac)) = unsigned.split_once('.') {
+                if (!whole.is_empty() && !whole.bytes().all(|b| b.is_ascii_digit()))
+                    || (!frac.is_empty() && !frac.bytes().all(|b| b.is_ascii_digit()))
+                    || (whole.is_empty() && frac.is_empty())
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!("unsupported decimal string literal `Decimal(\"{raw}\")`"),
+                    ));
+                }
+                let w = if whole.is_empty() { "0" } else { whole };
+                let f = if frac.is_empty() { "0" } else { frac };
+                format!("{w}.{f}")
+            } else if unsigned.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{unsigned}.0")
+            } else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!("unsupported decimal string literal `Decimal(\"{raw}\")`"),
+                ));
+            };
+            let lit = Expr::RealLit(dafny_lit);
+            let expr = if neg {
+                Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(lit),
+                }
+            } else {
+                lit
+            };
+            return Ok((expr, Type::Real));
+        }
+        let (e, ty) = self.lower_expr(module, arg, env, None)?;
+        match ty {
+            Type::Real => Ok((e, Type::Real)),
+            Type::Int => {
+                if let Expr::IntLit(n) = e {
+                    if n >= 0 {
+                        Ok((Expr::RealLit(format!("{n}.0")), Type::Real))
+                    } else {
+                        Ok((
+                            Expr::UnaryOp {
+                                op: UnaryOp::Neg,
+                                expr: Box::new(Expr::RealLit(format!("{}.0", -n))),
+                            },
+                            Type::Real,
+                        ))
+                    }
+                } else {
+                    Ok((Expr::IntToReal(Box::new(e)), Type::Real))
+                }
+            }
+            other => Err(self.err_at(
+                module,
+                line,
+                format!(
+                    "unsupported `Decimal(...)` argument type `{}`",
+                    other.dafny_name()
+                ),
+            )),
+        }
+    }
+
+    pub(super) fn is_round_ceiling_expr(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+    ) -> Result<bool, VerifyError> {
+        match expr {
+            py::Expr::Name(n) => Ok(matches!(
+                self.loader.resolve_symbol(module, n.id.as_str())?,
+                Some(ResolvedSymbol::Stdlib(ref fqn)) if fqn == "decimal.ROUND_CEILING"
+            )),
+            py::Expr::Attribute(_) => Ok(self
+                .resolve_qualified_attr_fqn(module, expr)
+                .is_some_and(|(m, a)| m == "decimal" && a == "ROUND_CEILING")),
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) fn lower_min_max_seq_call(
+        &mut self,
+        module: &str,
+        iter_ast: &py::Expr,
+        is_min: bool,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let (iter_expr, iter_ty) = if let py::Expr::Generator(gen_expr) = iter_ast {
+            if gen_expr.generators.len() != 1 {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "multi-generator `min/max(...)` is not supported",
+                ));
+            }
+            self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+        } else {
+            let (raw, raw_ty) = self.lower_expr(module, iter_ast, env, None)?;
+            self.coerce_tuple_to_seq_if_unifiable(raw, raw_ty, line)?
+        };
+        let Type::Seq(elem_ty) = iter_ty else {
+            return Err(self.err_at(
+                module,
+                line,
+                format!(
+                    "`{}(...)` requires a sequence iterable, got `{}`",
+                    if is_min { "min" } else { "max" },
+                    iter_ty.dafny_name()
+                ),
+            ));
+        };
+        let is_real = match elem_ty.as_ref() {
+            Type::Int | Type::Date | Type::DateTime | Type::TimeDelta => false,
+            Type::Real => true,
+            other => {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!(
+                        "`{}(...)` requires ordered elements, got `{}`",
+                        if is_min { "min" } else { "max" },
+                        other.dafny_name()
+                    ),
+                ));
+            }
+        };
+
+        let prefix = if is_min { "min_seq" } else { "max_seq" };
+        let helper_name = self.alloc_helper_name(prefix);
+        let xs_name = "xs".to_string();
+        let xs_var = Expr::Var(xs_name.clone());
+        let xs0 = Expr::Index {
+            target: Box::new(xs_var.clone()),
+            index: Box::new(Expr::IntLit(0)),
+        };
+        let tail = Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: Some(Box::new(Expr::IntLit(1))),
+            end: None,
+        };
+        let rec = Expr::Call {
+            callee: helper_name.clone(),
+            args: vec![tail],
+        };
+        let combined = match (is_min, is_real) {
+            (true, false) => Expr::MinInt(Box::new(xs0.clone()), Box::new(rec)),
+            (false, false) => Expr::MaxInt(Box::new(xs0.clone()), Box::new(rec)),
+            (true, true) => Expr::MinReal(Box::new(xs0.clone()), Box::new(rec)),
+            (false, true) => Expr::MaxReal(Box::new(xs0.clone()), Box::new(rec)),
+        };
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var))),
+                right: Box::new(Expr::IntLit(1)),
+            }),
+            then_br: Box::new(xs0),
+            else_br: Box::new(combined),
+        };
+        let spec_cmp = if is_min { ">=" } else { "<=" };
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params: vec![Param {
+                name: xs_name.clone(),
+                py_name: xs_name.clone(),
+                ty: Type::Seq(elem_ty.clone()),
+                default: None,
+            }],
+            ret_ty: (*elem_ty).clone(),
+            requires: vec![format!("|{xs_name}| > 0")],
+            requires_locs: Vec::new(),
+            ensures: vec![
+                format!("result in {xs_name}"),
+                format!("forall i :: 0 <= i < |{xs_name}| ==> {xs_name}[i] {spec_cmp} result"),
+            ],
+            ensures_locs: Vec::new(),
+            decreases: vec![format!("|{xs_name}|")],
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+        // When `min`/`max` is called on a direct comprehension (`seq(len, i => body)`),
+        // bind the sequence and emit an automatic elementwise bound proof so callers can
+        // immediately reason about `body <= result` without triggering on an anonymous `seq(...)`.
+        if let Expr::SeqMap { idx_var, len, body } = &iter_expr {
+            let ys_var = self.fresh_local_name(env, "mm_seq");
+            let res_var = self.fresh_local_name(env, "mm_res");
+            let len_str = format_expr_for_spec(len);
+            let body_str = format_expr_for_spec(body);
+            let assert_text = format!(
+                "forall {idx_var} :: 0 <= {idx_var} < {len_str} ==> {body_str} {spec_cmp} {res_var} by {{ forall {idx_var} | 0 <= {idx_var} < {len_str} ensures {body_str} {spec_cmp} {res_var} {{ assert {ys_var}[{idx_var}] == {body_str}; assert {ys_var}[{idx_var}] {spec_cmp} {res_var}; }} }}"
+            );
+            return Ok((
+                Expr::Let {
+                    var: ys_var.clone(),
+                    val: Box::new(iter_expr),
+                    body: Box::new(Expr::Let {
+                        var: res_var.clone(),
+                        val: Box::new(Expr::Call {
+                            callee: helper_name,
+                            args: vec![Expr::Var(ys_var)],
+                        }),
+                        body: Box::new(Expr::Assert {
+                            expr: assert_text,
+                            body: Box::new(Expr::Var(res_var)),
+                            loc: Some(self.loc_at(module, line)),
+                        }),
+                    }),
+                },
+                *elem_ty,
+            ));
+        }
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: vec![iter_expr],
+            },
+            *elem_ty,
+        ))
+    }
+
+    pub(super) fn lower_max_by_call(
+        &mut self,
+        module: &str,
+        iter_ast: &py::Expr,
+        key_ast: &py::Expr,
+        is_min: bool,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let (iter_expr, iter_ty) = if let py::Expr::Generator(gen_expr) = iter_ast {
+            if gen_expr.generators.len() != 1 {
+                return Err(VerifyError::new(format!(
+                    "line {line}: multi-generator `max/min(..., key=...)` is not supported"
+                )));
+            }
+            self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+        } else {
+            self.lower_expr(module, iter_ast, env, None)?
+        };
+        let Type::Seq(elem_ty) = iter_ty else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `max/min(..., key=...)` requires a sequence iterable"
+            )));
+        };
+
+        let (key_param, key_expr, key_ty, cache_tag) = match key_ast {
+            py::Expr::Name(n) => {
+                let sym = self.loader.resolve_symbol(module, n.id.as_str())?;
+                let Some(ResolvedSymbol::Function {
+                    module: def_mod,
+                    stmt_idx,
+                }) = sym
+                else {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: unsupported `key={}` in `max/min`",
+                        n.id.as_str()
+                    )));
+                };
+                let fn_meta = self.register_fn_sig(&def_mod, n.id.as_str(), stmt_idx)?;
+                let callee_dafny = fn_meta.name;
+                let ret_ty = fn_meta.ret_ty;
+                let p = "x".to_string();
+                let call = Expr::Call {
+                    callee: callee_dafny.clone(),
+                    args: vec![Expr::Var(p.clone())],
+                };
+                (p, call, ret_ty, Some(callee_dafny))
+            }
+            py::Expr::Lambda(lam)
+                if lam
+                    .parameters
+                    .as_deref()
+                    .is_some_and(|ps| ps.args.len() == 1) =>
+            {
+                let param_py = lam.parameters.as_deref().unwrap().args[0]
+                    .parameter
+                    .name
+                    .as_str()
+                    .to_string();
+                let param_dafny = sanitize_ident(&param_py);
+                let mut key_env = env.clone();
+                key_env.insert(param_py, param_dafny.clone(), (*elem_ty).clone());
+                let (k_expr, k_ty) = self.lower_expr(module, &lam.body, &key_env, None)?;
+                (param_dafny, k_expr, k_ty, None)
+            }
+            _ => {
+                return Err(VerifyError::new(format!(
+                    "line {line}: unsupported `key=` expression in `max/min`"
+                )));
+            }
+        };
+
+        if !matches!(
+            key_ty,
+            Type::Int | Type::Date | Type::DateTime | Type::TimeDelta | Type::Real
+        ) {
+            return Err(self.err_at(
+                module,
+                line,
+                format!(
+                    "`max/min` key must be ordered, got `{}`",
+                    key_ty.dafny_name()
+                ),
+            ));
+        }
+
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&[&key_expr], &key_param, env);
+        let key_clean = rewrite_captures(&key_expr, &narrowed_vars, self_param.as_deref());
+
+        let prefix = if is_min { "min_by" } else { "max_by" };
+        if cap_params.is_empty()
+            && let Some(ref tag) = cache_tag
+        {
+            let cache_key = ((*elem_ty).clone(), tag.clone(), is_min);
+            if let Some(existing) = self.max_by_helpers.get(&cache_key) {
+                return Ok((
+                    Expr::Call {
+                        callee: existing.clone(),
+                        args: vec![iter_expr],
+                    },
+                    *elem_ty,
+                ));
+            }
+        }
+
+        let helper_name = if cap_params.is_empty()
+            && let Some(ref tag) = cache_tag
+        {
+            let cand = format!("{prefix}_{tag}");
+            let name = if self.used_helper_names.insert(cand.clone()) {
+                cand
+            } else {
+                self.alloc_helper_name(prefix)
+            };
+            self.max_by_helpers
+                .insert(((*elem_ty).clone(), tag.clone(), is_min), name.clone());
+            name
+        } else {
+            self.alloc_helper_name(prefix)
+        };
+
+        let xs_name = pick_non_colliding_name("xs", &cap_params, &key_param);
+        let rest_name = pick_non_colliding_name("rest", &cap_params, &key_param);
+        let i_name = pick_non_colliding_name("i", &cap_params, &key_param);
+
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name.clone(),
+            ty: Type::Seq(elem_ty.clone()),
+            default: None,
+        }];
+        params.extend(cap_params);
+
+        let xs_var = Expr::Var(xs_name.clone());
+        let xs0 = Expr::Index {
+            target: Box::new(xs_var.clone()),
+            index: Box::new(Expr::IntLit(0)),
+        };
+        let tail = Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: Some(Box::new(Expr::IntLit(1))),
+            end: None,
+        };
+        let mut rec_args = vec![tail];
+        for p in &params[1..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+
+        let rest_var = Expr::Var(rest_name.clone());
+        let key_xs0 = subst_expr(&key_clean, &key_param, &xs0);
+        let key_rest = subst_expr(&key_clean, &key_param, &rest_var);
+        let cmp_op = if is_min { BinOp::Le } else { BinOp::Ge };
+
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                right: Box::new(Expr::IntLit(1)),
+            }),
+            then_br: Box::new(xs0.clone()),
+            else_br: Box::new(Expr::Let {
+                var: rest_name,
+                val: Box::new(Expr::Call {
+                    callee: helper_name.clone(),
+                    args: rec_args,
+                }),
+                body: Box::new(Expr::If {
+                    cond: Box::new(Expr::BinOp {
+                        op: cmp_op,
+                        left: Box::new(key_xs0),
+                        right: Box::new(key_rest),
+                    }),
+                    then_br: Box::new(xs0),
+                    else_br: Box::new(rest_var),
+                }),
+            }),
+        };
+
+        let xs_i = Expr::Index {
+            target: Box::new(xs_var),
+            index: Box::new(Expr::Var(i_name.clone())),
+        };
+        let key_i_str = format_expr_for_spec(&subst_expr(&key_clean, &key_param, &xs_i));
+        let key_res_str = format_expr_for_spec(&subst_expr(
+            &key_clean,
+            &key_param,
+            &Expr::Var("result".into()),
+        ));
+        let spec_cmp = if is_min { ">=" } else { "<=" };
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: (*elem_ty).clone(),
+            requires: vec![format!("|{xs_name}| > 0")],
+            requires_locs: Vec::new(),
+            ensures: vec![
+                format!("result in {xs_name}"),
+                format!(
+                    "forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {key_i_str} {spec_cmp} {key_res_str}"
+                ),
+            ],
+            ensures_locs: Vec::new(),
+            decreases: vec![format!("|{xs_name}|")],
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            *elem_ty,
+        ))
+    }
+}

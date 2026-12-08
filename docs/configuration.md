@@ -294,3 +294,18 @@ symbols = ["example.app.tasks:nightly_cleanup"]
 reason = "Invoked by systemd timer outside Python"
 review_by = "2027-01-01"
 ```
+
+## Formal verification
+
+Configure defaults for the experimental `leesh verify` subcommands in `[verify]` (all keys are optional; CLI flags override `leesh.toml`):
+
+```toml
+[verify]
+dafny = "/path/to/dafny"     # optional override (also LEESH_DAFNY / DAFNY_BIN / PATH / leesh verify setup)
+out_dir = "verify"           # optional; check defaults to .leesh-cache/verify/ when omitted
+jobs = 4                     # parallel Dafny workers for `leesh verify check`
+timeout_seconds = 30         # forwarded to Dafny as --verification-time-limit
+forbid_auto_axioms = false   # fail check if any leaf helper is auto-stubbed as {:axiom}
+```
+
+See [Formal verification guide](verify.md) for full details.

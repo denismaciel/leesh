@@ -1,0 +1,1167 @@
+//! Class, enum, dataclass, union-field, property, and constant registration.
+
+use super::*;
+
+pub(super) type LoweredClassMethod = ((String, Vec<FnParamMeta>, Type), FunctionDecl);
+
+impl Lowerer {
+    pub(super) fn register_class_type(
+        &mut self,
+        module: &str,
+        stmt_idx: usize,
+    ) -> Result<Type, VerifyError> {
+        let (class_def, class_line) = {
+            let pm = self.loader.get(module);
+            let c = match &pm.stmts[stmt_idx] {
+                py::Stmt::ClassDef(c) => c.clone(),
+                _ => unreachable!(),
+            };
+            let line = pm.line_index.line_of(c.name.range().start().to_usize());
+            (c, line)
+        };
+        let class_loc = Some(self.loc_at(module, class_line));
+        let name = sanitize_ident(class_def.name.as_str());
+
+        if self.enum_indices.contains_key(&name) {
+            return Ok(Type::Enum(name));
+        }
+        if self.dataclass_meta.contains_key(&name) {
+            return Ok(Type::Dataclass(name));
+        }
+
+        if is_enum_class(&class_def) {
+            let mut members = Vec::new();
+            let mut methods = HashMap::new();
+            for (body_idx, stmt) in class_def.body.iter().enumerate() {
+                match stmt {
+                    py::Stmt::Assign(a) if a.targets.len() == 1 => {
+                        if let py::Expr::Name(m) = &a.targets[0] {
+                            let val_str = match a.value.as_ref() {
+                                py::Expr::StringLiteral(s) => s.value.to_str().to_string(),
+                                py::Expr::NumberLiteral(n) => match &n.value {
+                                    py::Number::Int(i) => i.to_string(),
+                                    _ => String::new(),
+                                },
+                                _ => continue,
+                            };
+                            members.push((sanitize_ident(m.id.as_str()), val_str));
+                        }
+                    }
+                    py::Stmt::AnnAssign(a) if a.value.is_some() => {
+                        if let py::Expr::Name(m) = a.target.as_ref()
+                            && let Some(val) = a.value.as_deref()
+                            && let py::Expr::StringLiteral(s) = val
+                        {
+                            members.push((
+                                sanitize_ident(m.id.as_str()),
+                                s.value.to_str().to_string(),
+                            ));
+                        }
+                    }
+                    py::Stmt::FunctionDef(f) => {
+                        let mname = f.name.as_str();
+                        if !mname.starts_with("__") && !has_decorator(f, "staticmethod") {
+                            methods.insert(
+                                mname.to_string(),
+                                DataclassMethodMeta {
+                                    body_idx,
+                                    is_property: has_decorator(f, "property"),
+                                    is_classmethod: has_decorator(f, "classmethod"),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if members.is_empty() {
+                return Err(self.err_at(
+                    module,
+                    class_line,
+                    format!("enum `{name}` has no extractable members"),
+                ));
+            }
+            let idx = self.enums.len();
+            self.enums.push(EnumDecl {
+                name: name.clone(),
+                members,
+                emit_value_fn: false,
+                emit_parse_fn: false,
+                methods: Vec::new(),
+                loc: class_loc,
+            });
+            self.enum_indices.insert(name.clone(), idx);
+            self.enum_meta.insert(
+                name.clone(),
+                EnumMeta {
+                    module: module.to_string(),
+                    class_stmt_idx: stmt_idx,
+                    methods,
+                },
+            );
+            return Ok(Type::Enum(name));
+        }
+
+        if is_dataclass(&class_def) || is_protocol_class(&class_def) {
+            let is_proto = !is_dataclass(&class_def);
+            let saved_tps = self.push_type_params(module, class_def.type_params.as_deref())?;
+            let saved_cls = self.current_class_name.replace(name.clone());
+            // Insert placeholder first to avoid infinite recursion on self-referential types.
+            self.dataclass_meta.insert(
+                name.clone(),
+                DataclassMeta {
+                    module: module.to_string(),
+                    class_stmt_idx: stmt_idx,
+                    fields: Vec::new(),
+                    methods: HashMap::new(),
+                    class_vars: HashMap::new(),
+                },
+            );
+            let mut fields_meta = Vec::new();
+            let mut fields_ir = Vec::new();
+            let mut methods = HashMap::new();
+            let mut class_vars = HashMap::new();
+            for (body_idx, stmt) in class_def.body.iter().enumerate() {
+                match stmt {
+                    py::Stmt::AnnAssign(a) => {
+                        if let py::Expr::Name(f_name) = a.target.as_ref() {
+                            let py_name = f_name.id.as_str().to_string();
+                            // Skip `typing.ClassVar[...]` fields from dataclass constructor params
+                            // (matching Python `dataclasses` semantics); record simple constant
+                            // values opportunistically for `self.<cv>` reads.
+                            if let Some(inner_ann) =
+                                self.extract_classvar_inner(module, &a.annotation)?
+                            {
+                                if let Some(val_ast) = a.value.as_deref() {
+                                    let inner_ty =
+                                        inner_ann.and_then(|ia| self.lower_type(module, ia).ok());
+                                    if let Some(ty) = inner_ty {
+                                        if let Some(val_expr) = self
+                                            .try_lower_simple_field_default(module, val_ast, &ty)
+                                        {
+                                            class_vars.insert(py_name, (val_expr, ty));
+                                        }
+                                    } else if let py::Expr::StringLiteral(sl) = val_ast {
+                                        class_vars.insert(
+                                            py_name,
+                                            (
+                                                Expr::StrLit(sl.value.to_str().to_string()),
+                                                Type::Str,
+                                            ),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            let ty = self.lower_type(module, &a.annotation)?;
+                            let dafny_name = sanitize_ident(&py_name);
+                            let (default_expr, init) =
+                                extract_dataclass_field_default(a.value.as_deref());
+                            let lowered_default = default_expr.as_ref().and_then(|def_ast| {
+                                self.try_lower_simple_field_default(module, def_ast, &ty)
+                            });
+                            fields_meta.push(DataclassFieldMeta {
+                                name: dafny_name.clone(),
+                                py_name: py_name.clone(),
+                                ty: ty.clone(),
+                                default_expr,
+                                init,
+                            });
+                            fields_ir.push(DataclassField {
+                                name: dafny_name,
+                                py_name,
+                                ty,
+                                default: lowered_default,
+                            });
+                        }
+                    }
+                    py::Stmt::FunctionDef(f) => {
+                        let mname = f.name.as_str();
+                        if is_proto && has_decorator(f, "property") {
+                            if let Some(ret_ann) = f.returns.as_deref() {
+                                let py_name = mname.to_string();
+                                let ty = self.lower_type(module, ret_ann)?;
+                                let dafny_name = sanitize_ident(&py_name);
+                                fields_meta.push(DataclassFieldMeta {
+                                    name: dafny_name.clone(),
+                                    py_name: py_name.clone(),
+                                    ty: ty.clone(),
+                                    default_expr: None,
+                                    init: true,
+                                });
+                                fields_ir.push(DataclassField {
+                                    name: dafny_name,
+                                    py_name,
+                                    ty,
+                                    default: None,
+                                });
+                            }
+                        } else if !mname.starts_with("__") && !has_decorator(f, "staticmethod") {
+                            let is_property = has_decorator(f, "property");
+                            let is_classmethod = has_decorator(f, "classmethod");
+                            methods.insert(
+                                mname.to_string(),
+                                DataclassMethodMeta {
+                                    body_idx,
+                                    is_property,
+                                    is_classmethod,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Dafny 4 requires datatype constructor default field values to form a trailing suffix.
+            let mut allow_default = true;
+            for f in fields_ir.iter_mut().rev() {
+                if f.default.is_none() {
+                    allow_default = false;
+                } else if !allow_default {
+                    f.default = None;
+                }
+            }
+            self.type_param_bounds = saved_tps;
+            self.current_class_name = saved_cls;
+            self.dataclass_meta.insert(
+                name.clone(),
+                DataclassMeta {
+                    module: module.to_string(),
+                    class_stmt_idx: stmt_idx,
+                    fields: fields_meta,
+                    methods,
+                    class_vars,
+                },
+            );
+            let dc_idx = self.dataclasses.len();
+            self.dataclasses.push(DataclassDecl {
+                name: name.clone(),
+                fields: fields_ir,
+                methods: Vec::new(),
+                loc: class_loc,
+            });
+            self.dataclass_indices.insert(name.clone(), dc_idx);
+            return Ok(Type::Dataclass(name));
+        }
+
+        Err(self.err_at(
+            module,
+            class_line,
+            format!("class `{name}` is neither an Enum/StrEnum, Protocol, nor a @dataclass"),
+        ))
+    }
+
+    /// Lower pure literal / None / empty-collection / enum / timedelta / time dataclass field defaults
+    /// without pulling in complex runtime expressions or failing dataclass registration.
+    pub(super) fn try_lower_simple_field_default(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        ty: &Type,
+    ) -> Option<Expr> {
+        let is_simple = match expr {
+            py::Expr::NoneLiteral(_)
+            | py::Expr::BooleanLiteral(_)
+            | py::Expr::NumberLiteral(_)
+            | py::Expr::StringLiteral(_) => true,
+            py::Expr::UnaryOp(u)
+                if matches!(u.op, py::UnaryOp::USub | py::UnaryOp::UAdd)
+                    && matches!(u.operand.as_ref(), py::Expr::NumberLiteral(_)) =>
+            {
+                true
+            }
+            py::Expr::Tuple(t) => t.elts.is_empty(),
+            py::Expr::List(l) => l.elts.is_empty(),
+            py::Expr::Set(s) => s.elts.is_empty(),
+            py::Expr::Dict(d) => d.items.is_empty(),
+            py::Expr::Attribute(a) => matches!(a.value.as_ref(), py::Expr::Name(_)),
+            py::Expr::Call(c) => {
+                if let py::Expr::Name(n) = c.func.as_ref() {
+                    let s = n.id.as_str();
+                    (matches!(s, "frozenset" | "set" | "list" | "tuple" | "dict")
+                        && c.arguments.args.is_empty()
+                        && c.arguments.keywords.is_empty())
+                        || (matches!(s, "timedelta" | "time")
+                            && c.arguments
+                                .args
+                                .iter()
+                                .all(|a| matches!(a, py::Expr::NumberLiteral(_)))
+                            && c.arguments
+                                .keywords
+                                .iter()
+                                .all(|k| matches!(k.value, py::Expr::NumberLiteral(_))))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !is_simple {
+            return None;
+        }
+        let empty_env = LocalEnv::default();
+        let (e, actual_ty) = self.lower_expr(module, expr, &empty_env, Some(ty)).ok()?;
+        self.coerce_expr(e, &actual_ty, ty, 0).ok()
+    }
+
+    pub(super) fn ensure_enum_method(
+        &mut self,
+        enum_name: &str,
+        method_py: &str,
+    ) -> Result<(String, Vec<FnParamMeta>, Type), VerifyError> {
+        let key = (enum_name.to_string(), method_py.to_string());
+        if let Some(existing) = self.enum_method_registered.get(&key) {
+            return Ok(existing.clone());
+        }
+        let meta = self
+            .enum_meta
+            .get(enum_name)
+            .ok_or_else(|| VerifyError::new(format!("unknown enum `{enum_name}`")))?
+            .clone();
+        let method_meta = meta
+            .methods
+            .get(method_py)
+            .ok_or_else(|| {
+                VerifyError::new(format!("enum `{enum_name}` has no method `{method_py}`"))
+            })?
+            .clone();
+        let (sig, decl) = self.lower_class_member_method(
+            enum_name,
+            Type::Enum(enum_name.to_string()),
+            &meta.module,
+            meta.class_stmt_idx,
+            method_py,
+            &method_meta,
+            true,
+        )?;
+        let eidx = self.enum_indices[enum_name];
+        self.enums[eidx].methods.push(decl);
+        Ok(sig)
+    }
+
+    pub(super) fn ensure_dataclass_method(
+        &mut self,
+        dc_name: &str,
+        method_py: &str,
+    ) -> Result<(String, Vec<FnParamMeta>, Type), VerifyError> {
+        let key = (dc_name.to_string(), method_py.to_string());
+        if let Some(existing) = self.dataclass_method_registered.get(&key) {
+            return Ok(existing.clone());
+        }
+        let dc_meta = self
+            .dataclass_meta
+            .get(dc_name)
+            .ok_or_else(|| VerifyError::new(format!("unknown dataclass `{dc_name}`")))?
+            .clone();
+        let method_meta = dc_meta
+            .methods
+            .get(method_py)
+            .ok_or_else(|| {
+                VerifyError::new(format!("dataclass `{dc_name}` has no method `{method_py}`"))
+            })?
+            .clone();
+        let (sig, decl) = self.lower_class_member_method(
+            dc_name,
+            Type::Dataclass(dc_name.to_string()),
+            &dc_meta.module,
+            dc_meta.class_stmt_idx,
+            method_py,
+            &method_meta,
+            false,
+        )?;
+        let dc_idx = self.dataclass_indices[dc_name];
+        self.dataclasses[dc_idx].methods.push(decl);
+        Ok(sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_class_member_method(
+        &mut self,
+        owner_name: &str,
+        owner_ty: Type,
+        owner_module: &str,
+        class_stmt_idx: usize,
+        method_py: &str,
+        method_meta: &DataclassMethodMeta,
+        is_enum: bool,
+    ) -> Result<LoweredClassMethod, VerifyError> {
+        let key = (owner_name.to_string(), method_py.to_string());
+        let (func, mut fn_spec, mut inline_specs, def_line, fn_end_line) = {
+            let pm = self.loader.get(owner_module);
+            let py::Stmt::ClassDef(class_def) = &pm.stmts[class_stmt_idx] else {
+                unreachable!()
+            };
+            let py::Stmt::FunctionDef(f) = &class_def.body[method_meta.body_idx] else {
+                unreachable!()
+            };
+            let def_line = pm.line_index.line_of(f.name.range().start().to_usize());
+            let fn_spec = pm
+                .specs
+                .fn_specs
+                .get(&def_line)
+                .cloned()
+                .unwrap_or_default();
+            let fn_start = pm.line_index.line_of(f.range().start().to_usize());
+            let fn_end = pm.line_index.line_of(f.range().end().to_usize());
+            let specs: Vec<InlineSpec> = pm
+                .specs
+                .inline_specs
+                .iter()
+                .filter(|s| s.line >= fn_start && s.line <= fn_end)
+                .cloned()
+                .collect();
+            (f.clone(), fn_spec, specs, def_line, fn_end)
+        };
+
+        // Ergonomics: allow natural Python `self.` in `#@` specs on instance methods.
+        if !method_meta.is_classmethod {
+            for r in &mut fn_spec.requires {
+                *r = rewrite_self_to_this(r);
+            }
+            for e in &mut fn_spec.ensures {
+                *e = rewrite_self_to_this(e);
+            }
+            for d in &mut fn_spec.decreases {
+                *d = rewrite_self_to_this(d);
+            }
+            for sp in &mut inline_specs {
+                sp.text = rewrite_self_to_this(&sp.text);
+            }
+        }
+
+        let fn_loc = Some(self.loc_at(owner_module, def_line));
+        let requires_locs: Vec<Option<SourceLoc>> = fn_spec
+            .requires_lines
+            .iter()
+            .map(|&l| Some(self.loc_at(owner_module, l)))
+            .collect();
+        let ensures_locs: Vec<Option<SourceLoc>> = fn_spec
+            .ensures_lines
+            .iter()
+            .map(|&l| Some(self.loc_at(owner_module, l)))
+            .collect();
+        let decreases_locs: Vec<Option<SourceLoc>> = fn_spec
+            .decreases_lines
+            .iter()
+            .map(|&l| Some(self.loc_at(owner_module, l)))
+            .collect();
+
+        let saved_cls = self.current_class_name.replace(owner_name.to_string());
+        let mut param_metas = Vec::new();
+        let all_params = func
+            .parameters
+            .posonlyargs
+            .iter()
+            .chain(func.parameters.args.iter())
+            .chain(func.parameters.kwonlyargs.iter());
+        for (i, p) in all_params.enumerate() {
+            let p_py_name = p.parameter.name.as_str().to_string();
+            if i == 0 && (p_py_name == "self" || (method_meta.is_classmethod && p_py_name == "cls"))
+            {
+                continue;
+            }
+            let ann = p.parameter.annotation.as_deref().ok_or_else(|| {
+                self.err_at(
+                    owner_module,
+                    def_line,
+                    format!(
+                        "parameter `{p_py_name}` of `{owner_name}.{method_py}` is missing a type annotation"
+                    ),
+                )
+            })?;
+            let ty = self.lower_type(owner_module, ann)?;
+            param_metas.push(FnParamMeta {
+                name: sanitize_ident(&p_py_name),
+                py_name: p_py_name,
+                ty,
+                default_expr: p.default.as_deref().cloned(),
+            });
+        }
+
+        let ret_ann = func.returns.as_deref().ok_or_else(|| {
+            self.err_at(
+                owner_module,
+                def_line,
+                format!("method `{owner_name}.{method_py}` is missing a return type annotation"),
+            )
+        })?;
+        let raw_ret_ty = self.lower_type(owner_module, ret_ann)?;
+        let param_types: HashMap<String, Type> = param_metas
+            .iter()
+            .map(|p| (p.py_name.clone(), p.ty.clone()))
+            .collect();
+        let raises_err = if fn_spec.assume_pure {
+            None
+        } else {
+            self.detect_fn_error_type(owner_module, &func.body, &param_types)?
+        };
+        let ret_ty = if let Some(ref err_ty) = raises_err {
+            let ok_ty = if raw_ret_ty == Type::NoneOnly {
+                Type::Unit
+            } else {
+                raw_ret_ty
+            };
+            Type::Result(Box::new(ok_ty), Box::new(err_ty.clone()))
+        } else if raw_ret_ty == Type::NoneOnly {
+            Type::Unit
+        } else {
+            raw_ret_ty
+        };
+
+        let dafny_method_name = sanitize_ident(method_py);
+
+        // Register early to guard against recursive calls.
+        let sig = (
+            dafny_method_name.clone(),
+            param_metas.clone(),
+            ret_ty.clone(),
+        );
+        if is_enum {
+            self.enum_method_registered.insert(key.clone(), sig.clone());
+        } else {
+            self.dataclass_method_registered
+                .insert(key.clone(), sig.clone());
+        }
+
+        let params = self.lower_params(owner_module, &param_metas)?;
+        let is_static = method_meta.is_classmethod;
+
+        // Check whether the method body requires imperative lowering (including transitive
+        // calls to imperative functions, classmethods, or instance methods).
+        let mut is_method_body = stmts_have_imperative_construct(&func.body);
+        if !is_method_body && !fn_spec.assume_pure {
+            let mut vis = HashSet::new();
+            vis.insert((
+                owner_module.to_string(),
+                format!("{class_stmt_idx}::{method_py}"),
+            ));
+            is_method_body = self.compute_body_calls_method(
+                owner_module,
+                &func,
+                Some((owner_module, class_stmt_idx)),
+                &mut vis,
+            )?;
+        }
+
+        if is_enum {
+            self.enum_method_is_method
+                .insert(key.clone(), is_method_body && !fn_spec.assume_pure);
+        } else {
+            self.dataclass_method_is_method
+                .insert(key.clone(), is_method_body && !fn_spec.assume_pure);
+        }
+
+        // P0 soundness rule: NEVER auto-stub a method/property marked `#@ verify`,
+        // seeded as a verification target, or carrying `#@ ensures`/`#@ requires`
+        // unless explicitly annotated with `#@ assume_pure`.
+        let must_lower = !fn_spec.assume_pure
+            && (fn_spec.verify
+                || !fn_spec.ensures.is_empty()
+                || !fn_spec.requires.is_empty()
+                || self.seeded_verify_methods.contains(&key));
+
+        let decl = if fn_spec.assume_pure
+            || (method_meta.is_property
+                && !must_lower
+                && self.property_has_unsupported_body(owner_module, &func.body)?)
+        {
+            let (requires, requires_locs, ensures, ensures_locs, decreases, decreases_locs) =
+                if fn_spec.assume_pure {
+                    (
+                        fn_spec.requires,
+                        requires_locs,
+                        fn_spec.ensures,
+                        ensures_locs,
+                        fn_spec.decreases,
+                        decreases_locs,
+                    )
+                } else {
+                    self.record_auto_axiom(format!("{owner_name}.{dafny_method_name}"));
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+            FunctionDecl {
+                name: dafny_method_name,
+                params,
+                ret_ty,
+                requires,
+                requires_locs,
+                ensures,
+                ensures_locs,
+                decreases,
+                decreases_locs,
+                assume_pure: true,
+                is_method: false,
+                is_static,
+                body: None,
+                loc: fn_loc,
+            }
+        } else {
+            let exec_stmts: Vec<&py::Stmt> = func
+                .body
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| !(*i == 0 && is_docstring_stmt(s)))
+                .map(|(_, s)| s)
+                .collect();
+            let prev_fn = std::mem::replace(
+                &mut self.current_fn_name,
+                format!("{owner_name}_{method_py}"),
+            );
+            if is_method_body {
+                let mut env = LocalEnv::default();
+                if method_meta.is_classmethod {
+                    env.current_cls = Some(owner_name.to_string());
+                } else {
+                    env.current_self = Some(owner_ty);
+                }
+                for p in &param_metas {
+                    env.insert_method_var(p.py_name.clone(), p.name.clone(), p.ty.clone());
+                }
+                let mut stmts = self
+                    .lower_method_stmts(
+                        owner_module,
+                        &exec_stmts,
+                        &mut env,
+                        &ret_ty,
+                        &inline_specs,
+                        0,
+                        fn_end_line,
+                        false,
+                    )
+                    .map_err(|e| self.enrich_err(owner_module, e))?;
+                if matches!(&ret_ty, Type::Result(ok, _) if **ok == Type::Unit)
+                    && !matches!(
+                        stmts.last(),
+                        Some(Stmt::Return(_) | Stmt::ReturnMethodCall { .. })
+                    )
+                {
+                    stmts.push(Stmt::Return(Expr::Ok(Box::new(Expr::UnitLit))));
+                }
+                self.current_fn_name = prev_fn;
+                FunctionDecl {
+                    name: dafny_method_name,
+                    params,
+                    ret_ty,
+                    requires: fn_spec.requires,
+                    requires_locs,
+                    ensures: fn_spec.ensures,
+                    ensures_locs,
+                    decreases: fn_spec.decreases,
+                    decreases_locs,
+                    assume_pure: false,
+                    is_method: true,
+                    is_static,
+                    body: Some(FnBody::Stmts(stmts)),
+                    loc: fn_loc,
+                }
+            } else {
+                let mut env = LocalEnv::default();
+                if method_meta.is_classmethod {
+                    env.current_cls = Some(owner_name.to_string());
+                } else {
+                    env.current_self = Some(owner_ty);
+                }
+                for p in &param_metas {
+                    env.insert(p.py_name.clone(), p.name.clone(), p.ty.clone());
+                }
+                let inline_asserts: Vec<(usize, String)> = inline_specs
+                    .iter()
+                    .filter(|s| s.kind == InlineSpecKind::Assert)
+                    .map(|s| (s.line, s.text.clone()))
+                    .collect();
+                let body_res =
+                    self.lower_stmts(owner_module, &exec_stmts, &env, &ret_ty, &inline_asserts, 0);
+                self.current_fn_name = prev_fn;
+
+                match body_res {
+                    Ok(body_expr) => FunctionDecl {
+                        name: dafny_method_name,
+                        params,
+                        ret_ty,
+                        requires: fn_spec.requires,
+                        requires_locs,
+                        ensures: fn_spec.ensures,
+                        ensures_locs,
+                        decreases: fn_spec.decreases,
+                        decreases_locs,
+                        assume_pure: false,
+                        is_method: false,
+                        is_static,
+                        body: Some(FnBody::Expr(body_expr)),
+                        loc: fn_loc,
+                    },
+                    Err(_) if method_meta.is_property && !must_lower => {
+                        self.record_auto_axiom(format!("{owner_name}.{dafny_method_name}"));
+                        FunctionDecl {
+                            name: dafny_method_name,
+                            params,
+                            ret_ty,
+                            requires: Vec::new(),
+                            requires_locs: Vec::new(),
+                            ensures: Vec::new(),
+                            ensures_locs: Vec::new(),
+                            decreases: Vec::new(),
+                            decreases_locs: Vec::new(),
+                            assume_pure: true,
+                            is_method: false,
+                            is_static,
+                            body: None,
+                            loc: fn_loc,
+                        }
+                    }
+                    Err(e) => {
+                        let enriched = self.enrich_err(owner_module, e);
+                        self.current_class_name = saved_cls;
+                        return Err(enriched);
+                    }
+                }
+            }
+        };
+
+        self.current_class_name = saved_cls;
+        Ok((sig, decl))
+    }
+
+    /// Generate a pure member function on a union of dataclasses for a common field
+    /// (e.g. `draft.mailbox_email`, `draft.gmail_thread_id`, `draft.id`, `draft.created_at`
+    /// on `EmailDraft | UserDraft`), lifting `T` to `Option<T>` when some variants are optional.
+    pub(super) fn try_ensure_union_field(
+        &mut self,
+        union_name: &str,
+        field_py: &str,
+    ) -> Result<Option<(String, Type)>, VerifyError> {
+        let key = (union_name.to_string(), field_py.to_string());
+        if let Some(existing) = self.union_method_registered.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+
+        let Some(&uidx) = self.union_indices.get(union_name) else {
+            return Ok(None);
+        };
+        let member_types = self.unions[uidx].member_types.clone();
+
+        let mut variant_fields: Vec<(String, String, Type)> = Vec::new();
+        let mut unified_ty: Option<Type> = None;
+
+        for mty in &member_types {
+            let Type::Dataclass(dc_name) = mty else {
+                return Ok(None);
+            };
+            let Some(dc_meta) = self.dataclass_meta.get(dc_name) else {
+                return Ok(None);
+            };
+            let Some(fmeta) = dc_meta.fields.iter().find(|f| f.py_name == field_py) else {
+                return Ok(None);
+            };
+            let fty = fmeta.ty.clone();
+            unified_ty = match unified_ty {
+                None => Some(fty.clone()),
+                Some(prev) => match unify_optional_types(&prev, &fty) {
+                    Some(u) => Some(u),
+                    None => return Ok(None),
+                },
+            };
+            variant_fields.push((dc_name.clone(), fmeta.name.clone(), fty));
+        }
+
+        let Some(ret_ty) = unified_ty else {
+            return Ok(None);
+        };
+        let dafny_method = sanitize_ident(field_py);
+
+        let mut chain: Option<Expr> = None;
+        for (dc_name, dafny_field, fty) in variant_fields.into_iter().rev() {
+            let unwrapped = Expr::UnionUnwrap {
+                target: Box::new(Expr::This),
+                union_name: union_name.to_string(),
+                ctor_name: dc_name.clone(),
+                field_name: String::new(),
+                is_merged: false,
+            };
+            let access = Expr::FieldAccess {
+                target: Box::new(unwrapped),
+                field: dafny_field,
+            };
+            let coerced = self.coerce_expr(access, &fty, &ret_ty, 0)?;
+            chain = Some(match chain {
+                None => coerced,
+                Some(else_br) => Expr::If {
+                    cond: Box::new(Expr::UnionVariantTest {
+                        target: Box::new(Expr::This),
+                        union_name: union_name.to_string(),
+                        ctor_name: dc_name,
+                    }),
+                    then_br: Box::new(coerced),
+                    else_br: Box::new(else_br),
+                },
+            });
+        }
+
+        let decl = FunctionDecl {
+            name: dafny_method.clone(),
+            params: Vec::new(),
+            ret_ty: ret_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures: Vec::new(),
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: chain.map(FnBody::Expr),
+            loc: None,
+        };
+        self.union_methods
+            .entry(union_name.to_string())
+            .or_default()
+            .push(decl);
+        self.union_method_registered
+            .insert(key, (dafny_method.clone(), ret_ty.clone()));
+        Ok(Some((dafny_method, ret_ty)))
+    }
+
+    pub(super) fn try_ensure_union_property(
+        &mut self,
+        union_name: &str,
+        prop_py: &str,
+    ) -> Result<Option<(String, Type)>, VerifyError> {
+        let key = (union_name.to_string(), prop_py.to_string());
+        if let Some(existing) = self.union_method_registered.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+
+        let Some(&uidx) = self.union_indices.get(union_name) else {
+            return Ok(None);
+        };
+        let member_types = self.unions[uidx].member_types.clone();
+
+        // Check every member is a dataclass with `@property def prop_py(self) -> R`.
+        let mut common_ret_ty: Option<Type> = None;
+        let mut any_assume_pure_or_unsupported = false;
+
+        for mty in &member_types {
+            let Type::Dataclass(dc_name) = mty else {
+                return Ok(None);
+            };
+            let Some(dc_meta) = self.dataclass_meta.get(dc_name).cloned() else {
+                return Ok(None);
+            };
+            let Some(method_meta) = dc_meta.methods.get(prop_py).cloned() else {
+                return Ok(None);
+            };
+            if !method_meta.is_property {
+                return Ok(None);
+            }
+            let (func, fn_spec) = {
+                let pm = self.loader.get(&dc_meta.module);
+                let py::Stmt::ClassDef(class_def) = &pm.stmts[dc_meta.class_stmt_idx] else {
+                    unreachable!()
+                };
+                let py::Stmt::FunctionDef(f) = &class_def.body[method_meta.body_idx] else {
+                    unreachable!()
+                };
+                let def_line = pm.line_index.line_of(f.name.range().start().to_usize());
+                let spec = pm
+                    .specs
+                    .fn_specs
+                    .get(&def_line)
+                    .cloned()
+                    .unwrap_or_default();
+                (f.clone(), spec)
+            };
+            let Some(ret_ann) = func.returns.as_deref() else {
+                return Ok(None);
+            };
+            let ret_ty = self.lower_type(&dc_meta.module, ret_ann)?;
+            if let Some(ref prev) = common_ret_ty {
+                if prev != &ret_ty {
+                    return Ok(None);
+                }
+            } else {
+                common_ret_ty = Some(ret_ty);
+            }
+            let variant_must_lower = !fn_spec.assume_pure
+                && (fn_spec.verify
+                    || !fn_spec.ensures.is_empty()
+                    || !fn_spec.requires.is_empty()
+                    || self
+                        .seeded_verify_methods
+                        .contains(&(dc_name.clone(), prop_py.to_string())));
+            if fn_spec.assume_pure
+                || (!variant_must_lower
+                    && self.property_has_unsupported_body(&dc_meta.module, &func.body)?)
+            {
+                any_assume_pure_or_unsupported = true;
+            }
+        }
+
+        let Some(ret_ty) = common_ret_ty else {
+            return Ok(None);
+        };
+        let dafny_prop = sanitize_ident(prop_py);
+
+        // Emit `{:axiom}` member function on the union datatype when any variant is
+        // `#@ assume_pure` or delegates to unsupported crypto/json helpers.
+        let decl = if any_assume_pure_or_unsupported {
+            FunctionDecl {
+                name: dafny_prop.clone(),
+                params: Vec::new(),
+                ret_ty: ret_ty.clone(),
+                requires: Vec::new(),
+                requires_locs: Vec::new(),
+                ensures: Vec::new(),
+                ensures_locs: Vec::new(),
+                decreases: Vec::new(),
+                decreases_locs: Vec::new(),
+                assume_pure: true,
+                is_method: false,
+                is_static: false,
+                body: None,
+                loc: None,
+            }
+        } else {
+            // Pure dispatch across each variant's property.
+            let mut chain: Option<Expr> = None;
+            for mty in member_types.iter().rev() {
+                let Type::Dataclass(dc_name) = mty else {
+                    unreachable!()
+                };
+                let (m_dafny, _, _) = self.ensure_dataclass_method(dc_name, prop_py)?;
+                let unwrapped = Expr::UnionUnwrap {
+                    target: Box::new(Expr::This),
+                    union_name: union_name.to_string(),
+                    ctor_name: dc_name.clone(),
+                    field_name: String::new(),
+                    is_merged: false,
+                };
+                let call = Expr::MethodCall {
+                    target: Box::new(unwrapped),
+                    method: m_dafny,
+                    args: Vec::new(),
+                };
+                chain = Some(match chain {
+                    None => call,
+                    Some(else_br) => Expr::If {
+                        cond: Box::new(Expr::UnionVariantTest {
+                            target: Box::new(Expr::This),
+                            union_name: union_name.to_string(),
+                            ctor_name: dc_name.clone(),
+                        }),
+                        then_br: Box::new(call),
+                        else_br: Box::new(else_br),
+                    },
+                });
+            }
+            FunctionDecl {
+                name: dafny_prop.clone(),
+                params: Vec::new(),
+                ret_ty: ret_ty.clone(),
+                requires: Vec::new(),
+                requires_locs: Vec::new(),
+                ensures: Vec::new(),
+                ensures_locs: Vec::new(),
+                decreases: Vec::new(),
+                decreases_locs: Vec::new(),
+                assume_pure: false,
+                is_method: false,
+                is_static: false,
+                body: chain.map(FnBody::Expr),
+                loc: None,
+            }
+        };
+
+        self.union_methods
+            .entry(union_name.to_string())
+            .or_default()
+            .push(decl);
+        self.union_method_registered
+            .insert(key, (dafny_prop.clone(), ret_ty.clone()));
+        Ok(Some((dafny_prop, ret_ty)))
+    }
+
+    /// Detect if a `@property` body (or its immediate helper callee) uses unsupported
+    /// stdlib/runtime constructs like `json`, `hashlib`, `asdict`, `base64`, `re`, f-strings, etc.
+    pub(super) fn property_has_unsupported_body(
+        &mut self,
+        module: &str,
+        body: &[py::Stmt],
+    ) -> Result<bool, VerifyError> {
+        if stmts_use_unsupported_runtime(body, &self.loader.get(module).module_imports) {
+            return Ok(true);
+        }
+        let mut callees = Vec::new();
+        collect_direct_callees_in_stmts(body, &mut callees);
+        for callee in callees {
+            if let Some(ResolvedSymbol::Function {
+                module: def_mod,
+                stmt_idx,
+            }) = self.loader.resolve_symbol(module, &callee)?
+            {
+                let pm = self.loader.get(&def_mod);
+                if let py::Stmt::FunctionDef(f) = &pm.stmts[stmt_idx] {
+                    let def_line = pm.line_index.line_of(f.name.range().start().to_usize());
+                    if pm
+                        .specs
+                        .fn_specs
+                        .get(&def_line)
+                        .is_some_and(|s| s.assume_pure)
+                        || stmts_use_unsupported_runtime(&f.body, &pm.module_imports)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn register_constant(
+        &mut self,
+        module: &str,
+        py_name: &str,
+        stmt_idx: usize,
+    ) -> Result<(String, Type), VerifyError> {
+        let dafny_name = sanitize_ident(py_name);
+        let key = (module.to_string(), py_name.to_string());
+        if self.const_registered.contains(&key) {
+            let ty = self.const_types[&dafny_name].clone();
+            return Ok((dafny_name, ty));
+        }
+
+        let (ann_expr, val_expr, const_line) = {
+            let pm = self.loader.get(module);
+            let stmt = &pm.stmts[stmt_idx];
+            let line = pm.line_index.line_of(stmt.range().start().to_usize());
+            match stmt {
+                py::Stmt::Assign(a) => (None, a.value.as_ref().clone(), line),
+                py::Stmt::AnnAssign(a) => (
+                    Some(a.annotation.as_ref().clone()),
+                    a.value.as_deref().unwrap().clone(),
+                    line,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        let const_loc = Some(self.loc_at(module, const_line));
+
+        let expected = match ann_expr {
+            Some(ref ann) => Some(self.lower_type(module, ann)?),
+            None => None,
+        };
+        let empty_env = LocalEnv::default();
+        let (ir_val, inferred_ty) = self
+            .lower_expr(module, &val_expr, &empty_env, expected.as_ref())
+            .map_err(|e| self.enrich_err(module, e))?;
+        // Promote unannotated homogeneous constant tuples of length >= 3 (e.g., `ACTIVE_DEAL_STAGES = (DealStage.A, ...)`)
+        // to `seq<T>` so both Python bodies and `#@ ensures` specs can use `x in CONST`.
+        let (ir_val, inferred_ty) = if expected.is_none()
+            && let (Expr::TupleLit(elts), Type::Tuple(etys)) = (&ir_val, &inferred_ty)
+            && etys.len() >= 3
+            && etys.iter().all(|t| t == &etys[0])
+        {
+            (
+                Expr::SeqLit(elts.clone()),
+                Type::Seq(Box::new(etys[0].clone())),
+            )
+        } else {
+            (ir_val, inferred_ty)
+        };
+        let final_ty = match expected {
+            Some(exp) => exp,
+            None => inferred_ty.clone(),
+        };
+        let ir_val = self.coerce_expr(ir_val, &inferred_ty, &final_ty, 0)?;
+
+        self.const_registered.insert(key);
+        self.const_types
+            .insert(dafny_name.clone(), final_ty.clone());
+
+        // When a constant map is keyed by EVERY member of an Enum (e.g., `_ALLOWED_STATUS_TRANSITIONS`),
+        // emit a total `match` function `name(k: Enum): V` instead of a Dafny `const map` so Dafny
+        // never demands domain-membership proofs on indexing (`m[k]`) in code or `#@ ensures` specs.
+        if let (Expr::MapLit(pairs), Type::Map(k_ty, v_ty)) = (&ir_val, &final_ty)
+            && let Type::Enum(enum_name) = k_ty.as_ref()
+            && let Some(&eidx) = self.enum_indices.get(enum_name)
+        {
+            let enum_members: Vec<String> = self.enums[eidx]
+                .members
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect();
+            let mut variant_map: HashMap<String, Expr> = HashMap::new();
+            let mut all_variant_keys = true;
+            for (k_e, v_e) in pairs {
+                if let Expr::EnumLit {
+                    enum_name: ke,
+                    member,
+                } = k_e
+                    && ke == enum_name
+                {
+                    variant_map.insert(member.clone(), v_e.clone());
+                } else {
+                    all_variant_keys = false;
+                    break;
+                }
+            }
+            if all_variant_keys
+                && variant_map.len() == enum_members.len()
+                && enum_members.iter().all(|m| variant_map.contains_key(m))
+            {
+                let arms = enum_members
+                    .iter()
+                    .map(|m| {
+                        (
+                            MatchPattern::Ctor(m.clone()),
+                            variant_map.remove(m).unwrap(),
+                        )
+                    })
+                    .collect();
+                let fn_decl = FunctionDecl {
+                    name: dafny_name.clone(),
+                    params: vec![Param {
+                        name: "key".into(),
+                        py_name: "key".into(),
+                        ty: (**k_ty).clone(),
+                        default: None,
+                    }],
+                    ret_ty: (**v_ty).clone(),
+                    requires: Vec::new(),
+                    requires_locs: Vec::new(),
+                    ensures: Vec::new(),
+                    ensures_locs: Vec::new(),
+                    decreases: Vec::new(),
+                    decreases_locs: Vec::new(),
+                    assume_pure: false,
+                    is_method: false,
+                    is_static: false,
+                    body: Some(FnBody::Expr(Expr::Match {
+                        scrutinee: Box::new(Expr::Var("key".into())),
+                        arms,
+                    })),
+                    loc: const_loc.clone(),
+                };
+                self.helper_functions.push(fn_decl);
+                self.total_enum_maps
+                    .insert(dafny_name.clone(), (enum_name.clone(), (**v_ty).clone()));
+                return Ok((dafny_name, final_ty));
+            }
+        }
+
+        self.constants.push(ConstDecl {
+            name: dafny_name.clone(),
+            ty: final_ty.clone(),
+            value: ir_val,
+            loc: const_loc,
+        });
+        Ok((dafny_name, final_ty))
+    }
+}

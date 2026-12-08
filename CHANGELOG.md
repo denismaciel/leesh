@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.24.0
+
+### Formal Verification (`leesh verify`, Experimental)
+
+Added an opt-in, zero-runtime formal verification pipeline (`Python → Dafny 4.11`) built directly into `leesh` with zero new Cargo dependencies and zero impact on `leesh check`.
+
+- **CLI subcommands:**
+  - `leesh verify inspect [paths...]` — per-callable `READY` / `BLOCKED` / `ASSUME_PURE` readiness report (no Dafny required), showing generated Dafny signatures, wrapped/merged union constructors, module constants, dataclass properties, time unit, and any auto-axioms.
+  - `leesh verify check [paths...]` — auto-discovers files containing `#@ verify` across workspace `src/` roots (including `[[packages]]` subpackages), emits `.dfy.gen` into `.leesh-cache/verify/` by default (detecting optional companion `.dfy` proof files), runs `dafny verify` in parallel via `--jobs`, maps Dafny diagnostics back to Python `file:line`, and supports `--timeout`, `--forbid-auto-axioms`, `--out`, and `--dafny`.
+  - `leesh verify gen [paths...]` — emits `.dfy.gen` files without invoking Dafny.
+  - `leesh verify setup [--force]` — downloads, verifies via pure-Rust SHA-256, and caches the pinned self-contained Dafny `4.11.0` release (bundling .NET + Z3) under `~/.cache/leesh/dafny/4.11.0/`.
+- **`#@` comment specification DSL:**
+  - Supports `#@ verify`, `#@ requires`, `#@ ensures` (with `result` return binder and `self.` → `this.` rewriting on methods/`@property`), `#@ invariant`, `#@ decreases`, `#@ assert` (including multi-line `by { ... }` blocks), `#@ assume_pure`, `#@ spec` (auto-`ghost` for `predicate`/`function`), and `#@ //` comments.
+- **Python subset & soundness:**
+  - Lowers pure `core` Python: primitives, `Option<T>`, `Result<T, E>` (from `raise`), `UUID`, `Bytes`, `Date`, `DateTime`, auto-scaled `TimeDelta` (seconds or microseconds), `Time`, `Decimal`/`float` (`real`), `StrEnum` (methods, `@classmethod`, `.value` coercion), `@dataclass(frozen=True)` (defaults, methods, `@property`, `@classmethod`, `ClassVar`, `dataclasses.replace`), PEP 695 `type` unions (merged & wrapped), `match`/`case` (guarded class patterns, `Option<Enum>`, OR-patterns with shared bindings), `isinstance`/`None` narrowing, sub-union widening, `for`/`while`/`enumerate`/`zip`, list/set/dict comprehensions, `dict.setdefault`/`fromkeys`/`|`/`**d`/`.items()`, `(*a, *b)` unpacking, concrete ASCII `Lower`/`Upper`/`Casefold`, and `PyTruthy<T>` for opaque/JSON truthiness.
+  - Hard soundness guardrails: `#@ verify` targets and callables with `#@ requires`/`#@ ensures` are never auto-stubbed as `{:axiom}` on lowering failure.
+- **Configuration & docs:**
+  - Added optional `[verify]` table in `leesh.toml` (`dafny`, `out_dir`, `jobs`, `timeout_seconds`, `forbid_auto_axioms`) with strict `LIT003` validation.
+  - Added [docs/verify.md](docs/verify.md) and updated `README.md` and `docs/configuration.md`.
+
 ## 0.23.0
 
 ### Dead-Code Analysis (Opt-In)

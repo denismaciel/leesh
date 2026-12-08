@@ -109,6 +109,14 @@ pub struct DeadCodeKeep {
     pub reason: String,
     pub review_by: Option<String>,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyConfig {
+    pub dafny: Option<PathBuf>,
+    pub out_dir: Option<PathBuf>,
+    pub jobs: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+    pub forbid_auto_axioms: Option<bool>,
+}
 pub struct Workspace {
     init_closures: Box<[OnceLock<Box<[usize]>>]>,
     scc_cache: OnceLock<Vec<Option<u32>>>,
@@ -134,6 +142,7 @@ pub struct Workspace {
     pub dead_code_keep: Vec<DeadCodeKeep>,
     pub pyproject_entrypoints: Vec<String>,
     pub pytest_plugins: Vec<String>,
+    pub verify: VerifyConfig,
     pub today: String,
 }
 pub fn matches_name<I, S>(name: &str, patterns: I) -> bool
@@ -1208,6 +1217,66 @@ fn validate_entrypoint_spec(spec: &str, field: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+fn opt_positive_u64(v: &Value, f: &str) -> Result<Option<u64>, String> {
+    if v.is_null() {
+        Ok(None)
+    } else {
+        v.as_u64()
+            .filter(|&n| n >= 1)
+            .map(Some)
+            .ok_or_else(|| format!("{f} must be a positive integer"))
+    }
+}
+fn parse_verify_config(v: &Value) -> Result<VerifyConfig, String> {
+    if v.is_null() {
+        return Ok(VerifyConfig::default());
+    }
+    keys(
+        v,
+        &[
+            "dafny",
+            "out_dir",
+            "jobs",
+            "timeout_seconds",
+            "forbid_auto_axioms",
+        ],
+        "verify",
+    )?;
+    let dafny = match v.get("dafny") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(PathBuf::from(string(val, "verify.dafny")?)),
+    };
+    let out_dir = match v.get("out_dir") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(PathBuf::from(string(val, "verify.out_dir")?)),
+    };
+    let jobs = opt_positive_u64(&v["jobs"], "verify.jobs")?.map(|n| n as usize);
+    let timeout_seconds = opt_positive_u64(&v["timeout_seconds"], "verify.timeout_seconds")?;
+    let forbid_auto_axioms = match v.get("forbid_auto_axioms") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            val.as_bool()
+                .ok_or_else(|| "verify.forbid_auto_axioms must be true or false".to_owned())?,
+        ),
+    };
+    Ok(VerifyConfig {
+        dafny,
+        out_dir,
+        jobs,
+        timeout_seconds,
+        forbid_auto_axioms,
+    })
+}
+pub fn load_verify_config(root: &Path) -> Result<VerifyConfig, String> {
+    let manifest = root.join("leesh.toml");
+    if !manifest.is_file() {
+        return Ok(VerifyConfig::default());
+    }
+    let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+    let v: toml::Value = toml::from_str(&text).map_err(|e| toml_error(e, &text))?;
+    let raw: Value = serde_json::to_value(v).map_err(|e| e.to_string())?;
+    parse_verify_config(&raw["verify"])
+}
 fn load_impl(
     root: &Path,
     parse_files: bool,
@@ -1242,9 +1311,11 @@ fn load_impl(
             "dependency_overrides",
             "domains",
             "dead_code",
+            "verify",
         ],
         "manifest",
     )?;
+    let verify = parse_verify_config(&raw["verify"])?;
     let w = &raw["workspace"];
     keys(
         w,
@@ -1663,6 +1734,7 @@ fn load_impl(
         dead_code_keep,
         pyproject_entrypoints,
         pytest_plugins,
+        verify,
         today: today_utc(),
     };
     let owned_paths: Vec<(PathBuf, usize)> = paths
@@ -1942,6 +2014,82 @@ mod tests {
         let findings = crate::dependencies::check(core_idx, core, &ws);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "LIT102");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn verify_config_section_validates_strictly_and_loads() {
+        let root =
+            std::env::temp_dir().join(format!("leesh-native-verify-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/example")).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname='example'\n").unwrap();
+        std::fs::write(root.join("src/example/core.py"), "x = 1\n").unwrap();
+        std::fs::write(
+            root.join("leesh.toml"),
+            r#"
+[workspace]
+kind = "server"
+layout = "flat"
+
+[verify]
+dafny = "/opt/dafny/dafny"
+out_dir = "proofs"
+jobs = 4
+timeout_seconds = 45
+forbid_auto_axioms = true
+"#,
+        )
+        .unwrap();
+
+        let ws = load(&root).unwrap();
+        assert_eq!(ws.verify.dafny, Some(PathBuf::from("/opt/dafny/dafny")));
+        assert_eq!(ws.verify.out_dir, Some(PathBuf::from("proofs")));
+        assert_eq!(ws.verify.jobs, Some(4));
+        assert_eq!(ws.verify.timeout_seconds, Some(45));
+        assert_eq!(ws.verify.forbid_auto_axioms, Some(true));
+        assert_eq!(load_verify_config(&root).unwrap(), ws.verify);
+
+        // Unknown key must fail strictly.
+        std::fs::write(root.join("leesh.toml"), "[verify]\nunknown_key = 1\n").unwrap();
+        let err = load(&root).err().expect("unknown [verify] key should fail");
+        assert!(err.contains("unknown verify field"), "got: {err}");
+
+        // Non-positive jobs must fail.
+        std::fs::write(root.join("leesh.toml"), "[verify]\njobs = 0\n").unwrap();
+        let err = load_verify_config(&root).unwrap_err();
+        assert!(
+            err.contains("verify.jobs must be a positive integer"),
+            "got: {err}"
+        );
+
+        // Non-positive timeout must fail.
+        std::fs::write(root.join("leesh.toml"), "[verify]\ntimeout_seconds = 0\n").unwrap();
+        let err = load_verify_config(&root).unwrap_err();
+        assert!(
+            err.contains("verify.timeout_seconds must be a positive integer"),
+            "got: {err}"
+        );
+
+        // Wrong type for forbid_auto_axioms must fail.
+        std::fs::write(
+            root.join("leesh.toml"),
+            "[verify]\nforbid_auto_axioms = \"yes\"\n",
+        )
+        .unwrap();
+        let err = load_verify_config(&root).unwrap_err();
+        assert!(
+            err.contains("verify.forbid_auto_axioms must be true or false"),
+            "got: {err}"
+        );
+
+        // Empty string for dafny must fail.
+        std::fs::write(root.join("leesh.toml"), "[verify]\ndafny = \"  \"\n").unwrap();
+        let err = load_verify_config(&root).unwrap_err();
+        assert!(
+            err.contains("verify.dafny must be a non-empty string"),
+            "got: {err}"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

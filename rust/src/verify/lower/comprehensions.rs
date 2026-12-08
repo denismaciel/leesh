@@ -1,0 +1,1954 @@
+//! Comprehensions and generator aggregations (`set`, `dict`, `list`, `next`, `sum`, `any`, `all`).
+
+use super::*;
+
+pub(super) type LoweredGeneratorClauses = (Expr, Type, String, Option<Expr>, Expr, Type);
+
+impl Lowerer {
+    // -------------------------------------------------------------------------
+    // Comprehensions & generator helpers (set, seq/tuple, next, sum, any, all)
+    // -------------------------------------------------------------------------
+
+    pub(super) fn lower_set_comp(
+        &mut self,
+        module: &str,
+        sc: &py::ExprSetComp,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if sc.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator set comprehensions are not supported"
+            )));
+        }
+        let comp = &sc.generators[0];
+        let py::Expr::Name(target_name) = &comp.target else {
+            return Err(VerifyError::new(format!(
+                "line {line}: set comprehension target must be a simple variable name"
+            )));
+        };
+        let (raw_iter_expr, raw_iter_ty) = self.lower_expr(module, &comp.iter, env, None)?;
+        let (iter_expr, iter_ty) =
+            self.coerce_tuple_to_seq_if_unifiable(raw_iter_expr, raw_iter_ty, line)?;
+        let elem_ty = match iter_ty {
+            Type::Seq(inner) | Type::Set(inner) => *inner,
+            other => {
+                return Err(VerifyError::new(format!(
+                    "line {line}: set comprehension iterable must be a sequence or set, got `{}`",
+                    other.dafny_name()
+                )));
+            }
+        };
+
+        let py_var = target_name.id.as_str().to_string();
+        let dafny_var = sanitize_ident(&py_var);
+        let mut inner_env = env.clone();
+        inner_env.insert(py_var, dafny_var.clone(), elem_ty);
+
+        let mut cond: Option<Expr> = None;
+        for if_clause in &comp.ifs {
+            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+            cond = Some(match cond {
+                Some(prev) => Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(c),
+                },
+                None => c,
+            });
+        }
+
+        let (elt_expr, elt_ty) = self.lower_expr(module, &sc.elt, &inner_env, None)?;
+        Ok((
+            Expr::SetComp {
+                var: dafny_var,
+                iter: Box::new(iter_expr),
+                cond: cond.map(Box::new),
+                elt: Box::new(elt_expr),
+            },
+            Type::Set(Box::new(elt_ty)),
+        ))
+    }
+
+    pub(super) fn lower_dict_comp(
+        &mut self,
+        module: &str,
+        dc: &py::ExprDictComp,
+        env: &LocalEnv,
+        expected_ty: Option<&Type>,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if dc.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator dict comprehensions are not supported"
+            )));
+        }
+        let eff_expected = match expected_ty {
+            Some(Type::Option(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let (k_exp, v_exp) = match eff_expected {
+            Some(Type::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+            _ => (None, None),
+        };
+        let Some(dc_key) = dc.key.as_deref() else {
+            return Err(VerifyError::new(format!(
+                "line {line}: dict comprehension missing key expression"
+            )));
+        };
+        let comp = &dc.generators[0];
+
+        // Fast path A: `{k: v_expr for k, v in d.items() [if cond]}` -> native Dafny `map` comprehension.
+        if let py::Expr::Call(iter_call) = &comp.iter
+            && let py::Expr::Attribute(iter_attr) = iter_call.func.as_ref()
+            && iter_attr.attr.as_str() == "items"
+            && iter_call.arguments.args.is_empty()
+            && iter_call.arguments.keywords.is_empty()
+            && let py::Expr::Tuple(target_tup) = &comp.target
+            && target_tup.elts.len() == 2
+            && let (py::Expr::Name(k_target), py::Expr::Name(v_target)) =
+                (&target_tup.elts[0], &target_tup.elts[1])
+            && let py::Expr::Name(k_out) = dc_key
+            && k_out.id.as_str() == k_target.id.as_str()
+            && k_target.id.as_str() != "_"
+        {
+            let (raw_map, raw_map_ty) = self.lower_expr(module, &iter_attr.value, env, None)?;
+            let Type::Map(mk_ty, mv_ty) = raw_map_ty else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!(
+                        "`.items()` requires a mapping, got `{}`",
+                        raw_map_ty.dafny_name()
+                    ),
+                ));
+            };
+            let (map_binding, map_ref) = if is_cheap_scrutinee(&raw_map) {
+                (None, raw_map)
+            } else {
+                let tmp = self.fresh_local_name(env, "src_map");
+                (Some((tmp.clone(), raw_map)), Expr::Var(tmp))
+            };
+            let k_py = k_target.id.as_str().to_string();
+            let k_dafny = sanitize_ident(&k_py);
+            let v_py = v_target.id.as_str().to_string();
+            let v_dafny = sanitize_ident(&v_py);
+            let mut inner_env = env.clone();
+            inner_env.insert(k_py, k_dafny.clone(), (*mk_ty).clone());
+            if v_py != "_" {
+                inner_env.insert(v_py.clone(), v_dafny.clone(), (*mv_ty).clone());
+            }
+            let mut cond: Option<Expr> = None;
+            for if_clause in &comp.ifs {
+                let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+                let prev_env = inner_env.clone();
+                inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+                self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
+                cond = Some(match cond {
+                    Some(prev) => Expr::BinOp {
+                        op: BinOp::And,
+                        left: Box::new(prev),
+                        right: Box::new(c),
+                    },
+                    None => c,
+                });
+            }
+            let (raw_val, raw_val_ty) = self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+            let (val_expr, val_ty) = if let Some(ev) = v_exp {
+                (
+                    self.coerce_expr(raw_val, &raw_val_ty, ev, line)?,
+                    ev.clone(),
+                )
+            } else {
+                (raw_val, raw_val_ty)
+            };
+            let map_at_k = Expr::Index {
+                target: Box::new(map_ref.clone()),
+                index: Box::new(Expr::Var(k_dafny.clone())),
+            };
+            let cond = cond.map(|c| {
+                if v_py != "_" {
+                    subst_expr(&c, &v_dafny, &map_at_k)
+                } else {
+                    c
+                }
+            });
+            let val_expr = if v_py != "_" {
+                subst_expr(&val_expr, &v_dafny, &map_at_k)
+            } else {
+                val_expr
+            };
+            let map_comp = Expr::MapComp {
+                var: k_dafny,
+                map: Box::new(map_ref),
+                cond: cond.map(Box::new),
+                val: Box::new(val_expr),
+            };
+            let final_expr = match map_binding {
+                Some((tmp, val)) => Expr::Let {
+                    var: tmp,
+                    val: Box::new(val),
+                    body: Box::new(map_comp),
+                },
+                None => map_comp,
+            };
+            return Ok((final_expr, Type::Map(mk_ty, Box::new(val_ty))));
+        }
+
+        // Fast path B: `{k: v_expr for k in d [if cond]}` or `{k: v_expr for k in d.keys() [if cond]}`
+        let map_iter_ast: Option<&py::Expr> = if let py::Expr::Call(iter_call) = &comp.iter
+            && let py::Expr::Attribute(iter_attr) = iter_call.func.as_ref()
+            && iter_attr.attr.as_str() == "keys"
+            && iter_call.arguments.args.is_empty()
+            && iter_call.arguments.keywords.is_empty()
+        {
+            Some(&iter_attr.value)
+        } else {
+            None
+        };
+        if let py::Expr::Name(k_target) = &comp.target
+            && let py::Expr::Name(k_out) = dc_key
+            && k_out.id.as_str() == k_target.id.as_str()
+            && k_target.id.as_str() != "_"
+        {
+            let probe_ast = map_iter_ast.unwrap_or(&comp.iter);
+            if let Ok((raw_map, Type::Map(mk_ty, _))) =
+                self.lower_expr(module, probe_ast, env, None)
+            {
+                let k_py = k_target.id.as_str().to_string();
+                let k_dafny = sanitize_ident(&k_py);
+                let mut inner_env = env.clone();
+                inner_env.insert(k_py, k_dafny.clone(), (*mk_ty).clone());
+                let mut cond: Option<Expr> = None;
+                for if_clause in &comp.ifs {
+                    let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+                    let prev_env = inner_env.clone();
+                    inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+                    self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
+                    cond = Some(match cond {
+                        Some(prev) => Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(prev),
+                            right: Box::new(c),
+                        },
+                        None => c,
+                    });
+                }
+                let (raw_val, raw_val_ty) =
+                    self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+                let (val_expr, val_ty) = if let Some(ev) = v_exp {
+                    (
+                        self.coerce_expr(raw_val, &raw_val_ty, ev, line)?,
+                        ev.clone(),
+                    )
+                } else {
+                    (raw_val, raw_val_ty)
+                };
+                return Ok((
+                    Expr::MapComp {
+                        var: k_dafny,
+                        map: Box::new(raw_map),
+                        cond: cond.map(Box::new),
+                        val: Box::new(val_expr),
+                    },
+                    Type::Map(mk_ty, Box::new(val_ty)),
+                ));
+            }
+        }
+
+        // General path: sequence / set / map-items dict comprehension lowered to a pure recursive
+        // helper `dict_comp_N` preserving exact Python last-write-wins semantics (no bogus
+        // injectivity proof obligation on duplicate keys).
+        let (iter_expr, elem_ty) = if let py::Expr::Call(iter_call) = &comp.iter
+            && let py::Expr::Attribute(iter_attr) = iter_call.func.as_ref()
+            && iter_attr.attr.as_str() == "items"
+            && iter_call.arguments.args.is_empty()
+            && iter_call.arguments.keywords.is_empty()
+        {
+            let (raw_map, raw_map_ty) = self.lower_expr(module, &iter_attr.value, env, None)?;
+            let Type::Map(mk_ty, mv_ty) = raw_map_ty else {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!(
+                        "`.items()` requires a mapping, got `{}`",
+                        raw_map_ty.dafny_name()
+                    ),
+                ));
+            };
+            let keys_tmp = self.fresh_local_name(env, "map_keys");
+            let idx_var = self.fresh_index_name(env);
+            let k_at_i = Expr::Index {
+                target: Box::new(Expr::Var(keys_tmp.clone())),
+                index: Box::new(Expr::Var(idx_var.clone())),
+            };
+            let pair_seq = Expr::Let {
+                var: keys_tmp.clone(),
+                val: Box::new(Expr::MapKeysSeq(Box::new(raw_map.clone()))),
+                body: Box::new(Expr::SeqMap {
+                    idx_var,
+                    len: Box::new(Expr::Len(Box::new(Expr::Var(keys_tmp)))),
+                    body: Box::new(Expr::TupleLit(vec![
+                        k_at_i.clone(),
+                        Expr::Index {
+                            target: Box::new(raw_map),
+                            index: Box::new(k_at_i),
+                        },
+                    ])),
+                }),
+            };
+            (pair_seq, Type::Tuple(vec![*mk_ty, *mv_ty]))
+        } else {
+            let (raw_iter, raw_ty) = self.lower_expr(module, &comp.iter, env, None)?;
+            let (coerced_iter, coerced_ty) =
+                self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, line)?;
+            match coerced_ty {
+                Type::Seq(inner) => (coerced_iter, *inner),
+                Type::Set(inner) => (Expr::SetToSeq(Box::new(coerced_iter)), *inner),
+                Type::Map(mk, _) => (Expr::MapKeysSeq(Box::new(coerced_iter)), *mk),
+                other => {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "dict comprehension iterable must be a sequence, set, or mapping, got `{}`",
+                            other.dafny_name()
+                        ),
+                    ));
+                }
+            }
+        };
+
+        let mut inner_env = env.clone();
+        let (loop_var, tuple_bindings): (String, Vec<(String, usize)>) = match &comp.target {
+            py::Expr::Name(target_name) => {
+                let py_var = target_name.id.as_str().to_string();
+                let dv = sanitize_ident(&py_var);
+                inner_env.insert(py_var, dv.clone(), elem_ty.clone());
+                (dv, Vec::new())
+            }
+            py::Expr::Tuple(t) => {
+                let Type::Tuple(elem_tys) = &elem_ty else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "tuple unpacking in dict comprehension requires iterable of tuples, got `{}`",
+                            elem_ty.dafny_name()
+                        ),
+                    ));
+                };
+                if elem_tys.len() != t.elts.len() {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "dict comprehension tuple unpacking arity mismatch: {} targets for {}-tuple",
+                            t.elts.len(),
+                            elem_tys.len()
+                        ),
+                    ));
+                }
+                let pair_var = self.fresh_local_name(env, "item");
+                let mut bindings = Vec::with_capacity(t.elts.len());
+                for (k, elt) in t.elts.iter().enumerate() {
+                    let py::Expr::Name(n) = elt else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "nested tuple unpacking in dict comprehension target is not supported",
+                        ));
+                    };
+                    let py_n = n.id.as_str();
+                    if py_n != "_" {
+                        let dn = sanitize_ident(py_n);
+                        inner_env.insert(py_n.to_string(), dn.clone(), elem_tys[k].clone());
+                        bindings.push((dn, k));
+                    }
+                }
+                (pair_var, bindings)
+            }
+            _ => {
+                return Err(self.err_node(
+                    module,
+                    comp.target.range(),
+                    "dict comprehension target must be a variable name or tuple of names",
+                ));
+            }
+        };
+
+        let mut cond: Option<Expr> = None;
+        for if_clause in &comp.ifs {
+            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+            let prev_env = inner_env.clone();
+            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+            self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
+            cond = Some(match cond {
+                Some(prev) => Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(c),
+                },
+                None => c,
+            });
+        }
+
+        let (raw_k, raw_kt) = self.lower_expr(module, dc_key, &inner_env, k_exp)?;
+        let (mut k_expr, k_ty) = if let Some(ek) = k_exp {
+            (self.coerce_expr(raw_k, &raw_kt, ek, line)?, ek.clone())
+        } else {
+            (raw_k, raw_kt)
+        };
+        let (raw_v, raw_vt) = self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+        let (mut v_expr, v_ty) = if let Some(ev) = v_exp {
+            (self.coerce_expr(raw_v, &raw_vt, ev, line)?, ev.clone())
+        } else {
+            (raw_v, raw_vt)
+        };
+
+        for (dn, k) in &tuple_bindings {
+            let proj = Expr::TupleIndex {
+                target: Box::new(Expr::Var(loop_var.clone())),
+                index: *k,
+            };
+            if let Some(c) = cond.take() {
+                cond = Some(subst_expr(&c, dn, &proj));
+            }
+            k_expr = subst_expr(&k_expr, dn, &proj);
+            v_expr = subst_expr(&v_expr, dn, &proj);
+        }
+
+        let cap_exprs: Vec<&Expr> = match &cond {
+            Some(c) => vec![c, &k_expr, &v_expr],
+            None => vec![&k_expr, &v_expr],
+        };
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&cap_exprs, &loop_var, env);
+        let cond_clean = cond
+            .as_ref()
+            .map(|c| rewrite_captures(c, &narrowed_vars, self_param.as_deref()));
+        let k_clean = rewrite_captures(&k_expr, &narrowed_vars, self_param.as_deref());
+        let v_clean = rewrite_captures(&v_expr, &narrowed_vars, self_param.as_deref());
+
+        let mut used_binders = HashSet::new();
+        if let Some(ref c) = cond_clean {
+            collect_binder_names(c, &mut used_binders);
+        }
+        collect_binder_names(&k_clean, &mut used_binders);
+        collect_binder_names(&v_clean, &mut used_binders);
+
+        let helper_name = self.alloc_helper_name("dict_comp");
+        let xs_name = pick_non_colliding_name_avoiding("xs", &cap_params, &loop_var, &used_binders);
+        let prev_name =
+            pick_non_colliding_name_avoiding("prev", &cap_params, &loop_var, &used_binders);
+        let i_name = pick_non_colliding_name_avoiding("i", &cap_params, &loop_var, &used_binders);
+        used_binders.insert(i_name.clone());
+        let key_q_name =
+            pick_non_colliding_name_avoiding("k", &cap_params, &loop_var, &used_binders);
+
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name.clone(),
+            ty: Type::Seq(Box::new(elem_ty)),
+            default: None,
+        }];
+        params.extend(cap_params);
+        let ret_ty = Type::Map(Box::new(k_ty), Box::new(v_ty));
+
+        let xs_var = Expr::Var(xs_name.clone());
+        let last_idx = Expr::BinOp {
+            op: BinOp::Sub,
+            left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+            right: Box::new(Expr::IntLit(1)),
+        };
+        let prefix_slice = Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: None,
+            end: Some(Box::new(last_idx.clone())),
+        };
+        let mut rec_args = vec![prefix_slice];
+        for p in &params[1..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+
+        let updated_prev = Expr::MapUpdate {
+            map: Box::new(Expr::Var(prev_name.clone())),
+            key: Box::new(k_clean.clone()),
+            val: Box::new(v_clean.clone()),
+        };
+        let step_expr = match &cond_clean {
+            Some(c) => Expr::If {
+                cond: Box::new(c.clone()),
+                then_br: Box::new(updated_prev),
+                else_br: Box::new(Expr::Var(prev_name.clone())),
+            },
+            None => updated_prev,
+        };
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                right: Box::new(Expr::IntLit(0)),
+            }),
+            then_br: Box::new(Expr::MapLit(Vec::new())),
+            else_br: Box::new(Expr::Let {
+                var: prev_name.clone(),
+                val: Box::new(Expr::Call {
+                    callee: helper_name.clone(),
+                    args: rec_args,
+                }),
+                body: Box::new(Expr::Let {
+                    var: loop_var.clone(),
+                    val: Box::new(Expr::Index {
+                        target: Box::new(xs_var.clone()),
+                        index: Box::new(last_idx),
+                    }),
+                    body: Box::new(step_expr),
+                }),
+            }),
+        };
+
+        let xs_i = Expr::Index {
+            target: Box::new(xs_var),
+            index: Box::new(Expr::Var(i_name.clone())),
+        };
+        let k_i_str = format_expr_for_spec(&subst_expr(&k_clean, &loop_var, &xs_i));
+        let v_i_str = format_expr_for_spec(&subst_expr(&v_clean, &loop_var, &xs_i));
+        let ensures = if let Some(ref c) = cond_clean {
+            let cond_i_str = format_expr_for_spec(&subst_expr(c, &loop_var, &xs_i));
+            vec![
+                format!(
+                    "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {k_i_str} in result"
+                ),
+                format!(
+                    "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
+                ),
+            ]
+        } else {
+            vec![
+                format!("forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {k_i_str} in result"),
+                format!(
+                    "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
+                ),
+            ]
+        };
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: ret_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures,
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            ret_ty,
+        ))
+    }
+
+    pub(super) fn lower_set_comp_from_gen(
+        &mut self,
+        module: &str,
+        gen_expr: &py::ExprGenerator,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if gen_expr.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator set comprehensions are not supported"
+            )));
+        }
+        let comp = &gen_expr.generators[0];
+        let (iter_expr, iter_ty, dafny_var, cond, elt_expr, elt_ty) =
+            self.lower_generator_clauses(module, comp, &gen_expr.elt, env, false, line)?;
+        if !matches!(iter_ty, Type::Seq(_) | Type::Set(_)) {
+            return Err(VerifyError::new(format!(
+                "line {line}: set comprehension iterable must be a sequence or set, got `{}`",
+                iter_ty.dafny_name()
+            )));
+        }
+        Ok((
+            Expr::SetComp {
+                var: dafny_var,
+                iter: Box::new(iter_expr),
+                cond: cond.map(Box::new),
+                elt: Box::new(elt_expr),
+            },
+            Type::Set(Box::new(elt_ty)),
+        ))
+    }
+
+    pub(super) fn lower_flatten_seq_comp(
+        &mut self,
+        module: &str,
+        outer: &py::Comprehension,
+        inner: &py::Comprehension,
+        elt_ast: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let py::Expr::Name(outer_target) = &outer.target else {
+            return Err(VerifyError::new(format!(
+                "line {line}: outer generator target must be a simple variable"
+            )));
+        };
+        let (outer_iter_raw, outer_ty_raw) = self.lower_expr(module, &outer.iter, env, None)?;
+        let (outer_iter, outer_ty) =
+            self.coerce_tuple_to_seq_if_unifiable(outer_iter_raw, outer_ty_raw, line)?;
+        let Type::Seq(outer_elem_ty) = outer_ty else {
+            return Err(VerifyError::new(format!(
+                "line {line}: flattening comprehension requires a sequence outer iterable"
+            )));
+        };
+        let outer_py = outer_target.id.as_str().to_string();
+        let outer_dafny = sanitize_ident(&outer_py);
+        let mut outer_env = env.clone();
+        outer_env.insert(outer_py, outer_dafny.clone(), (*outer_elem_ty).clone());
+
+        let mut outer_cond: Option<Expr> = None;
+        for if_clause in &outer.ifs {
+            let c = self.lower_as_bool(module, if_clause, &outer_env)?;
+            outer_env = outer_env.with_narrowed(&extract_positive_some(if_clause));
+            outer_cond = Some(match outer_cond {
+                Some(prev) => Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(c),
+                },
+                None => c,
+            });
+        }
+
+        // Lower inner comprehension into an expression over `outer_dafny`.
+        let (inner_seq_expr, inner_seq_ty) =
+            self.lower_seq_comp(module, inner, elt_ast, &outer_env, line)?;
+        let Type::Seq(res_elem_ty) = inner_seq_ty else {
+            unreachable!()
+        };
+
+        let mut capture_exprs: Vec<&Expr> = vec![&inner_seq_expr];
+        if let Some(ref oc) = outer_cond {
+            capture_exprs.push(oc);
+        }
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&capture_exprs, &outer_dafny, env);
+        let inner_clean = rewrite_captures(&inner_seq_expr, &narrowed_vars, self_param.as_deref());
+        let cond_clean = outer_cond
+            .as_ref()
+            .map(|c| rewrite_captures(c, &narrowed_vars, self_param.as_deref()));
+
+        let helper_name = self.alloc_helper_name("flatten");
+        let xs_name = pick_non_colliding_name("xs", &cap_params, &outer_dafny);
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name.clone(),
+            ty: Type::Seq(outer_elem_ty),
+            default: None,
+        }];
+        params.extend(cap_params);
+        let ret_ty = Type::Seq(res_elem_ty);
+
+        let xs_var = Expr::Var(xs_name);
+        let tail_slice = Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: Some(Box::new(Expr::IntLit(1))),
+            end: None,
+        };
+        let mut rec_args = vec![tail_slice];
+        for p in &params[1..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+        let rec_call = Expr::Call {
+            callee: helper_name.clone(),
+            args: rec_args,
+        };
+        let head_chunk = match cond_clean {
+            Some(c) => Expr::If {
+                cond: Box::new(c),
+                then_br: Box::new(inner_clean),
+                else_br: Box::new(Expr::SeqLit(Vec::new())),
+            },
+            None => inner_clean,
+        };
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                right: Box::new(Expr::IntLit(0)),
+            }),
+            then_br: Box::new(Expr::SeqLit(Vec::new())),
+            else_br: Box::new(Expr::Let {
+                var: outer_dafny,
+                val: Box::new(Expr::Index {
+                    target: Box::new(xs_var),
+                    index: Box::new(Expr::IntLit(0)),
+                }),
+                body: Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(head_chunk),
+                    right: Box::new(rec_call),
+                }),
+            }),
+        };
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: ret_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures: Vec::new(),
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![outer_iter];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            ret_ty,
+        ))
+    }
+
+    pub(super) fn lower_generator_clauses(
+        &mut self,
+        module: &str,
+        comp: &py::Comprehension,
+        elt_ast: &py::Expr,
+        env: &LocalEnv,
+        elt_as_bool: bool,
+        line: usize,
+    ) -> Result<LoweredGeneratorClauses, VerifyError> {
+        let (raw_iter, raw_ty) = self.lower_expr(module, &comp.iter, env, None)?;
+        let (iter_expr, iter_ty) = self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, line)?;
+        let elem_ty = match &iter_ty {
+            Type::Seq(inner) | Type::Set(inner) => (**inner).clone(),
+            other => {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    format!(
+                        "comprehension iterable must be a sequence or set, got `{}`",
+                        other.dafny_name()
+                    ),
+                ));
+            }
+        };
+
+        let mut inner_env = env.clone();
+        let (dafny_var, tuple_bindings): (String, Vec<(String, usize)>) = match &comp.target {
+            py::Expr::Name(target_name) => {
+                let py_var = target_name.id.as_str().to_string();
+                let dv = sanitize_ident(&py_var);
+                inner_env.insert(py_var, dv.clone(), elem_ty);
+                (dv, Vec::new())
+            }
+            py::Expr::Tuple(t) => {
+                let Type::Tuple(elem_tys) = &elem_ty else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "tuple unpacking in comprehension requires iterable of tuples, got `{}`",
+                            elem_ty.dafny_name()
+                        ),
+                    ));
+                };
+                if elem_tys.len() != t.elts.len() {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "comprehension tuple unpacking arity mismatch: {} targets for {}-tuple",
+                            t.elts.len(),
+                            elem_tys.len()
+                        ),
+                    ));
+                }
+                let pair_var = self.fresh_local_name(env, "item");
+                let mut bindings = Vec::with_capacity(t.elts.len());
+                for (k, elt) in t.elts.iter().enumerate() {
+                    let py::Expr::Name(n) = elt else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "nested tuple unpacking in comprehension target is not supported",
+                        ));
+                    };
+                    let py_n = n.id.as_str();
+                    if py_n != "_" {
+                        let dn = sanitize_ident(py_n);
+                        inner_env.insert(py_n.to_string(), dn.clone(), elem_tys[k].clone());
+                        bindings.push((dn, k));
+                    }
+                }
+                (pair_var, bindings)
+            }
+            _ => {
+                return Err(self.err_node(
+                    module,
+                    comp.target.range(),
+                    "generator target must be a variable name or tuple of names",
+                ));
+            }
+        };
+
+        let mut cond: Option<Expr> = None;
+        for if_clause in &comp.ifs {
+            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+            let prev_env = inner_env.clone();
+            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+            self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
+            cond = Some(match cond {
+                Some(prev) => Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(c),
+                },
+                None => c,
+            });
+        }
+
+        let (mut elt_expr, elt_ty) = if elt_as_bool {
+            (self.lower_as_bool(module, elt_ast, &inner_env)?, Type::Bool)
+        } else {
+            self.lower_expr(module, elt_ast, &inner_env, None)?
+        };
+
+        for (dn, k) in &tuple_bindings {
+            let proj = Expr::TupleIndex {
+                target: Box::new(Expr::Var(dafny_var.clone())),
+                index: *k,
+            };
+            if let Some(c) = cond.take() {
+                cond = Some(subst_expr(&c, dn, &proj));
+            }
+            elt_expr = subst_expr(&elt_expr, dn, &proj);
+        }
+
+        Ok((iter_expr, iter_ty, dafny_var, cond, elt_expr, elt_ty))
+    }
+
+    /// Collect captured parameters & call-site arguments for a generated helper function.
+    pub(super) fn collect_helper_captures(
+        &self,
+        exprs: &[&Expr],
+        bound_var: &str,
+        env: &LocalEnv,
+    ) -> (Vec<Param>, Vec<Expr>, HashSet<String>, Option<String>) {
+        let mut bound = HashSet::new();
+        bound.insert(bound_var.to_string());
+        for cname in self.const_types.keys() {
+            bound.insert(cname.clone());
+        }
+
+        let mut free = Vec::new();
+        let mut uses_this = false;
+        for e in exprs {
+            collect_free_vars(e, &bound, &mut free, &mut uses_this);
+        }
+
+        let mut params = Vec::new();
+        let mut call_args = Vec::new();
+        let mut narrowed_vars = HashSet::new();
+
+        let self_param_name = if uses_this && let Some(ref self_ty) = env.current_self {
+            let sv = "self_val".to_string();
+            params.push(Param {
+                name: sv.clone(),
+                py_name: "self".to_string(),
+                ty: self_ty.clone(),
+                default: None,
+            });
+            call_args.push(Expr::This);
+            Some(sv)
+        } else {
+            None
+        };
+
+        for dafny_v in free {
+            if let Some((py_name, (_, ty))) = env.vars.iter().find(|(_, (d, _))| d == &dafny_v) {
+                if env.narrowed_some.contains(py_name)
+                    && let Type::Option(inner) = ty
+                {
+                    narrowed_vars.insert(dafny_v.clone());
+                    params.push(Param {
+                        name: dafny_v.clone(),
+                        py_name: py_name.clone(),
+                        ty: (**inner).clone(),
+                        default: None,
+                    });
+                    call_args.push(Expr::OptionValue(Box::new(Expr::Var(dafny_v))));
+                } else {
+                    params.push(Param {
+                        name: dafny_v.clone(),
+                        py_name: py_name.clone(),
+                        ty: ty.clone(),
+                        default: None,
+                    });
+                    call_args.push(Expr::Var(dafny_v));
+                }
+            }
+        }
+
+        (params, call_args, narrowed_vars, self_param_name)
+    }
+
+    pub(super) fn alloc_helper_name(&mut self, prefix: &str) -> String {
+        let idx = self.helper_counter;
+        self.helper_counter += 1;
+        let base = format!("{prefix}_{}_{idx}", self.current_fn_name);
+        if self.used_helper_names.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 1;
+        loop {
+            let cand = format!("{base}_{n}");
+            if self.used_helper_names.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    pub(super) fn fresh_index_name_avoiding(
+        &self,
+        env: &LocalEnv,
+        used_binders: &HashSet<String>,
+    ) -> String {
+        let mut cand = self.fresh_index_name(env);
+        let mut n = 1usize;
+        while used_binders.contains(&cand) || env.has_dafny_name(&cand) {
+            cand = format!("i_{n}");
+            n += 1;
+        }
+        cand
+    }
+
+    pub(super) fn lower_seq_comp(
+        &mut self,
+        module: &str,
+        comp: &py::Comprehension,
+        elt_ast: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        // Direct `zip(a, b, ...)` comprehension lowering without intermediate tuple `iter_seq`:
+        // emits `seq(MinInt(|a|, |b|), i requires 0 <= i < MinInt(|a|, |b|) => body[x := a[i], y := b[i]])`.
+        if comp.ifs.is_empty()
+            && let py::Expr::Call(zip_call) = &comp.iter
+            && let py::Expr::Name(fn_n) = zip_call.func.as_ref()
+            && fn_n.id.as_str() == "zip"
+            && !env.vars.contains_key("zip")
+            && zip_call.arguments.args.len() >= 2
+            && zip_call
+                .arguments
+                .keywords
+                .iter()
+                .all(|k| k.arg.as_deref() == Some("strict"))
+            && let py::Expr::Tuple(target_tup) = &comp.target
+            && target_tup.elts.len() == zip_call.arguments.args.len()
+            && target_tup
+                .elts
+                .iter()
+                .all(|e| matches!(e, py::Expr::Name(_)))
+        {
+            let mut seq_exprs = Vec::with_capacity(zip_call.arguments.args.len());
+            let mut elem_tys = Vec::with_capacity(zip_call.arguments.args.len());
+            let mut let_bindings: Vec<(String, Expr)> = Vec::new();
+            let mut temp_env = env.clone();
+            for (k, arg) in zip_call.arguments.args.iter().enumerate() {
+                let (raw_e, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                let (iter_e, iter_ty) =
+                    self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
+                let Type::Seq(elem_ty) = iter_ty else {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "`zip(...)` argument {} must be a sequence, got `{}`",
+                            k + 1,
+                            iter_ty.dafny_name()
+                        ),
+                    ));
+                };
+                let bound_e = if is_cheap_scrutinee(&iter_e) {
+                    iter_e
+                } else {
+                    let tmp = self.fresh_local_name(&temp_env, &format!("zip_seq_{k}"));
+                    temp_env.insert(tmp.clone(), tmp.clone(), Type::Seq(elem_ty.clone()));
+                    let_bindings.push((tmp.clone(), iter_e));
+                    Expr::Var(tmp)
+                };
+                seq_exprs.push(bound_e);
+                elem_tys.push(*elem_ty);
+            }
+            let mut inner_env = temp_env.clone();
+            let mut target_vars: Vec<(String, usize)> = Vec::with_capacity(target_tup.elts.len());
+            for (k, elt) in target_tup.elts.iter().enumerate() {
+                let py::Expr::Name(n) = elt else {
+                    unreachable!()
+                };
+                let py_n = n.id.as_str();
+                if py_n != "_" {
+                    let dn = sanitize_ident(py_n);
+                    inner_env.insert(py_n.to_string(), dn.clone(), elem_tys[k].clone());
+                    target_vars.push((dn, k));
+                }
+            }
+            let (mut elt_expr, elt_ty) = self.lower_expr(module, elt_ast, &inner_env, None)?;
+            let mut used_binders = HashSet::new();
+            collect_binder_names(&elt_expr, &mut used_binders);
+            let idx_var = self.fresh_index_name_avoiding(&inner_env, &used_binders);
+            for (dn, k) in &target_vars {
+                let elem_at_i = Expr::Index {
+                    target: Box::new(seq_exprs[*k].clone()),
+                    index: Box::new(Expr::Var(idx_var.clone())),
+                };
+                elt_expr = subst_expr(&elt_expr, dn, &elem_at_i);
+            }
+            let mut len_expr = Expr::Len(Box::new(seq_exprs[0].clone()));
+            for s in &seq_exprs[1..] {
+                len_expr =
+                    Expr::MinInt(Box::new(len_expr), Box::new(Expr::Len(Box::new(s.clone()))));
+            }
+            let mut res = Expr::SeqMap {
+                idx_var,
+                len: Box::new(len_expr),
+                body: Box::new(elt_expr),
+            };
+            for (var, val) in let_bindings.into_iter().rev() {
+                res = Expr::Let {
+                    var,
+                    val: Box::new(val),
+                    body: Box::new(res),
+                };
+            }
+            return Ok((res, Type::Seq(Box::new(elt_ty))));
+        }
+
+        let (iter_expr, iter_ty, loop_var, cond, elt_expr, elt_ty) =
+            self.lower_generator_clauses(module, comp, elt_ast, env, false, line)?;
+        let Type::Seq(elem_ty) = iter_ty else {
+            return Err(VerifyError::new(format!(
+                "line {line}: tuple/list comprehension requires a sequence iterable"
+            )));
+        };
+
+        // Pure map without `if` filter -> idiomatic Dafny `seq(|xs|, i requires 0 <= i < |xs| => ...)`.
+        if cond.is_none() {
+            let mut used_binders = HashSet::new();
+            collect_binder_names(&elt_expr, &mut used_binders);
+            let idx_var = self.fresh_index_name_avoiding(env, &used_binders);
+            if is_cheap_scrutinee(&iter_expr) {
+                let elem_at_i = Expr::Index {
+                    target: Box::new(iter_expr.clone()),
+                    index: Box::new(Expr::Var(idx_var.clone())),
+                };
+                let body = subst_expr(&elt_expr, &loop_var, &elem_at_i);
+                return Ok((
+                    Expr::SeqMap {
+                        idx_var,
+                        len: Box::new(Expr::Len(Box::new(iter_expr))),
+                        body: Box::new(body),
+                    },
+                    Type::Seq(Box::new(elt_ty)),
+                ));
+            } else {
+                let seq_tmp = self.fresh_local_name(env, "iter_seq");
+                let elem_at_i = Expr::Index {
+                    target: Box::new(Expr::Var(seq_tmp.clone())),
+                    index: Box::new(Expr::Var(idx_var.clone())),
+                };
+                let body = subst_expr(&elt_expr, &loop_var, &elem_at_i);
+                return Ok((
+                    Expr::Let {
+                        var: seq_tmp.clone(),
+                        val: Box::new(iter_expr),
+                        body: Box::new(Expr::SeqMap {
+                            idx_var,
+                            len: Box::new(Expr::Len(Box::new(Expr::Var(seq_tmp)))),
+                            body: Box::new(body),
+                        }),
+                    },
+                    Type::Seq(Box::new(elt_ty)),
+                ));
+            }
+        }
+
+        // Filtered comprehension -> pure recursive helper `function` with built-in ensures.
+        let cond_expr = cond.unwrap();
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&[&cond_expr, &elt_expr], &loop_var, env);
+        let cond_clean = rewrite_captures(&cond_expr, &narrowed_vars, self_param.as_deref());
+        let elt_clean = rewrite_captures(&elt_expr, &narrowed_vars, self_param.as_deref());
+
+        let mut used_binders = HashSet::new();
+        collect_binder_names(&cond_clean, &mut used_binders);
+        collect_binder_names(&elt_clean, &mut used_binders);
+
+        let helper_name = self.alloc_helper_name("filter");
+        let xs_name = pick_non_colliding_name_avoiding("xs", &cap_params, &loop_var, &used_binders);
+        let prev_name =
+            pick_non_colliding_name_avoiding("prev", &cap_params, &loop_var, &used_binders);
+        let i_name = pick_non_colliding_name_avoiding("i", &cap_params, &loop_var, &used_binders);
+        used_binders.insert(i_name.clone());
+        let k_name = pick_non_colliding_name_avoiding("k", &cap_params, &loop_var, &used_binders);
+
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name.clone(),
+            ty: Type::Seq(elem_ty.clone()),
+            default: None,
+        }];
+        params.extend(cap_params);
+
+        let ret_ty = Type::Seq(Box::new(elt_ty));
+
+        let xs_var = Expr::Var(xs_name.clone());
+        let last_idx = Expr::BinOp {
+            op: BinOp::Sub,
+            left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+            right: Box::new(Expr::IntLit(1)),
+        };
+        let prefix_slice = Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: None,
+            end: Some(Box::new(last_idx.clone())),
+        };
+        let mut rec_args = vec![prefix_slice];
+        for p in &params[1..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                right: Box::new(Expr::IntLit(0)),
+            }),
+            then_br: Box::new(Expr::SeqLit(Vec::new())),
+            else_br: Box::new(Expr::Let {
+                var: prev_name.clone(),
+                val: Box::new(Expr::Call {
+                    callee: helper_name.clone(),
+                    args: rec_args,
+                }),
+                body: Box::new(Expr::Let {
+                    var: loop_var.clone(),
+                    val: Box::new(Expr::Index {
+                        target: Box::new(xs_var.clone()),
+                        index: Box::new(last_idx),
+                    }),
+                    body: Box::new(Expr::If {
+                        cond: Box::new(cond_clean.clone()),
+                        then_br: Box::new(Expr::BinOp {
+                            op: BinOp::Add,
+                            left: Box::new(Expr::Var(prev_name.clone())),
+                            right: Box::new(Expr::SeqLit(vec![elt_clean.clone()])),
+                        }),
+                        else_br: Box::new(Expr::Var(prev_name)),
+                    }),
+                }),
+            }),
+        };
+
+        // Build clean, fast, warning-free built-in `ensures` clauses.
+        let xs_i = Expr::Index {
+            target: Box::new(xs_var),
+            index: Box::new(Expr::Var(i_name.clone())),
+        };
+        let cond_i_str = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_i));
+        let elt_i_str = format_expr_for_spec(&subst_expr(&elt_clean, &loop_var, &xs_i));
+        let ensures = vec![
+            format!("|result| <= |{xs_name}|"),
+            format!(
+                "|result| == 0 <==> (forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> !({cond_i_str}))"
+            ),
+            format!(
+                "forall {k_name} :: 0 <= {k_name} < |result| ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {elt_i_str} == result[{k_name}]"
+            ),
+            format!(
+                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {elt_i_str} in result"
+            ),
+        ];
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: ret_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures,
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            ret_ty,
+        ))
+    }
+
+    pub(super) fn lower_next_call(
+        &mut self,
+        module: &str,
+        gen_expr: &py::ExprGenerator,
+        default_ast: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if gen_expr.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator `next(...)` is not supported"
+            )));
+        }
+        let comp = &gen_expr.generators[0];
+        let (iter_expr, iter_ty, loop_var, cond, elt_expr, elt_ty) =
+            self.lower_generator_clauses(module, comp, &gen_expr.elt, env, false, line)?;
+        let Type::Seq(elem_ty) = iter_ty else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `next(...)` requires a sequence iterable"
+            )));
+        };
+
+        let (def_expr, def_ty) = self.lower_expr(module, default_ast, env, None)?;
+        let is_none_default = def_ty == Type::NoneOnly;
+        let ret_ty = if is_none_default {
+            match &elt_ty {
+                Type::Option(_) => elt_ty.clone(),
+                other => Type::Option(Box::new(other.clone())),
+            }
+        } else {
+            elt_ty.clone()
+        };
+        let def_coerced = self.coerce_expr(def_expr, &def_ty, &ret_ty, line)?;
+        let elt_coerced = self.coerce_expr(elt_expr.clone(), &elt_ty, &ret_ty, line)?;
+
+        let cond_expr = cond.unwrap_or(Expr::BoolLit(true));
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&[&cond_expr, &elt_coerced, &def_coerced], &loop_var, env);
+        let cond_clean = rewrite_captures(&cond_expr, &narrowed_vars, self_param.as_deref());
+        let elt_clean = rewrite_captures(&elt_coerced, &narrowed_vars, self_param.as_deref());
+        let raw_elt_clean = rewrite_captures(&elt_expr, &narrowed_vars, self_param.as_deref());
+        let def_clean = rewrite_captures(&def_coerced, &narrowed_vars, self_param.as_deref());
+
+        let mut used_binders = HashSet::new();
+        collect_binder_names(&cond_clean, &mut used_binders);
+        collect_binder_names(&elt_clean, &mut used_binders);
+        collect_binder_names(&raw_elt_clean, &mut used_binders);
+        collect_binder_names(&def_clean, &mut used_binders);
+
+        let helper_name = self.alloc_helper_name("find_first");
+        let xs_name = pick_non_colliding_name_avoiding("xs", &cap_params, &loop_var, &used_binders);
+        let idx_name =
+            pick_non_colliding_name_avoiding("idx", &cap_params, &loop_var, &used_binders);
+        let i_name = pick_non_colliding_name_avoiding("i", &cap_params, &loop_var, &used_binders);
+        used_binders.insert(i_name.clone());
+        let j_name = pick_non_colliding_name_avoiding("j", &cap_params, &loop_var, &used_binders);
+
+        let mut params = vec![
+            Param {
+                name: xs_name.clone(),
+                py_name: xs_name.clone(),
+                ty: Type::Seq(elem_ty),
+                default: None,
+            },
+            Param {
+                name: idx_name.clone(),
+                py_name: idx_name.clone(),
+                ty: Type::Int,
+                default: None,
+            },
+        ];
+        params.extend(cap_params);
+
+        let xs_var = Expr::Var(xs_name.clone());
+        let idx_var = Expr::Var(idx_name.clone());
+        let elem_at_idx = Expr::Index {
+            target: Box::new(xs_var.clone()),
+            index: Box::new(idx_var.clone()),
+        };
+
+        let mut rec_args = vec![
+            xs_var.clone(),
+            Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(idx_var.clone()),
+                right: Box::new(Expr::IntLit(1)),
+            },
+        ];
+        for p in &params[2..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(idx_var),
+                right: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+            }),
+            then_br: Box::new(def_clean),
+            else_br: Box::new(Expr::Let {
+                var: loop_var.clone(),
+                val: Box::new(elem_at_idx),
+                body: Box::new(Expr::If {
+                    cond: Box::new(cond_clean.clone()),
+                    then_br: Box::new(elt_clean),
+                    else_br: Box::new(Expr::Call {
+                        callee: helper_name.clone(),
+                        args: rec_args,
+                    }),
+                }),
+            }),
+        };
+
+        let requires = vec![format!("0 <= {idx_name} <= |{xs_name}|")];
+        let decreases = vec![format!("|{xs_name}| - {idx_name}")];
+        let mut ensures = Vec::new();
+        if is_none_default && !matches!(elt_ty, Type::Option(_)) {
+            let xs_i = Expr::Index {
+                target: Box::new(xs_var.clone()),
+                index: Box::new(Expr::Var(i_name.clone())),
+            };
+            let xs_j = Expr::Index {
+                target: Box::new(xs_var),
+                index: Box::new(Expr::Var(j_name.clone())),
+            };
+            let cond_i = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_i));
+            let cond_j = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_j));
+            let elt_i = format_expr_for_spec(&subst_expr(&raw_elt_clean, &loop_var, &xs_i));
+            ensures.push(format!(
+                "result.Some? <==> (exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && ({cond_i}))"
+            ));
+            ensures.push(format!(
+                "result.Some? ==> exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && {elt_i} == result.value && ({cond_i}) && (forall {j_name} :: {idx_name} <= {j_name} < {i_name} ==> !({cond_j}))"
+            ));
+        }
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: ret_ty.clone(),
+            requires,
+            requires_locs: Vec::new(),
+            ensures,
+            ensures_locs: Vec::new(),
+            decreases,
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr, Expr::IntLit(0)];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            ret_ty,
+        ))
+    }
+
+    pub(super) fn lower_sum_call(
+        &mut self,
+        module: &str,
+        arg: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let py::Expr::Generator(gen_expr) = arg else {
+            // Also support `sum(seq_of_int)` / `sum(seq_of_real)` directly.
+            let (seq_expr, seq_ty) = self.lower_expr(module, arg, env, None)?;
+            let Type::Seq(elem_ty) = seq_ty else {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `sum(...)` expects a generator or sequence"
+                )));
+            };
+            let zero = match elem_ty.as_ref() {
+                Type::Int => Expr::IntLit(0),
+                Type::Real => Expr::RealLit("0.0".into()),
+                other => {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: `sum(...)` requires numeric elements, got `{}`",
+                        other.dafny_name()
+                    )));
+                }
+            };
+            let key = ((*elem_ty).clone(), String::new());
+            let helper_name = if let Some(existing) = self.sum_field_helpers.get(&key) {
+                existing.clone()
+            } else {
+                let name = if *elem_ty == Type::Int {
+                    "sum_int".to_string()
+                } else {
+                    "sum_real".to_string()
+                };
+                self.used_helper_names.insert(name.clone());
+                self.sum_field_helpers.insert(key, name.clone());
+                let xs_var = Expr::Var("xs".into());
+                let last_idx = Expr::BinOp {
+                    op: BinOp::Sub,
+                    left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                    right: Box::new(Expr::IntLit(1)),
+                };
+                let body = Expr::If {
+                    cond: Box::new(Expr::BinOp {
+                        op: BinOp::Eq,
+                        left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                        right: Box::new(Expr::IntLit(0)),
+                    }),
+                    then_br: Box::new(zero),
+                    else_br: Box::new(Expr::BinOp {
+                        op: BinOp::Add,
+                        left: Box::new(Expr::Call {
+                            callee: name.clone(),
+                            args: vec![Expr::Slice {
+                                target: Box::new(xs_var.clone()),
+                                start: None,
+                                end: Some(Box::new(last_idx.clone())),
+                            }],
+                        }),
+                        right: Box::new(Expr::Index {
+                            target: Box::new(xs_var),
+                            index: Box::new(last_idx),
+                        }),
+                    }),
+                };
+                self.helper_functions.push(FunctionDecl {
+                    name: name.clone(),
+                    params: vec![Param {
+                        name: "xs".into(),
+                        py_name: "xs".into(),
+                        ty: Type::Seq(elem_ty.clone()),
+                        default: None,
+                    }],
+                    ret_ty: (*elem_ty).clone(),
+                    requires: Vec::new(),
+                    requires_locs: Vec::new(),
+                    ensures: Vec::new(),
+                    ensures_locs: Vec::new(),
+                    decreases: Vec::new(),
+                    decreases_locs: Vec::new(),
+                    assume_pure: false,
+                    is_method: false,
+                    is_static: false,
+                    body: Some(FnBody::Expr(body)),
+                    loc: Some(self.loc_at(module, line)),
+                });
+                name
+            };
+            return Ok((
+                Expr::Call {
+                    callee: helper_name,
+                    args: vec![seq_expr],
+                },
+                *elem_ty,
+            ));
+        };
+
+        if gen_expr.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator `sum(...)` is not supported"
+            )));
+        }
+        let comp = &gen_expr.generators[0];
+        let (iter_expr, iter_ty, loop_var, cond, elt_expr, elt_ty) =
+            self.lower_generator_clauses(module, comp, &gen_expr.elt, env, false, line)?;
+        let Type::Seq(elem_ty) = iter_ty else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `sum(...)` generator requires a sequence iterable"
+            )));
+        };
+        let zero = match elt_ty {
+            Type::Int => Expr::IntLit(0),
+            Type::Real => Expr::RealLit("0.0".into()),
+            ref other => {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `sum(...)` requires numeric elements, got `{}`",
+                    other.dafny_name()
+                )));
+            }
+        };
+
+        let mut check_exprs = vec![&elt_expr];
+        if let Some(ref c) = cond {
+            check_exprs.push(c);
+        }
+        let (cap_params, cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&check_exprs, &loop_var, env);
+
+        // Deduplicate simple field sums like `sum(q.pending for q in queues)` -> `sum_pending(queues)`.
+        if cond.is_none()
+            && cap_params.is_empty()
+            && let Expr::FieldAccess { target, field } = &elt_expr
+            && matches!(target.as_ref(), Expr::Var(v) if v == &loop_var)
+        {
+            let key = ((*elem_ty).clone(), field.clone());
+            let helper_name = if let Some(existing) = self.sum_field_helpers.get(&key) {
+                existing.clone()
+            } else {
+                let simple_name = format!("sum_{field}");
+                let name = if self.used_helper_names.insert(simple_name.clone()) {
+                    simple_name
+                } else {
+                    let qual = format!("sum_{}_{field}", elem_ty.union_member_name());
+                    self.used_helper_names.insert(qual.clone());
+                    qual
+                };
+                self.sum_field_helpers.insert(key, name.clone());
+                let xs_var = Expr::Var("xs".into());
+                let last_idx = Expr::BinOp {
+                    op: BinOp::Sub,
+                    left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                    right: Box::new(Expr::IntLit(1)),
+                };
+                let body = Expr::If {
+                    cond: Box::new(Expr::BinOp {
+                        op: BinOp::Eq,
+                        left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                        right: Box::new(Expr::IntLit(0)),
+                    }),
+                    then_br: Box::new(zero),
+                    else_br: Box::new(Expr::BinOp {
+                        op: BinOp::Add,
+                        left: Box::new(Expr::Call {
+                            callee: name.clone(),
+                            args: vec![Expr::Slice {
+                                target: Box::new(xs_var.clone()),
+                                start: None,
+                                end: Some(Box::new(last_idx.clone())),
+                            }],
+                        }),
+                        right: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Index {
+                                target: Box::new(xs_var),
+                                index: Box::new(last_idx),
+                            }),
+                            field: field.clone(),
+                        }),
+                    }),
+                };
+                self.helper_functions.push(FunctionDecl {
+                    name: name.clone(),
+                    params: vec![Param {
+                        name: "xs".into(),
+                        py_name: "xs".into(),
+                        ty: Type::Seq(elem_ty),
+                        default: None,
+                    }],
+                    ret_ty: elt_ty.clone(),
+                    requires: Vec::new(),
+                    requires_locs: Vec::new(),
+                    ensures: Vec::new(),
+                    ensures_locs: Vec::new(),
+                    decreases: Vec::new(),
+                    decreases_locs: Vec::new(),
+                    assume_pure: false,
+                    is_method: false,
+                    is_static: false,
+                    body: Some(FnBody::Expr(body)),
+                    loc: Some(self.loc_at(module, line)),
+                });
+                name
+            };
+            return Ok((
+                Expr::Call {
+                    callee: helper_name,
+                    args: vec![iter_expr],
+                },
+                elt_ty,
+            ));
+        }
+
+        // General generator sum with filter or captures
+        let elt_clean = rewrite_captures(&elt_expr, &narrowed_vars, self_param.as_deref());
+        let cond_clean = cond
+            .as_ref()
+            .map(|c| rewrite_captures(c, &narrowed_vars, self_param.as_deref()));
+
+        let helper_name = self.alloc_helper_name("sum");
+        let xs_name = pick_non_colliding_name("xs", &cap_params, &loop_var);
+        let prev_name = pick_non_colliding_name("prev", &cap_params, &loop_var);
+        let mut params = vec![Param {
+            name: xs_name.clone(),
+            py_name: xs_name.clone(),
+            ty: Type::Seq(elem_ty),
+            default: None,
+        }];
+        params.extend(cap_params);
+
+        let xs_var = Expr::Var(xs_name);
+        let last_idx = Expr::BinOp {
+            op: BinOp::Sub,
+            left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+            right: Box::new(Expr::IntLit(1)),
+        };
+        let mut rec_args = vec![Expr::Slice {
+            target: Box::new(xs_var.clone()),
+            start: None,
+            end: Some(Box::new(last_idx.clone())),
+        }];
+        for p in &params[1..] {
+            rec_args.push(Expr::Var(p.name.clone()));
+        }
+
+        let step = if let Some(c) = cond_clean {
+            Expr::If {
+                cond: Box::new(c),
+                then_br: Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(prev_name.clone())),
+                    right: Box::new(elt_clean),
+                }),
+                else_br: Box::new(Expr::Var(prev_name.clone())),
+            }
+        } else {
+            Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var(prev_name.clone())),
+                right: Box::new(elt_clean),
+            }
+        };
+
+        let body = Expr::If {
+            cond: Box::new(Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
+                right: Box::new(Expr::IntLit(0)),
+            }),
+            then_br: Box::new(zero),
+            else_br: Box::new(Expr::Let {
+                var: prev_name,
+                val: Box::new(Expr::Call {
+                    callee: helper_name.clone(),
+                    args: rec_args,
+                }),
+                body: Box::new(Expr::Let {
+                    var: loop_var,
+                    val: Box::new(Expr::Index {
+                        target: Box::new(xs_var),
+                        index: Box::new(last_idx),
+                    }),
+                    body: Box::new(step),
+                }),
+            }),
+        };
+
+        self.helper_functions.push(FunctionDecl {
+            name: helper_name.clone(),
+            params,
+            ret_ty: elt_ty.clone(),
+            requires: Vec::new(),
+            requires_locs: Vec::new(),
+            ensures: Vec::new(),
+            ensures_locs: Vec::new(),
+            decreases: Vec::new(),
+            decreases_locs: Vec::new(),
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+
+        let mut call_args = vec![iter_expr];
+        call_args.extend(cap_args);
+        Ok((
+            Expr::Call {
+                callee: helper_name,
+                args: call_args,
+            },
+            elt_ty,
+        ))
+    }
+
+    pub(super) fn lower_any_all_call(
+        &mut self,
+        module: &str,
+        gen_expr: &py::ExprGenerator,
+        is_any: bool,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if gen_expr.generators.len() != 1 {
+            return Err(VerifyError::new(format!(
+                "line {line}: multi-generator `any`/`all` is not supported"
+            )));
+        }
+        let comp = &gen_expr.generators[0];
+
+        // Direct quantifier lowering over `m.items()` / `m.values()`:
+        // emits `forall k :: k in m ==> pred(k, m[k])` / `exists k :: k in m && pred(k, m[k])`,
+        // avoiding Dafny triggerless quantifier warnings on intermediate set comprehensions.
+        if let py::Expr::Call(iter_call) = &comp.iter
+            && iter_call.arguments.args.is_empty()
+            && iter_call.arguments.keywords.is_empty()
+            && let py::Expr::Attribute(attr) = iter_call.func.as_ref()
+            && matches!(attr.attr.as_str(), "items" | "values")
+        {
+            let m_kind = attr.attr.as_str();
+            let (map_expr, map_ty) = self.lower_expr(module, &attr.value, env, None)?;
+            if let Type::Map(k_ty, v_ty) = map_ty {
+                let mut inner_env = env.clone();
+                let (k_dafny, v_dafny): (String, Option<String>) = if m_kind == "items" {
+                    let py::Expr::Tuple(t) = &comp.target else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "`any`/`all` over `.items()` requires a 2-tuple target `k, v`",
+                        ));
+                    };
+                    if t.elts.len() != 2 {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "`any`/`all` over `.items()` requires exactly 2 target variables",
+                        ));
+                    }
+                    let (py::Expr::Name(kn), py::Expr::Name(vn)) = (&t.elts[0], &t.elts[1]) else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "`any`/`all` over `.items()` targets must be simple variable names",
+                        ));
+                    };
+                    let k_py = kn.id.as_str();
+                    let v_py = vn.id.as_str();
+                    let kd = if k_py == "_" {
+                        self.fresh_local_name(env, "k")
+                    } else {
+                        let d = sanitize_ident(k_py);
+                        inner_env.insert(k_py.to_string(), d.clone(), (*k_ty).clone());
+                        d
+                    };
+                    let vd = if v_py == "_" {
+                        None
+                    } else {
+                        let d = sanitize_ident(v_py);
+                        inner_env.insert(v_py.to_string(), d.clone(), (*v_ty).clone());
+                        Some(d)
+                    };
+                    (kd, vd)
+                } else {
+                    let py::Expr::Name(vn) = &comp.target else {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            "`any`/`all` over `.values()` target must be a simple variable name",
+                        ));
+                    };
+                    let v_py = vn.id.as_str();
+                    let kd = self.fresh_local_name(env, "k");
+                    let vd = if v_py == "_" {
+                        None
+                    } else {
+                        let d = sanitize_ident(v_py);
+                        inner_env.insert(v_py.to_string(), d.clone(), (*v_ty).clone());
+                        Some(d)
+                    };
+                    (kd, vd)
+                };
+
+                let mut cond: Option<Expr> = None;
+                for if_clause in &comp.ifs {
+                    let c = self.lower_as_bool(module, if_clause, &inner_env)?;
+                    let prev_env = inner_env.clone();
+                    inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
+                    self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
+                    cond = Some(match cond {
+                        Some(prev) => Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(prev),
+                            right: Box::new(c),
+                        },
+                        None => c,
+                    });
+                }
+                let elt_expr = self.lower_as_bool(module, &gen_expr.elt, &inner_env)?;
+                let combined_body = match cond {
+                    Some(g) => Expr::BinOp {
+                        op: if is_any { BinOp::And } else { BinOp::Implies },
+                        left: Box::new(g),
+                        right: Box::new(elt_expr),
+                    },
+                    None => elt_expr,
+                };
+
+                let (map_bind, map_ref) = if is_cheap_scrutinee(&map_expr) {
+                    (None, map_expr)
+                } else {
+                    let m_tmp = self.fresh_local_name(env, "m");
+                    (Some((m_tmp.clone(), map_expr)), Expr::Var(m_tmp))
+                };
+
+                let mut used_binders = HashSet::new();
+                collect_binder_names(&combined_body, &mut used_binders);
+                collect_binder_names(&map_ref, &mut used_binders);
+                let var_name = if used_binders.contains(&k_dafny) {
+                    let mut cand = format!("{k_dafny}_1");
+                    let mut n = 2usize;
+                    while used_binders.contains(&cand) || env.has_dafny_name(&cand) {
+                        cand = format!("{k_dafny}_{n}");
+                        n += 1;
+                    }
+                    cand
+                } else {
+                    k_dafny.clone()
+                };
+                let mut final_body = combined_body;
+                if let Some(ref vd) = v_dafny {
+                    let val_lookup = Expr::Index {
+                        target: Box::new(map_ref.clone()),
+                        index: Box::new(Expr::Var(var_name.clone())),
+                    };
+                    final_body = subst_expr(&final_body, vd, &val_lookup);
+                }
+                if var_name != k_dafny {
+                    final_body = subst_expr(&final_body, &k_dafny, &Expr::Var(var_name.clone()));
+                }
+                let mut quant = if is_any {
+                    Expr::Exists {
+                        var: var_name,
+                        iter: Box::new(map_ref),
+                        is_seq: false,
+                        body: Box::new(final_body),
+                    }
+                } else {
+                    Expr::Forall {
+                        var: var_name,
+                        iter: Box::new(map_ref),
+                        is_seq: false,
+                        body: Box::new(final_body),
+                    }
+                };
+                if let Some((var, val)) = map_bind {
+                    quant = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(quant),
+                    };
+                }
+                return Ok((quant, Type::Bool));
+            }
+        }
+
+        let (iter_expr, iter_ty, loop_var, cond, elt_expr, _) =
+            self.lower_generator_clauses(module, comp, &gen_expr.elt, env, true, line)?;
+
+        let combined_body = match cond {
+            Some(g) => Expr::BinOp {
+                op: if is_any { BinOp::And } else { BinOp::Implies },
+                left: Box::new(g),
+                right: Box::new(elt_expr),
+            },
+            None => elt_expr,
+        };
+
+        match iter_ty {
+            Type::Seq(_) => {
+                let mut used_binders = HashSet::new();
+                collect_binder_names(&combined_body, &mut used_binders);
+                collect_binder_names(&iter_expr, &mut used_binders);
+                let idx_var = self.fresh_index_name_avoiding(env, &used_binders);
+                let elem_at_i = Expr::Index {
+                    target: Box::new(iter_expr.clone()),
+                    index: Box::new(Expr::Var(idx_var.clone())),
+                };
+                let body = subst_expr(&combined_body, &loop_var, &elem_at_i);
+                let quant = if is_any {
+                    Expr::Exists {
+                        var: idx_var,
+                        iter: Box::new(iter_expr),
+                        is_seq: true,
+                        body: Box::new(body),
+                    }
+                } else {
+                    Expr::Forall {
+                        var: idx_var,
+                        iter: Box::new(iter_expr),
+                        is_seq: true,
+                        body: Box::new(body),
+                    }
+                };
+                Ok((quant, Type::Bool))
+            }
+            Type::Set(_) => {
+                let mut used_binders = HashSet::new();
+                collect_binder_names(&combined_body, &mut used_binders);
+                let (var_name, final_body) = if used_binders.contains(&loop_var) {
+                    let mut cand = format!("{loop_var}_1");
+                    let mut n = 2usize;
+                    while used_binders.contains(&cand) || env.has_dafny_name(&cand) {
+                        cand = format!("{loop_var}_{n}");
+                        n += 1;
+                    }
+                    let renamed = subst_expr(&combined_body, &loop_var, &Expr::Var(cand.clone()));
+                    (cand, renamed)
+                } else {
+                    (loop_var, combined_body)
+                };
+                let quant = if is_any {
+                    Expr::Exists {
+                        var: var_name,
+                        iter: Box::new(iter_expr),
+                        is_seq: false,
+                        body: Box::new(final_body),
+                    }
+                } else {
+                    Expr::Forall {
+                        var: var_name,
+                        iter: Box::new(iter_expr),
+                        is_seq: false,
+                        body: Box::new(final_body),
+                    }
+                };
+                Ok((quant, Type::Bool))
+            }
+            other => Err(VerifyError::new(format!(
+                "line {line}: `any`/`all` requires a sequence or set, got `{}`",
+                other.dafny_name()
+            ))),
+        }
+    }
+}

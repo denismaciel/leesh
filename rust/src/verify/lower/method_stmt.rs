@@ -1,0 +1,2798 @@
+//! Imperative method statement lowering (`FnBody::Stmts`).
+
+use super::*;
+
+pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
+
+impl Lowerer {
+    // -------------------------------------------------------------------------
+    // Imperative method statement lowering (`FnBody::Stmts`)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_stmts(
+        &mut self,
+        module: &str,
+        stmts: &[&py::Stmt],
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        mut prev_line: usize,
+        block_end_line: usize,
+        in_loop: bool,
+    ) -> Result<Vec<Stmt>, VerifyError> {
+        let mut out = Vec::new();
+        let mut idx = 0;
+
+        while idx < stmts.len() {
+            let stmt = stmts[idx];
+            let rest = &stmts[idx + 1..];
+            let stmt_line = self
+                .loader
+                .get(module)
+                .line_index
+                .line_of(stmt.range().start().to_usize());
+            let stmt_end_line = self
+                .loader
+                .get(module)
+                .line_index
+                .line_of(stmt.range().end().to_usize());
+
+            // Emit any leading `#@ assert` between `prev_line` and `stmt_line`.
+            for sp in inline_specs {
+                if sp.kind == InlineSpecKind::Assert && sp.line > prev_line && sp.line < stmt_line {
+                    out.push(Stmt::Located(
+                        self.loc_at(module, sp.line),
+                        Box::new(Stmt::Assert(sp.text.clone())),
+                    ));
+                }
+            }
+
+            let stmt_loc = self.loc_at(module, stmt_line);
+            let start_len = out.len();
+
+            match stmt {
+                py::Stmt::Return(ret) => {
+                    if let Some(value) = ret.value.as_deref()
+                        && let Some((receiver, callee, args, call_ret_ty)) =
+                            self.try_lower_direct_method_call(module, value, env, stmt_line)?
+                    {
+                        if &call_ret_ty != ret_ty {
+                            let tmp = self.fresh_local_name(env, "res");
+                            out.push(Stmt::MethodCallAssign {
+                                var: tmp.clone(),
+                                declare: true,
+                                receiver: receiver.map(Box::new),
+                                callee,
+                                args,
+                            });
+                            let coerced =
+                                self.coerce_expr(Expr::Var(tmp), &call_ret_ty, ret_ty, stmt_line)?;
+                            out.push(Stmt::Return(coerced));
+                        } else {
+                            out.push(Stmt::ReturnMethodCall {
+                                receiver: receiver.map(Box::new),
+                                callee,
+                                args,
+                            });
+                        }
+                    } else {
+                        let expr = self.lower_return_value(
+                            module,
+                            ret.value.as_deref(),
+                            env,
+                            ret_ty,
+                            stmt_line,
+                        )?;
+                        out.push(Stmt::Return(expr));
+                    }
+                    wrap_stmts_located(&mut out, start_len, &stmt_loc);
+                    return Ok(out);
+                }
+                py::Stmt::Raise(raise_stmt) => {
+                    let err_expr =
+                        self.lower_raise_expr(module, raise_stmt, env, ret_ty, stmt_line)?;
+                    out.push(Stmt::Return(err_expr));
+                    wrap_stmts_located(&mut out, start_len, &stmt_loc);
+                    return Ok(out);
+                }
+                py::Stmt::Assign(assign) => {
+                    if assign.targets.len() != 1 {
+                        return Err(VerifyError::new(format!(
+                            "line {stmt_line}: chained assignments are not supported"
+                        )));
+                    }
+                    match &assign.targets[0] {
+                        py::Expr::Name(target_name) => {
+                            let target_py = target_name.id.as_str();
+                            if target_py == "_" {
+                                let _ = self.lower_expr(module, &assign.value, env, None)?;
+                            } else if let Some((receiver, callee, args, call_ret_ty)) = self
+                                .try_lower_direct_method_call(
+                                    module,
+                                    &assign.value,
+                                    env,
+                                    stmt_line,
+                                )?
+                            {
+                                let dafny_var = sanitize_ident(target_py);
+                                let declare = !env.declared_in_method.contains(target_py);
+                                env.insert_method_var(
+                                    target_py.to_string(),
+                                    dafny_var.clone(),
+                                    call_ret_ty,
+                                );
+                                out.push(Stmt::MethodCallAssign {
+                                    var: dafny_var,
+                                    declare,
+                                    receiver: receiver.map(Box::new),
+                                    callee,
+                                    args,
+                                });
+                            } else if self.try_lower_setdefault_assign(
+                                module,
+                                target_py,
+                                &assign.value,
+                                env,
+                                &mut out,
+                                stmt_line,
+                            )? {
+                                // lowered `x = d.setdefault(k, default)`
+                            } else {
+                                let existing_ty = env.vars.get(target_py).map(|(_, t)| t.clone());
+                                let (val_expr, val_ty) = self.lower_expr(
+                                    module,
+                                    &assign.value,
+                                    env,
+                                    existing_ty.as_ref(),
+                                )?;
+                                let dafny_var = sanitize_ident(target_py);
+                                if env.declared_in_method.contains(target_py) {
+                                    let target_ty = existing_ty.unwrap_or_else(|| val_ty.clone());
+                                    let val_expr =
+                                        self.coerce_expr(val_expr, &val_ty, &target_ty, stmt_line)?;
+                                    env.clear_narrowing_for(target_py);
+                                    out.push(Stmt::Assign {
+                                        var: dafny_var,
+                                        val: val_expr,
+                                    });
+                                } else {
+                                    let explicit_ty =
+                                        needs_explicit_var_type(&val_expr).then(|| val_ty.clone());
+                                    env.insert_method_var(
+                                        target_py.to_string(),
+                                        dafny_var.clone(),
+                                        val_ty,
+                                    );
+                                    out.push(Stmt::VarDecl {
+                                        var: dafny_var,
+                                        ty: explicit_ty,
+                                        val: val_expr,
+                                    });
+                                }
+                            }
+                        }
+                        py::Expr::Tuple(t) => {
+                            if let Some((receiver, callee, args, call_ret_ty)) = self
+                                .try_lower_direct_method_call(
+                                    module,
+                                    &assign.value,
+                                    env,
+                                    stmt_line,
+                                )?
+                            {
+                                let Type::Tuple(elem_tys) = call_ret_ty else {
+                                    return Err(VerifyError::new(format!(
+                                        "line {stmt_line}: tuple unpacking requires a tuple return type"
+                                    )));
+                                };
+                                if elem_tys.len() != t.elts.len() {
+                                    return Err(VerifyError::new(format!(
+                                        "line {stmt_line}: tuple unpacking arity mismatch"
+                                    )));
+                                }
+                                let mut vars = Vec::with_capacity(t.elts.len());
+                                for (i, elt) in t.elts.iter().enumerate() {
+                                    let py::Expr::Name(n) = elt else {
+                                        return Err(VerifyError::new(format!(
+                                            "line {stmt_line}: nested tuple unpacking is not supported"
+                                        )));
+                                    };
+                                    let py_n = n.id.as_str();
+                                    let dafny_n = if py_n == "_" {
+                                        self.fresh_local_name(env, "unused")
+                                    } else {
+                                        sanitize_ident(py_n)
+                                    };
+                                    let declare =
+                                        py_n == "_" || !env.declared_in_method.contains(py_n);
+                                    if py_n != "_" {
+                                        env.insert_method_var(
+                                            py_n.to_string(),
+                                            dafny_n.clone(),
+                                            elem_tys[i].clone(),
+                                        );
+                                    }
+                                    vars.push((dafny_n, declare));
+                                }
+                                out.push(Stmt::MethodCallUnpack {
+                                    vars,
+                                    receiver: receiver.map(Box::new),
+                                    callee,
+                                    args,
+                                });
+                            } else {
+                                let (val_expr, val_ty) =
+                                    self.lower_expr(module, &assign.value, env, None)?;
+                                let Type::Tuple(elem_tys) = val_ty else {
+                                    return Err(VerifyError::new(format!(
+                                        "line {stmt_line}: tuple unpacking requires a tuple value"
+                                    )));
+                                };
+                                if elem_tys.len() != t.elts.len() {
+                                    return Err(VerifyError::new(format!(
+                                        "line {stmt_line}: tuple unpacking arity mismatch"
+                                    )));
+                                }
+                                let mut all_fresh = true;
+                                let mut names = Vec::with_capacity(t.elts.len());
+                                for elt in &t.elts {
+                                    let py::Expr::Name(n) = elt else {
+                                        return Err(VerifyError::new(format!(
+                                            "line {stmt_line}: nested tuple unpacking is not supported"
+                                        )));
+                                    };
+                                    let py_n = n.id.as_str();
+                                    if py_n != "_" && env.declared_in_method.contains(py_n) {
+                                        all_fresh = false;
+                                    }
+                                    names.push(py_n);
+                                }
+                                if all_fresh {
+                                    let mut dafny_names = Vec::with_capacity(names.len());
+                                    for (i, py_n) in names.into_iter().enumerate() {
+                                        let dn = if py_n == "_" {
+                                            self.fresh_local_name(env, "unused")
+                                        } else {
+                                            let dn = sanitize_ident(py_n);
+                                            env.insert_method_var(
+                                                py_n.to_string(),
+                                                dn.clone(),
+                                                elem_tys[i].clone(),
+                                            );
+                                            dn
+                                        };
+                                        dafny_names.push(dn);
+                                    }
+                                    out.push(Stmt::TupleUnpackDecl {
+                                        vars: dafny_names,
+                                        val: val_expr,
+                                    });
+                                } else {
+                                    let tmp = self.fresh_local_name(env, "tup");
+                                    out.push(Stmt::VarDecl {
+                                        var: tmp.clone(),
+                                        ty: None,
+                                        val: val_expr,
+                                    });
+                                    for (i, py_n) in names.into_iter().enumerate() {
+                                        if py_n == "_" {
+                                            continue;
+                                        }
+                                        let dn = sanitize_ident(py_n);
+                                        let elem_expr = Expr::TupleIndex {
+                                            target: Box::new(Expr::Var(tmp.clone())),
+                                            index: i,
+                                        };
+                                        if env.declared_in_method.contains(py_n) {
+                                            env.clear_narrowing_for(py_n);
+                                            out.push(Stmt::Assign {
+                                                var: dn,
+                                                val: elem_expr,
+                                            });
+                                        } else {
+                                            env.insert_method_var(
+                                                py_n.to_string(),
+                                                dn.clone(),
+                                                elem_tys[i].clone(),
+                                            );
+                                            out.push(Stmt::VarDecl {
+                                                var: dn,
+                                                ty: None,
+                                                val: elem_expr,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        py::Expr::Subscript(sub) => {
+                            let py::Expr::Name(map_name) = sub.value.as_ref() else {
+                                return Err(VerifyError::new(format!(
+                                    "line {stmt_line}: subscript assignment target must be a local dict variable"
+                                )));
+                            };
+                            let map_py = map_name.id.as_str();
+                            let Some((dafny_map, Type::Map(k_ty, v_ty))) =
+                                env.vars.get(map_py).cloned()
+                            else {
+                                return Err(VerifyError::new(format!(
+                                    "line {stmt_line}: subscript assignment target `{map_py}` must be a local dict"
+                                )));
+                            };
+                            let (k_expr, k_actual) =
+                                self.lower_expr(module, &sub.slice, env, Some(&k_ty))?;
+                            let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, stmt_line)?;
+                            let (v_expr, v_actual) =
+                                self.lower_expr(module, &assign.value, env, Some(&v_ty))?;
+                            let v_expr = self.coerce_expr(v_expr, &v_actual, &v_ty, stmt_line)?;
+                            out.push(Stmt::Assign {
+                                var: dafny_map.clone(),
+                                val: Expr::MapUpdate {
+                                    map: Box::new(Expr::Var(dafny_map)),
+                                    key: Box::new(k_expr),
+                                    val: Box::new(v_expr),
+                                },
+                            });
+                        }
+                        _ => {
+                            return Err(VerifyError::new(format!(
+                                "line {stmt_line}: only simple variable, tuple, or dict-key assignments are supported"
+                            )));
+                        }
+                    }
+                }
+                py::Stmt::AnnAssign(ann) => {
+                    let py::Expr::Name(target_name) = ann.target.as_ref() else {
+                        return Err(VerifyError::new(format!(
+                            "line {stmt_line}: only simple annotated local bindings are supported"
+                        )));
+                    };
+                    let decl_ty = self.lower_type(module, &ann.annotation)?;
+                    let target_py = target_name.id.as_str();
+                    if let Some(val_ast) = ann.value.as_deref() {
+                        if target_py != "_"
+                            && let Some((receiver, callee, args, call_ret_ty)) =
+                                self.try_lower_direct_method_call(module, val_ast, env, stmt_line)?
+                            && call_ret_ty == decl_ty
+                        {
+                            let dafny_var = sanitize_ident(target_py);
+                            let declare = !env.declared_in_method.contains(target_py);
+                            env.insert_method_var(
+                                target_py.to_string(),
+                                dafny_var.clone(),
+                                decl_ty,
+                            );
+                            out.push(Stmt::MethodCallAssign {
+                                var: dafny_var,
+                                declare,
+                                receiver: receiver.map(Box::new),
+                                callee,
+                                args,
+                            });
+                        } else if target_py != "_"
+                            && self.try_lower_setdefault_assign(
+                                module, target_py, val_ast, env, &mut out, stmt_line,
+                            )?
+                        {
+                            // lowered `x: T = d.setdefault(k, default)`
+                        } else {
+                            let (val_expr, val_ty) =
+                                self.lower_expr(module, val_ast, env, Some(&decl_ty))?;
+                            let val_expr =
+                                self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
+                            if target_py != "_" {
+                                let dafny_var = sanitize_ident(target_py);
+                                if env.declared_in_method.contains(target_py) {
+                                    env.clear_narrowing_for(target_py);
+                                    out.push(Stmt::Assign {
+                                        var: dafny_var,
+                                        val: val_expr,
+                                    });
+                                } else {
+                                    env.insert_method_var(
+                                        target_py.to_string(),
+                                        dafny_var.clone(),
+                                        decl_ty.clone(),
+                                    );
+                                    out.push(Stmt::VarDecl {
+                                        var: dafny_var,
+                                        ty: Some(decl_ty),
+                                        val: val_expr,
+                                    });
+                                }
+                            }
+                        }
+                    } else if target_py != "_" && !env.declared_in_method.contains(target_py) {
+                        let dafny_var = sanitize_ident(target_py);
+                        env.insert_method_var(
+                            target_py.to_string(),
+                            dafny_var.clone(),
+                            decl_ty.clone(),
+                        );
+                        out.push(Stmt::VarDeclUninit {
+                            var: dafny_var,
+                            ty: decl_ty,
+                        });
+                    }
+                }
+                py::Stmt::AugAssign(aug) => {
+                    let py::Expr::Name(target_name) = aug.target.as_ref() else {
+                        return Err(VerifyError::new(format!(
+                            "line {stmt_line}: augmented assignment target must be a simple variable"
+                        )));
+                    };
+                    let target_py = target_name.id.as_str();
+                    let Some((dafny_var, target_ty)) = env.vars.get(target_py).cloned() else {
+                        return Err(VerifyError::new(format!(
+                            "line {stmt_line}: variable `{target_py}` used in augmented assignment before declaration"
+                        )));
+                    };
+                    let op = match aug.op {
+                        py::Operator::Add => BinOp::Add,
+                        py::Operator::Sub => BinOp::Sub,
+                        py::Operator::Mult => BinOp::Mul,
+                        _ => {
+                            return Err(VerifyError::new(format!(
+                                "line {stmt_line}: unsupported augmented assignment operator"
+                            )));
+                        }
+                    };
+                    let rhs_expr = if matches!(target_ty, Type::Date | Type::DateTime)
+                        && matches!(aug.op, py::Operator::Add | py::Operator::Sub)
+                        && let Some(td_expr) = self.try_lower_timedelta_for(
+                            module, &aug.value, &target_ty, env, stmt_line,
+                        )? {
+                        td_expr
+                    } else {
+                        let (rhs_e, rhs_ty) =
+                            self.lower_expr(module, &aug.value, env, Some(&target_ty))?;
+                        self.coerce_expr(rhs_e, &rhs_ty, &target_ty, stmt_line)?
+                    };
+                    env.clear_narrowing_for(target_py);
+                    out.push(Stmt::Assign {
+                        var: dafny_var.clone(),
+                        val: Expr::BinOp {
+                            op,
+                            left: Box::new(Expr::Var(dafny_var)),
+                            right: Box::new(rhs_expr),
+                        },
+                    });
+                }
+                py::Stmt::Expr(e) => {
+                    if matches!(e.value.as_ref(), py::Expr::StringLiteral(_))
+                        || is_assert_never_expr(&e.value)
+                    {
+                        // Skip docstring / assert_never
+                    } else if let py::Expr::Call(call) = e.value.as_ref()
+                        && let py::Expr::Attribute(attr) = call.func.as_ref()
+                        && attr.attr.as_str() == "append"
+                        && call.arguments.args.len() == 1
+                        && call.arguments.keywords.is_empty()
+                        && let py::Expr::Name(list_name) = attr.value.as_ref()
+                    {
+                        let list_py = list_name.id.as_str();
+                        let Some((dafny_list, Type::Seq(elem_ty))) = env.vars.get(list_py).cloned()
+                        else {
+                            return Err(VerifyError::new(format!(
+                                "line {stmt_line}: `.append(...)` target `{list_py}` must be a local sequence"
+                            )));
+                        };
+                        let (item_expr, item_ty) =
+                            self.lower_expr(module, &call.arguments.args[0], env, Some(&elem_ty))?;
+                        let item_expr =
+                            self.coerce_expr(item_expr, &item_ty, &elem_ty, stmt_line)?;
+                        out.push(Stmt::Assign {
+                            var: dafny_list.clone(),
+                            val: Expr::BinOp {
+                                op: BinOp::Add,
+                                left: Box::new(Expr::Var(dafny_list)),
+                                right: Box::new(Expr::SeqLit(vec![item_expr])),
+                            },
+                        });
+                    } else if let py::Expr::Call(call) = e.value.as_ref()
+                        && let py::Expr::Attribute(attr) = call.func.as_ref()
+                        && attr.attr.as_str() == "add"
+                        && call.arguments.args.len() == 1
+                        && call.arguments.keywords.is_empty()
+                        && let py::Expr::Name(set_name) = attr.value.as_ref()
+                    {
+                        let set_py = set_name.id.as_str();
+                        let Some((dafny_set, Type::Set(elem_ty))) = env.vars.get(set_py).cloned()
+                        else {
+                            return Err(VerifyError::new(format!(
+                                "line {stmt_line}: `.add(...)` target `{set_py}` must be a local set"
+                            )));
+                        };
+                        let (item_expr, item_ty) =
+                            self.lower_expr(module, &call.arguments.args[0], env, Some(&elem_ty))?;
+                        let item_expr =
+                            self.coerce_expr(item_expr, &item_ty, &elem_ty, stmt_line)?;
+                        out.push(Stmt::Assign {
+                            var: dafny_set.clone(),
+                            val: Expr::BinOp {
+                                op: BinOp::SetUnion,
+                                left: Box::new(Expr::Var(dafny_set)),
+                                right: Box::new(Expr::SetLit(vec![item_expr])),
+                            },
+                        });
+                    } else if self
+                        .try_lower_setdefault_stmt(module, &e.value, env, &mut out, stmt_line)?
+                    {
+                        // lowered `d.setdefault(k, default)[.append(v)|.add(v)]`
+                    } else if let Some((receiver, callee, args, m_ret)) =
+                        self.try_lower_direct_method_call(module, &e.value, env, stmt_line)?
+                    {
+                        match m_ret {
+                            Type::Result(ref ok_ty, _) if **ok_ty == Type::Unit => {
+                                let r_var = self.fresh_local_name(env, "guard_r");
+                                env.declared_in_method.insert(r_var.clone());
+                                out.push(Stmt::MethodCallAssign {
+                                    var: r_var.clone(),
+                                    declare: true,
+                                    receiver: receiver.map(Box::new),
+                                    callee,
+                                    args,
+                                });
+                                out.push(Stmt::If {
+                                    cond: Expr::FieldAccess {
+                                        target: Box::new(Expr::Var(r_var.clone())),
+                                        field: "Err?".into(),
+                                    },
+                                    then_body: vec![Stmt::Return(Expr::Err(Box::new(
+                                        Expr::FieldAccess {
+                                            target: Box::new(Expr::Var(r_var)),
+                                            field: "error".into(),
+                                        },
+                                    )))],
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            Type::Unit => {
+                                let r_var = self.fresh_local_name(env, "unit_r");
+                                env.declared_in_method.insert(r_var.clone());
+                                out.push(Stmt::MethodCallAssign {
+                                    var: r_var,
+                                    declare: true,
+                                    receiver: receiver.map(Box::new),
+                                    callee,
+                                    args,
+                                });
+                            }
+                            other => {
+                                return Err(self.err_node(
+                                    module,
+                                    stmt.range(),
+                                    format!(
+                                        "unsupported bare method call statement returning `{}`",
+                                        other.dafny_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if matches!(e.value.as_ref(), py::Expr::Call(_)) {
+                        let (call_expr, call_ty) = self.lower_expr(module, &e.value, env, None)?;
+                        match call_ty {
+                            Type::Result(ref ok_ty, _) if **ok_ty == Type::Unit => {
+                                let r_var = self.fresh_local_name(env, "guard_r");
+                                env.declared_in_method.insert(r_var.clone());
+                                out.push(Stmt::VarDecl {
+                                    var: r_var.clone(),
+                                    ty: None,
+                                    val: call_expr,
+                                });
+                                out.push(Stmt::If {
+                                    cond: Expr::FieldAccess {
+                                        target: Box::new(Expr::Var(r_var.clone())),
+                                        field: "Err?".into(),
+                                    },
+                                    then_body: vec![Stmt::Return(Expr::Err(Box::new(
+                                        Expr::FieldAccess {
+                                            target: Box::new(Expr::Var(r_var)),
+                                            field: "error".into(),
+                                        },
+                                    )))],
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            Type::Unit => {
+                                // Pure Unit call statement -> no-op.
+                            }
+                            other => {
+                                return Err(self.err_node(
+                                    module,
+                                    stmt.range(),
+                                    format!(
+                                        "unsupported bare call expression statement returning `{}` in method lowering",
+                                        other.dafny_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(self.err_node(
+                            module,
+                            stmt.range(),
+                            "unsupported expression statement in method lowering",
+                        ));
+                    }
+                }
+                py::Stmt::If(if_stmt) => {
+                    let consumed_rest = self.lower_method_if(
+                        module,
+                        if_stmt,
+                        rest,
+                        env,
+                        ret_ty,
+                        inline_specs,
+                        stmt_line,
+                        block_end_line,
+                        in_loop,
+                        &mut out,
+                    )?;
+                    if consumed_rest {
+                        return Ok(out);
+                    }
+                }
+                py::Stmt::Match(match_stmt) => {
+                    let stmt_node = self.lower_method_match(
+                        module,
+                        match_stmt,
+                        env,
+                        ret_ty,
+                        inline_specs,
+                        stmt_line,
+                        in_loop,
+                    )?;
+                    out.extend(stmt_node);
+                }
+                py::Stmt::For(for_stmt) => {
+                    self.lower_method_for(
+                        module,
+                        for_stmt,
+                        env,
+                        ret_ty,
+                        inline_specs,
+                        prev_line,
+                        stmt_line,
+                        stmt_end_line,
+                        &mut out,
+                    )?;
+                }
+                py::Stmt::While(while_stmt) => {
+                    self.lower_method_while(
+                        module,
+                        while_stmt,
+                        env,
+                        ret_ty,
+                        inline_specs,
+                        prev_line,
+                        stmt_line,
+                        stmt_end_line,
+                        &mut out,
+                    )?;
+                }
+                py::Stmt::Break(_) => {
+                    out.push(Stmt::Break);
+                    return Ok(out);
+                }
+                py::Stmt::Continue(_) => {
+                    // Handled by `lower_method_if` continuation; a bare trailing `continue`
+                    // simply finishes the current loop iteration so `i := i + 1` runs.
+                    return Ok(out);
+                }
+                py::Stmt::Pass(_) => {}
+                _ => {
+                    return Err(self.err_node(
+                        module,
+                        stmt.range(),
+                        "unsupported Python statement in method lowering",
+                    ));
+                }
+            }
+
+            wrap_stmts_located(&mut out, start_len, &stmt_loc);
+
+            prev_line = stmt_end_line;
+            idx += 1;
+        }
+
+        // Emit any trailing `#@ assert` inside this block after the last statement.
+        for sp in inline_specs {
+            if sp.kind == InlineSpecKind::Assert && sp.line > prev_line && sp.line <= block_end_line
+            {
+                out.push(Stmt::Located(
+                    self.loc_at(module, sp.line),
+                    Box::new(Stmt::Assert(sp.text.clone())),
+                ));
+            }
+        }
+
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_if(
+        &mut self,
+        module: &str,
+        if_stmt: &py::StmtIf,
+        rest: &[&py::Stmt],
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        stmt_line: usize,
+        block_end_line: usize,
+        in_loop: bool,
+        out: &mut Vec<Stmt>,
+    ) -> Result<bool, VerifyError> {
+        let has_continue_branch = in_loop && if_has_top_level_continue(if_stmt) && !rest.is_empty();
+
+        let cond_expr = self.lower_as_bool(module, &if_stmt.test, env)?;
+        let pos_some = extract_positive_some(&if_stmt.test);
+        let neg_some = extract_negative_some(&if_stmt.test);
+
+        let mut then_env = env.with_narrowed(&pos_some);
+        self.apply_isinstance_narrowing(module, &if_stmt.test, env, &mut then_env)?;
+        let mut else_env = env.with_narrowed(&neg_some);
+        self.apply_negative_isinstance_narrowing(module, &if_stmt.test, env, &mut else_env)?;
+
+        let then_stmts: Vec<&py::Stmt> = if_stmt.body.iter().collect();
+        let then_end = if_stmt
+            .body
+            .last()
+            .map(|s| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(s.range().end().to_usize())
+            })
+            .unwrap_or(stmt_line);
+        let then_continues = branch_ends_with_continue(&then_stmts);
+        let then_returns = branch_definitely_returns(&then_stmts);
+        let then_exits = then_returns || branch_ends_with_break(&then_stmts);
+
+        let then_body = if has_continue_branch && !then_continues && !then_exits {
+            let mut combined = then_stmts;
+            combined.extend_from_slice(rest);
+            self.lower_method_stmts(
+                module,
+                &combined,
+                &mut then_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                block_end_line,
+                in_loop,
+            )?
+        } else {
+            self.lower_method_stmts(
+                module,
+                &then_stmts,
+                &mut then_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                then_end,
+                in_loop,
+            )?
+        };
+
+        let else_body = self.lower_method_elif_else(
+            module,
+            &if_stmt.elif_else_clauses,
+            if has_continue_branch { rest } else { &[] },
+            &mut else_env,
+            ret_ty,
+            inline_specs,
+            then_end,
+            block_end_line,
+            in_loop,
+            has_continue_branch,
+        )?;
+
+        out.push(Stmt::If {
+            cond: cond_expr,
+            then_body,
+            else_body,
+        });
+
+        // If `then` definitely returns/breaks and there are no elif/else clauses, propagate
+        // `neg_some` & negative isinstance narrowing into `env` for remaining statements.
+        if !has_continue_branch && then_exits && if_stmt.elif_else_clauses.is_empty() {
+            let mut next_env = env.with_narrowed(&neg_some);
+            self.apply_negative_isinstance_narrowing(module, &if_stmt.test, env, &mut next_env)?;
+            *env = next_env;
+        }
+
+        Ok(has_continue_branch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_elif_else(
+        &mut self,
+        module: &str,
+        clauses: &[py::ElifElseClause],
+        rest: &[&py::Stmt],
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        prev_line: usize,
+        block_end_line: usize,
+        in_loop: bool,
+        has_continue_branch: bool,
+    ) -> Result<Vec<Stmt>, VerifyError> {
+        let Some((first, tail)) = clauses.split_first() else {
+            if has_continue_branch && !rest.is_empty() {
+                return self.lower_method_stmts(
+                    module,
+                    rest,
+                    env,
+                    ret_ty,
+                    inline_specs,
+                    prev_line,
+                    block_end_line,
+                    in_loop,
+                );
+            }
+            return Ok(Vec::new());
+        };
+
+        let clause_line = self
+            .loader
+            .get(module)
+            .line_index
+            .line_of(first.range().start().to_usize());
+        let clause_end = first
+            .body
+            .last()
+            .map(|s| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(s.range().end().to_usize())
+            })
+            .unwrap_or(clause_line);
+        let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
+        let body_continues = branch_ends_with_continue(&body_stmts);
+        let body_returns = branch_definitely_returns(&body_stmts);
+
+        if let Some(test) = &first.test {
+            let cond_expr = self.lower_as_bool(module, test, env)?;
+            let pos_some = extract_positive_some(test);
+            let neg_some = extract_negative_some(test);
+            let mut then_env = env.with_narrowed(&pos_some);
+            self.apply_isinstance_narrowing(module, test, env, &mut then_env)?;
+            let mut next_env = env.with_narrowed(&neg_some);
+
+            let then_body = if has_continue_branch && !body_continues && !body_returns {
+                let mut combined = body_stmts;
+                combined.extend_from_slice(rest);
+                self.lower_method_stmts(
+                    module,
+                    &combined,
+                    &mut then_env,
+                    ret_ty,
+                    inline_specs,
+                    clause_line,
+                    block_end_line,
+                    in_loop,
+                )?
+            } else {
+                self.lower_method_stmts(
+                    module,
+                    &body_stmts,
+                    &mut then_env,
+                    ret_ty,
+                    inline_specs,
+                    clause_line,
+                    clause_end,
+                    in_loop,
+                )?
+            };
+
+            let else_body = self.lower_method_elif_else(
+                module,
+                tail,
+                rest,
+                &mut next_env,
+                ret_ty,
+                inline_specs,
+                clause_end,
+                block_end_line,
+                in_loop,
+                has_continue_branch,
+            )?;
+
+            Ok(vec![Stmt::If {
+                cond: cond_expr,
+                then_body,
+                else_body,
+            }])
+        } else {
+            let mut branch_env = env.clone();
+            if has_continue_branch && !body_continues && !body_returns {
+                let mut combined = body_stmts;
+                combined.extend_from_slice(rest);
+                self.lower_method_stmts(
+                    module,
+                    &combined,
+                    &mut branch_env,
+                    ret_ty,
+                    inline_specs,
+                    clause_line,
+                    block_end_line,
+                    in_loop,
+                )
+            } else {
+                self.lower_method_stmts(
+                    module,
+                    &body_stmts,
+                    &mut branch_env,
+                    ret_ty,
+                    inline_specs,
+                    clause_line,
+                    clause_end,
+                    in_loop,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_match(
+        &mut self,
+        module: &str,
+        match_stmt: &py::StmtMatch,
+        env: &LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        stmt_line: usize,
+        in_loop: bool,
+    ) -> Result<Vec<Stmt>, VerifyError> {
+        let (subj_expr, subj_ty) = self.lower_expr(module, &match_stmt.subject, env, None)?;
+        let subj_path = expr_path(&match_stmt.subject);
+
+        if let Type::Enum(ref enum_name) = subj_ty
+            && self.can_lower_as_enum_match(module, enum_name, &match_stmt.cases)?
+        {
+            let mut arms = Vec::new();
+            for case in &match_stmt.cases {
+                let case_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(case.range().start().to_usize());
+                let case_end = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(case.range().end().to_usize());
+                let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
+                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                    continue;
+                }
+                let pats = self.lower_enum_match_patterns(enum_name, &case.pattern)?;
+                let mut arm_env = env.clone();
+                let body = self.lower_method_stmts(
+                    module,
+                    &body_stmts,
+                    &mut arm_env,
+                    ret_ty,
+                    inline_specs,
+                    case_line,
+                    case_end,
+                    in_loop,
+                )?;
+                for pat in pats {
+                    arms.push((pat, body.clone()));
+                }
+            }
+            return Ok(vec![Stmt::Match {
+                scrutinee: subj_expr,
+                arms,
+            }]);
+        }
+
+        if let Type::Option(ref inner) = subj_ty
+            && let Type::Enum(ref enum_name) = **inner
+            && self.can_lower_as_option_enum_match(module, enum_name, &match_stmt.cases)?
+        {
+            let mut arms = Vec::new();
+            for case in &match_stmt.cases {
+                let case_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(case.range().start().to_usize());
+                let case_end = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(case.range().end().to_usize());
+                let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
+                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                    continue;
+                }
+                let pats = self.lower_option_enum_match_patterns(enum_name, &case.pattern)?;
+                let all_some = !pats.is_empty()
+                    && pats
+                        .iter()
+                        .all(|p| matches!(p, MatchPattern::CtorBind(c, _) if c == "Some"));
+                let mut arm_env = if all_some && let Some(ref p) = subj_path {
+                    let mut s = HashSet::new();
+                    s.insert(p.clone());
+                    env.with_narrowed(&s)
+                } else {
+                    env.clone()
+                };
+                let body = self.lower_method_stmts(
+                    module,
+                    &body_stmts,
+                    &mut arm_env,
+                    ret_ty,
+                    inline_specs,
+                    case_line,
+                    case_end,
+                    in_loop,
+                )?;
+                for pat in pats {
+                    arms.push((pat, body.clone()));
+                }
+            }
+            return Ok(vec![Stmt::Match {
+                scrutinee: subj_expr,
+                arms,
+            }]);
+        }
+
+        let mut prefix = Vec::new();
+        let scrut_expr = if is_cheap_scrutinee(&subj_expr) {
+            subj_expr
+        } else {
+            let tmp = self.fresh_local_name(env, "scrut");
+            prefix.push(Stmt::VarDecl {
+                var: tmp.clone(),
+                ty: None,
+                val: subj_expr,
+            });
+            Expr::Var(tmp)
+        };
+
+        let stmts = self.lower_method_match_cases(
+            module,
+            &scrut_expr,
+            &subj_ty,
+            subj_path.as_deref(),
+            &match_stmt.cases,
+            env,
+            ret_ty,
+            inline_specs,
+            stmt_line,
+            in_loop,
+        )?;
+        prefix.extend(stmts);
+        Ok(prefix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_match_cases(
+        &mut self,
+        module: &str,
+        scrut_expr: &Expr,
+        subj_ty: &Type,
+        subj_path: Option<&str>,
+        cases: &[py::MatchCase],
+        env: &LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        _prev_line: usize,
+        in_loop: bool,
+    ) -> Result<Vec<Stmt>, VerifyError> {
+        let Some((first, tail)) = cases.split_first() else {
+            return Ok(Vec::new());
+        };
+        let case_line = self
+            .loader
+            .get(module)
+            .line_index
+            .line_of(first.range().start().to_usize());
+        let case_end = self
+            .loader
+            .get(module)
+            .line_index
+            .line_of(first.range().end().to_usize());
+
+        let (pat_cond, mut branch_env, pat_bindings) = self.lower_match_pattern(
+            module,
+            &first.pattern,
+            scrut_expr,
+            subj_ty,
+            subj_path,
+            env,
+            case_line,
+        )?;
+        let full_cond = if let Some(guard) = &first.guard {
+            let guard_expr = self.lower_as_bool(module, guard, &branch_env)?;
+            match pat_cond {
+                Some(pc) => Some(Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(pc),
+                    right: Box::new(guard_expr),
+                }),
+                None => Some(guard_expr),
+            }
+        } else {
+            pat_cond
+        };
+
+        let mut arm_stmts = Vec::new();
+        for (var, val) in pat_bindings {
+            branch_env.declared_in_method.insert(var.clone());
+            arm_stmts.push(Stmt::VarDecl { var, ty: None, val });
+        }
+        let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
+        let lowered_body = self.lower_method_stmts(
+            module,
+            &body_stmts,
+            &mut branch_env,
+            ret_ty,
+            inline_specs,
+            case_line,
+            case_end,
+            in_loop,
+        )?;
+        arm_stmts.extend(lowered_body);
+
+        let tail_is_unreachable = tail.len() == 1
+            && is_wildcard_pattern(&tail[0].pattern)
+            && tail[0].guard.is_none()
+            && is_assert_never_body(&tail[0].body.iter().collect::<Vec<_>>());
+
+        if full_cond.is_none() || (tail_is_unreachable && first.guard.is_none()) {
+            return Ok(arm_stmts);
+        }
+
+        let else_body = self.lower_method_match_cases(
+            module,
+            scrut_expr,
+            subj_ty,
+            subj_path,
+            tail,
+            env,
+            ret_ty,
+            inline_specs,
+            case_end,
+            in_loop,
+        )?;
+        Ok(vec![Stmt::If {
+            cond: full_cond.unwrap(),
+            then_body: arm_stmts,
+            else_body,
+        }])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_for(
+        &mut self,
+        module: &str,
+        for_stmt: &py::StmtFor,
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        prev_line: usize,
+        stmt_line: usize,
+        stmt_end_line: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), VerifyError> {
+        let first_body_line = for_stmt
+            .body
+            .first()
+            .map(|s| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(s.range().start().to_usize())
+            })
+            .unwrap_or(stmt_end_line + 1);
+
+        // Collect `#@ invariant` and `#@ decreases` placed immediately before `for`
+        // or at the top of the `for` body before the first body statement.
+        let mut user_invariants = Vec::new();
+        let mut user_inv_locs = Vec::new();
+        let mut user_decreases = Vec::new();
+        let mut user_dec_locs = Vec::new();
+        for sp in inline_specs {
+            let in_header = (sp.line > prev_line && sp.line < stmt_line)
+                || (sp.line > stmt_line && sp.line < first_body_line);
+            if !in_header {
+                continue;
+            }
+            match sp.kind {
+                InlineSpecKind::Invariant => {
+                    user_invariants.push(sp.text.clone());
+                    user_inv_locs.push(Some(self.loc_at(module, sp.line)));
+                }
+                InlineSpecKind::Decreases => {
+                    user_decreases.push(sp.text.clone());
+                    user_dec_locs.push(Some(self.loc_at(module, sp.line)));
+                }
+                InlineSpecKind::Assert => {}
+            }
+        }
+
+        // Special case 1: `for a, b in zip(xs, ys[, strict=True]):` -> direct index loop.
+        if let py::Expr::Call(zip_call) = for_stmt.iter.as_ref()
+            && let py::Expr::Name(fn_n) = zip_call.func.as_ref()
+            && fn_n.id.as_str() == "zip"
+            && !env.vars.contains_key("zip")
+            && zip_call.arguments.args.len() >= 2
+            && zip_call
+                .arguments
+                .keywords
+                .iter()
+                .all(|k| k.arg.as_deref() == Some("strict"))
+        {
+            let mut seq_exprs = Vec::with_capacity(zip_call.arguments.args.len());
+            let mut elem_tys = Vec::with_capacity(zip_call.arguments.args.len());
+            for (k, arg) in zip_call.arguments.args.iter().enumerate() {
+                let (raw_e, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                let (iter_e, iter_ty) =
+                    self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, stmt_line)?;
+                let Type::Seq(elem_ty) = iter_ty else {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        format!(
+                            "`zip(...)` argument {} must be a sequence, got `{}`",
+                            k + 1,
+                            iter_ty.dafny_name()
+                        ),
+                    ));
+                };
+                let seq_e = if is_cheap_scrutinee(&iter_e) {
+                    iter_e
+                } else {
+                    let tmp = self.fresh_local_name(env, &format!("zip_seq_{k}"));
+                    out.push(Stmt::VarDecl {
+                        var: tmp.clone(),
+                        ty: None,
+                        val: iter_e,
+                    });
+                    Expr::Var(tmp)
+                };
+                seq_exprs.push(seq_e);
+                elem_tys.push(*elem_ty);
+            }
+
+            let idx_var = self.fresh_index_name(env);
+            env.declared_in_method.insert(idx_var.clone());
+            out.push(Stmt::VarDecl {
+                var: idx_var.clone(),
+                ty: None,
+                val: Expr::IntLit(0),
+            });
+
+            let mut invariants = Vec::new();
+            let mut invariant_locs = Vec::new();
+            for seq_e in &seq_exprs {
+                let seq_str = format_expr_for_spec(seq_e);
+                let bounds_inv = format!("0 <= {idx_var} <= |{seq_str}|");
+                if !user_invariants.iter().any(|inv| inv.trim() == bounds_inv) {
+                    invariants.push(bounds_inv);
+                    invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+                }
+            }
+            invariants.extend(user_invariants);
+            invariant_locs.extend(user_inv_locs);
+
+            let mut loop_env = env.clone();
+            loop_env
+                .vars
+                .insert(idx_var.clone(), (idx_var.clone(), Type::Int));
+            loop_env.declared_in_method.insert(idx_var.clone());
+
+            let mut body = Vec::new();
+            match for_stmt.target.as_ref() {
+                py::Expr::Tuple(t) => {
+                    if t.elts.len() != seq_exprs.len() {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            format!(
+                                "`zip(...)` unpacking arity mismatch: {} targets for {} iterables",
+                                t.elts.len(),
+                                seq_exprs.len()
+                            ),
+                        ));
+                    }
+                    for (k, elt) in t.elts.iter().enumerate() {
+                        let py::Expr::Name(n) = elt else {
+                            return Err(self.err_at(
+                                module,
+                                stmt_line,
+                                "nested tuple unpacking in `for ... in zip(...)` is not supported",
+                            ));
+                        };
+                        let py_n = n.id.as_str();
+                        if py_n != "_" {
+                            let dn = sanitize_ident(py_n);
+                            loop_env.insert_method_var(
+                                py_n.to_string(),
+                                dn.clone(),
+                                elem_tys[k].clone(),
+                            );
+                            body.push(Stmt::VarDecl {
+                                var: dn,
+                                ty: None,
+                                val: Expr::Index {
+                                    target: Box::new(seq_exprs[k].clone()),
+                                    index: Box::new(Expr::Var(idx_var.clone())),
+                                },
+                            });
+                        }
+                    }
+                }
+                py::Expr::Name(n) => {
+                    let py_n = n.id.as_str();
+                    if py_n != "_" {
+                        let dn = sanitize_ident(py_n);
+                        let tup_elts: Vec<Expr> = seq_exprs
+                            .iter()
+                            .map(|s| Expr::Index {
+                                target: Box::new(s.clone()),
+                                index: Box::new(Expr::Var(idx_var.clone())),
+                            })
+                            .collect();
+                        loop_env.insert_method_var(
+                            py_n.to_string(),
+                            dn.clone(),
+                            Type::Tuple(elem_tys),
+                        );
+                        body.push(Stmt::VarDecl {
+                            var: dn,
+                            ty: None,
+                            val: Expr::TupleLit(tup_elts),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "unsupported `for ... in zip(...)` loop target",
+                    ));
+                }
+            }
+
+            let body_stmts: Vec<&py::Stmt> = for_stmt.body.iter().collect();
+            let lowered_body = self.lower_method_stmts(
+                module,
+                &body_stmts,
+                &mut loop_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                stmt_end_line,
+                true,
+            )?;
+            body.extend(lowered_body);
+            body.push(Stmt::Assign {
+                var: idx_var.clone(),
+                val: Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(idx_var.clone())),
+                    right: Box::new(Expr::IntLit(1)),
+                },
+            });
+
+            let mut cond = Expr::BinOp {
+                op: BinOp::Lt,
+                left: Box::new(Expr::Var(idx_var.clone())),
+                right: Box::new(Expr::Len(Box::new(seq_exprs[0].clone()))),
+            };
+            for s in &seq_exprs[1..] {
+                cond = Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(cond),
+                    right: Box::new(Expr::BinOp {
+                        op: BinOp::Lt,
+                        left: Box::new(Expr::Var(idx_var.clone())),
+                        right: Box::new(Expr::Len(Box::new(s.clone()))),
+                    }),
+                };
+            }
+
+            out.push(Stmt::While {
+                cond,
+                invariants,
+                invariant_locs,
+                decreases: user_decreases,
+                decreases_locs: user_dec_locs,
+                body,
+            });
+            return Ok(());
+        }
+
+        // Special case 2: `for v in range(stop):` / `for v in range(start, stop):`
+        if let py::Expr::Call(range_call) = for_stmt.iter.as_ref()
+            && let py::Expr::Name(fn_n) = range_call.func.as_ref()
+            && fn_n.id.as_str() == "range"
+            && !env.vars.contains_key("range")
+            && range_call.arguments.keywords.is_empty()
+            && (range_call.arguments.args.len() == 1 || range_call.arguments.args.len() == 2)
+        {
+            let (start_expr, stop_expr) = if range_call.arguments.args.len() == 1 {
+                let (e, ty) =
+                    self.lower_expr(module, &range_call.arguments.args[0], env, Some(&Type::Int))?;
+                let stop = self.coerce_expr(e, &ty, &Type::Int, stmt_line)?;
+                (Expr::IntLit(0), stop)
+            } else {
+                let (e0, ty0) =
+                    self.lower_expr(module, &range_call.arguments.args[0], env, Some(&Type::Int))?;
+                let start = self.coerce_expr(e0, &ty0, &Type::Int, stmt_line)?;
+                let (e1, ty1) =
+                    self.lower_expr(module, &range_call.arguments.args[1], env, Some(&Type::Int))?;
+                let stop = self.coerce_expr(e1, &ty1, &Type::Int, stmt_line)?;
+                (start, stop)
+            };
+
+            let stop_bound = if is_cheap_scrutinee(&stop_expr) {
+                stop_expr
+            } else {
+                let tmp = self.fresh_local_name(env, "range_stop");
+                out.push(Stmt::VarDecl {
+                    var: tmp.clone(),
+                    ty: None,
+                    val: stop_expr,
+                });
+                Expr::Var(tmp)
+            };
+
+            let idx_var = match for_stmt.target.as_ref() {
+                py::Expr::Name(n) if n.id.as_str() != "_" => {
+                    let dn = sanitize_ident(n.id.as_str());
+                    if env.has_dafny_name(&dn) {
+                        self.fresh_index_name(env)
+                    } else {
+                        dn
+                    }
+                }
+                _ => self.fresh_index_name(env),
+            };
+            out.push(Stmt::VarDecl {
+                var: idx_var.clone(),
+                ty: None,
+                val: start_expr.clone(),
+            });
+
+            let mut loop_env = env.clone();
+            loop_env
+                .vars
+                .insert(idx_var.clone(), (idx_var.clone(), Type::Int));
+            loop_env.declared_in_method.insert(idx_var.clone());
+
+            let mut body = Vec::new();
+            if let py::Expr::Name(n) = for_stmt.target.as_ref()
+                && n.id.as_str() != "_"
+            {
+                let py_n = n.id.as_str();
+                let dn = sanitize_ident(py_n);
+                if dn != idx_var {
+                    loop_env.insert_method_var(py_n.to_string(), dn.clone(), Type::Int);
+                    body.push(Stmt::VarDecl {
+                        var: dn,
+                        ty: None,
+                        val: Expr::Var(idx_var.clone()),
+                    });
+                } else {
+                    loop_env.insert_method_var(py_n.to_string(), idx_var.clone(), Type::Int);
+                }
+            }
+
+            let body_stmts: Vec<&py::Stmt> = for_stmt.body.iter().collect();
+            let lowered_body = self.lower_method_stmts(
+                module,
+                &body_stmts,
+                &mut loop_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                stmt_end_line,
+                true,
+            )?;
+            body.extend(lowered_body);
+            body.push(Stmt::Assign {
+                var: idx_var.clone(),
+                val: Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(idx_var.clone())),
+                    right: Box::new(Expr::IntLit(1)),
+                },
+            });
+
+            let stop_str = format_expr_for_spec(&stop_bound);
+            let mut decreases = user_decreases;
+            let mut decreases_locs = user_dec_locs;
+            if decreases.is_empty() {
+                decreases.push(format!("{stop_str} - {idx_var}"));
+                decreases_locs.push(Some(self.loc_at(module, stmt_line)));
+            }
+
+            out.push(Stmt::While {
+                cond: Expr::BinOp {
+                    op: BinOp::Lt,
+                    left: Box::new(Expr::Var(idx_var)),
+                    right: Box::new(stop_bound),
+                },
+                invariants: user_invariants,
+                invariant_locs: user_inv_locs,
+                decreases,
+                decreases_locs,
+                body,
+            });
+            return Ok(());
+        }
+
+        // Special case 3: `for idx, item in enumerate(iterable[, start=0]):`
+        if let py::Expr::Call(enum_call) = for_stmt.iter.as_ref()
+            && let py::Expr::Name(fn_n) = enum_call.func.as_ref()
+            && fn_n.id.as_str() == "enumerate"
+            && !env.vars.contains_key("enumerate")
+            && (enum_call.arguments.args.len() == 1 || enum_call.arguments.args.len() == 2)
+            && enum_call
+                .arguments
+                .keywords
+                .iter()
+                .all(|k| k.arg.as_deref() == Some("start"))
+            && let py::Expr::Tuple(target_tup) = for_stmt.target.as_ref()
+            && target_tup.elts.len() == 2
+        {
+            let (raw_iter, raw_ty) = if let Some((receiver, callee, args, m_ret)) = self
+                .try_lower_direct_method_call(
+                    module,
+                    &enum_call.arguments.args[0],
+                    env,
+                    stmt_line,
+                )? {
+                let tmp = self.fresh_local_name(env, "enum_seq");
+                out.push(Stmt::MethodCallAssign {
+                    var: tmp.clone(),
+                    declare: true,
+                    receiver: receiver.map(Box::new),
+                    callee,
+                    args,
+                });
+                (Expr::Var(tmp), m_ret)
+            } else {
+                self.lower_expr(module, &enum_call.arguments.args[0], env, None)?
+            };
+            let (iter_expr, iter_ty) =
+                self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, stmt_line)?;
+            let (iter_expr, elem_ty) = match iter_ty {
+                Type::Seq(inner) => (iter_expr, *inner),
+                Type::Set(inner) => (Expr::SetToSeq(Box::new(iter_expr)), *inner),
+                other => {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        format!(
+                            "`enumerate(...)` iterable must be a sequence or set, got `{}`",
+                            other.dafny_name()
+                        ),
+                    ));
+                }
+            };
+            let start_ast = enum_call.arguments.args.get(1).or_else(|| {
+                enum_call
+                    .arguments
+                    .keywords
+                    .iter()
+                    .find(|k| k.arg.as_deref() == Some("start"))
+                    .map(|k| &k.value)
+            });
+            let start_expr = if let Some(sa) = start_ast {
+                let (se, st) = self.lower_expr(module, sa, env, Some(&Type::Int))?;
+                self.coerce_expr(se, &st, &Type::Int, stmt_line)?
+            } else {
+                Expr::IntLit(0)
+            };
+
+            let seq_expr = if is_cheap_scrutinee(&iter_expr) {
+                iter_expr
+            } else {
+                let tmp = self.fresh_local_name(env, "iter_seq");
+                out.push(Stmt::VarDecl {
+                    var: tmp.clone(),
+                    ty: None,
+                    val: iter_expr,
+                });
+                Expr::Var(tmp)
+            };
+            let start_val =
+                if matches!(start_expr, Expr::IntLit(_)) || is_cheap_scrutinee(&start_expr) {
+                    start_expr
+                } else {
+                    let tmp = self.fresh_local_name(env, "enum_start");
+                    out.push(Stmt::VarDecl {
+                        var: tmp.clone(),
+                        ty: None,
+                        val: start_expr,
+                    });
+                    Expr::Var(tmp)
+                };
+
+            let idx_var = self.fresh_index_name(env);
+            env.declared_in_method.insert(idx_var.clone());
+            out.push(Stmt::VarDecl {
+                var: idx_var.clone(),
+                ty: None,
+                val: Expr::IntLit(0),
+            });
+
+            let seq_str = format_expr_for_spec(&seq_expr);
+            let bounds_inv = format!("0 <= {idx_var} <= |{seq_str}|");
+            let mut invariants = Vec::with_capacity(user_invariants.len() + 1);
+            let mut invariant_locs = Vec::with_capacity(user_inv_locs.len() + 1);
+            if !user_invariants.iter().any(|inv| inv.trim() == bounds_inv) {
+                invariants.push(bounds_inv);
+                invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+            }
+            invariants.extend(user_invariants);
+            invariant_locs.extend(user_inv_locs);
+
+            let mut loop_env = env.clone();
+            loop_env
+                .vars
+                .insert(idx_var.clone(), (idx_var.clone(), Type::Int));
+            loop_env.declared_in_method.insert(idx_var.clone());
+
+            let mut body = Vec::new();
+            // Bind index target (target_tup.elts[0])
+            match &target_tup.elts[0] {
+                py::Expr::Name(n) => {
+                    let py_n = n.id.as_str();
+                    if py_n != "_" {
+                        let dn = sanitize_ident(py_n);
+                        let index_val = if matches!(start_val, Expr::IntLit(0)) {
+                            Expr::Var(idx_var.clone())
+                        } else {
+                            Expr::BinOp {
+                                op: BinOp::Add,
+                                left: Box::new(start_val.clone()),
+                                right: Box::new(Expr::Var(idx_var.clone())),
+                            }
+                        };
+                        if dn != idx_var || !matches!(start_val, Expr::IntLit(0)) {
+                            let bind_name = if dn == idx_var {
+                                self.fresh_local_name(&loop_env, &dn)
+                            } else {
+                                dn
+                            };
+                            loop_env.insert_method_var(
+                                py_n.to_string(),
+                                bind_name.clone(),
+                                Type::Int,
+                            );
+                            body.push(Stmt::VarDecl {
+                                var: bind_name,
+                                ty: None,
+                                val: index_val,
+                            });
+                        } else {
+                            loop_env.insert_method_var(
+                                py_n.to_string(),
+                                idx_var.clone(),
+                                Type::Int,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "`enumerate(...)` index target must be a simple variable name",
+                    ));
+                }
+            }
+            // Bind element target (target_tup.elts[1])
+            let elem_access = Expr::Index {
+                target: Box::new(seq_expr.clone()),
+                index: Box::new(Expr::Var(idx_var.clone())),
+            };
+            match &target_tup.elts[1] {
+                py::Expr::Name(n) => {
+                    let py_n = n.id.as_str();
+                    if py_n != "_" {
+                        let dn = sanitize_ident(py_n);
+                        loop_env.insert_method_var(py_n.to_string(), dn.clone(), elem_ty);
+                        body.push(Stmt::VarDecl {
+                            var: dn,
+                            ty: None,
+                            val: elem_access,
+                        });
+                    }
+                }
+                py::Expr::Tuple(inner_tup) => {
+                    let Type::Tuple(inner_tys) = &elem_ty else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            format!(
+                                "`enumerate(...)` tuple unpacking requires tuple elements, got `{}`",
+                                elem_ty.dafny_name()
+                            ),
+                        ));
+                    };
+                    if inner_tys.len() != inner_tup.elts.len() {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            format!(
+                                "`enumerate(...)` unpacking arity mismatch: {} targets for {}-tuple",
+                                inner_tup.elts.len(),
+                                inner_tys.len()
+                            ),
+                        ));
+                    }
+                    let pair_tmp = self.fresh_local_name(&loop_env, "elem");
+                    body.push(Stmt::VarDecl {
+                        var: pair_tmp.clone(),
+                        ty: None,
+                        val: elem_access,
+                    });
+                    for (k, elt) in inner_tup.elts.iter().enumerate() {
+                        let py::Expr::Name(n) = elt else {
+                            return Err(self.err_at(
+                                module,
+                                stmt_line,
+                                "nested tuple unpacking in `enumerate(...)` is not supported",
+                            ));
+                        };
+                        let py_n = n.id.as_str();
+                        if py_n != "_" {
+                            let dn = sanitize_ident(py_n);
+                            loop_env.insert_method_var(
+                                py_n.to_string(),
+                                dn.clone(),
+                                inner_tys[k].clone(),
+                            );
+                            body.push(Stmt::VarDecl {
+                                var: dn,
+                                ty: None,
+                                val: Expr::TupleIndex {
+                                    target: Box::new(Expr::Var(pair_tmp.clone())),
+                                    index: k,
+                                },
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "unsupported `enumerate(...)` element target",
+                    ));
+                }
+            }
+
+            let body_stmts: Vec<&py::Stmt> = for_stmt.body.iter().collect();
+            let lowered_body = self.lower_method_stmts(
+                module,
+                &body_stmts,
+                &mut loop_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                stmt_end_line,
+                true,
+            )?;
+            body.extend(lowered_body);
+            body.push(Stmt::Assign {
+                var: idx_var.clone(),
+                val: Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(idx_var.clone())),
+                    right: Box::new(Expr::IntLit(1)),
+                },
+            });
+
+            out.push(Stmt::While {
+                cond: Expr::BinOp {
+                    op: BinOp::Lt,
+                    left: Box::new(Expr::Var(idx_var)),
+                    right: Box::new(Expr::Len(Box::new(seq_expr))),
+                },
+                invariants,
+                invariant_locs,
+                decreases: user_decreases,
+                decreases_locs: user_dec_locs,
+                body,
+            });
+            return Ok(());
+        }
+
+        // Special case 4: `for k, v in d.items():` / `for k in d.keys():` / `for v in d.values():`
+        if let py::Expr::Call(mcall) = for_stmt.iter.as_ref()
+            && let py::Expr::Attribute(mattr) = mcall.func.as_ref()
+            && matches!(mattr.attr.as_str(), "items" | "keys" | "values")
+            && mcall.arguments.args.is_empty()
+            && mcall.arguments.keywords.is_empty()
+        {
+            let m_kind = mattr.attr.as_str();
+            let (map_raw, map_ty) = if let Some((receiver, callee, args, m_ret)) =
+                self.try_lower_direct_method_call(module, &mattr.value, env, stmt_line)?
+            {
+                let tmp = self.fresh_local_name(env, "iter_map");
+                out.push(Stmt::MethodCallAssign {
+                    var: tmp.clone(),
+                    declare: true,
+                    receiver: receiver.map(Box::new),
+                    callee,
+                    args,
+                });
+                (Expr::Var(tmp), m_ret)
+            } else {
+                self.lower_expr(module, &mattr.value, env, None)?
+            };
+            let Type::Map(mk_ty, mv_ty) = map_ty else {
+                return Err(self.err_at(
+                    module,
+                    stmt_line,
+                    format!(
+                        "`.{m_kind}()` requires a mapping, got `{}`",
+                        map_ty.dafny_name()
+                    ),
+                ));
+            };
+            let map_expr = if is_cheap_scrutinee(&map_raw) {
+                map_raw
+            } else {
+                let tmp = self.fresh_local_name(env, "iter_map");
+                out.push(Stmt::VarDecl {
+                    var: tmp.clone(),
+                    ty: None,
+                    val: map_raw,
+                });
+                Expr::Var(tmp)
+            };
+            let keys_var = self.fresh_local_name(env, "map_keys");
+            env.declared_in_method.insert(keys_var.clone());
+            out.push(Stmt::VarDecl {
+                var: keys_var.clone(),
+                ty: None,
+                val: Expr::MapKeysSeq(Box::new(map_expr.clone())),
+            });
+            let idx_var = self.fresh_index_name(env);
+            env.declared_in_method.insert(idx_var.clone());
+            out.push(Stmt::VarDecl {
+                var: idx_var.clone(),
+                ty: None,
+                val: Expr::IntLit(0),
+            });
+
+            let bounds_inv = format!("0 <= {idx_var} <= |{keys_var}|");
+            let mut invariants = Vec::with_capacity(user_invariants.len() + 1);
+            let mut invariant_locs = Vec::with_capacity(user_inv_locs.len() + 1);
+            if !user_invariants.iter().any(|inv| inv.trim() == bounds_inv) {
+                invariants.push(bounds_inv);
+                invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+            }
+            invariants.extend(user_invariants);
+            invariant_locs.extend(user_inv_locs);
+
+            let mut loop_env = env.clone();
+            loop_env
+                .vars
+                .insert(idx_var.clone(), (idx_var.clone(), Type::Int));
+            loop_env.declared_in_method.insert(idx_var.clone());
+
+            let key_access = Expr::Index {
+                target: Box::new(Expr::Var(keys_var.clone())),
+                index: Box::new(Expr::Var(idx_var.clone())),
+            };
+            let mut body = Vec::new();
+            match m_kind {
+                "items" => {
+                    let py::Expr::Tuple(t) = for_stmt.target.as_ref() else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "`for ... in d.items():` requires a 2-tuple target `k, v`",
+                        ));
+                    };
+                    if t.elts.len() != 2 {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "`for ... in d.items():` requires exactly 2 target variables",
+                        ));
+                    }
+                    let (py::Expr::Name(kn), py::Expr::Name(vn)) = (&t.elts[0], &t.elts[1]) else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "`for ... in d.items():` targets must be simple variable names",
+                        ));
+                    };
+                    let k_py = kn.id.as_str();
+                    let k_bind = if k_py != "_" {
+                        let dn = sanitize_ident(k_py);
+                        loop_env.insert_method_var(k_py.to_string(), dn.clone(), (*mk_ty).clone());
+                        dn
+                    } else {
+                        self.fresh_local_name(&loop_env, "map_k")
+                    };
+                    body.push(Stmt::VarDecl {
+                        var: k_bind.clone(),
+                        ty: None,
+                        val: key_access,
+                    });
+                    let v_py = vn.id.as_str();
+                    if v_py != "_" {
+                        let dn = sanitize_ident(v_py);
+                        loop_env.insert_method_var(v_py.to_string(), dn.clone(), (*mv_ty).clone());
+                        body.push(Stmt::VarDecl {
+                            var: dn,
+                            ty: None,
+                            val: Expr::Index {
+                                target: Box::new(map_expr),
+                                index: Box::new(Expr::Var(k_bind)),
+                            },
+                        });
+                    }
+                }
+                "keys" => {
+                    let py::Expr::Name(kn) = for_stmt.target.as_ref() else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "`for ... in d.keys():` target must be a simple variable name",
+                        ));
+                    };
+                    let k_py = kn.id.as_str();
+                    if k_py != "_" {
+                        let dn = sanitize_ident(k_py);
+                        loop_env.insert_method_var(k_py.to_string(), dn.clone(), (*mk_ty).clone());
+                        body.push(Stmt::VarDecl {
+                            var: dn,
+                            ty: None,
+                            val: key_access,
+                        });
+                    }
+                }
+                "values" => {
+                    let py::Expr::Name(vn) = for_stmt.target.as_ref() else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "`for ... in d.values():` target must be a simple variable name",
+                        ));
+                    };
+                    let v_py = vn.id.as_str();
+                    if v_py != "_" {
+                        let dn = sanitize_ident(v_py);
+                        loop_env.insert_method_var(v_py.to_string(), dn.clone(), (*mv_ty).clone());
+                        body.push(Stmt::VarDecl {
+                            var: dn,
+                            ty: None,
+                            val: Expr::Index {
+                                target: Box::new(map_expr),
+                                index: Box::new(key_access),
+                            },
+                        });
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            let body_stmts: Vec<&py::Stmt> = for_stmt.body.iter().collect();
+            let lowered_body = self.lower_method_stmts(
+                module,
+                &body_stmts,
+                &mut loop_env,
+                ret_ty,
+                inline_specs,
+                stmt_line,
+                stmt_end_line,
+                true,
+            )?;
+            body.extend(lowered_body);
+            body.push(Stmt::Assign {
+                var: idx_var.clone(),
+                val: Expr::BinOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Var(idx_var.clone())),
+                    right: Box::new(Expr::IntLit(1)),
+                },
+            });
+
+            out.push(Stmt::While {
+                cond: Expr::BinOp {
+                    op: BinOp::Lt,
+                    left: Box::new(Expr::Var(idx_var)),
+                    right: Box::new(Expr::Len(Box::new(Expr::Var(keys_var)))),
+                },
+                invariants,
+                invariant_locs,
+                decreases: user_decreases,
+                decreases_locs: user_dec_locs,
+                body,
+            });
+            return Ok(());
+        }
+
+        let (raw_iter_expr, raw_iter_ty) = if let Some((receiver, callee, args, m_ret)) =
+            self.try_lower_direct_method_call(module, &for_stmt.iter, env, stmt_line)?
+        {
+            let tmp = self.fresh_local_name(env, "iter_seq");
+            out.push(Stmt::MethodCallAssign {
+                var: tmp.clone(),
+                declare: true,
+                receiver: receiver.map(Box::new),
+                callee,
+                args,
+            });
+            (Expr::Var(tmp), m_ret)
+        } else {
+            self.lower_expr(module, &for_stmt.iter, env, None)?
+        };
+        let (iter_expr, iter_ty) =
+            self.coerce_tuple_to_seq_if_unifiable(raw_iter_expr, raw_iter_ty, stmt_line)?;
+        let (iter_expr, elem_ty) = match iter_ty {
+            Type::Seq(inner) => (iter_expr, inner),
+            Type::Set(inner) => (Expr::SetToSeq(Box::new(iter_expr)), inner),
+            Type::Map(mk, _) => (Expr::MapKeysSeq(Box::new(iter_expr)), mk),
+            other => {
+                return Err(self.err_at(
+                    module,
+                    stmt_line,
+                    format!(
+                        "`for` loop iterable must be a sequence, set, or mapping, got `{}`",
+                        other.dafny_name()
+                    ),
+                ));
+            }
+        };
+
+        // Keep simple Var/FieldAccess chains directly (so user invariants like
+        // `0 <= i <= |requested.values|` work naturally); bind complex iterables once.
+        let seq_expr = if is_cheap_scrutinee(&iter_expr) {
+            iter_expr
+        } else {
+            let tmp = self.fresh_local_name(env, "iter_seq");
+            out.push(Stmt::VarDecl {
+                var: tmp.clone(),
+                ty: None,
+                val: iter_expr,
+            });
+            Expr::Var(tmp)
+        };
+
+        let idx_var = self.fresh_index_name(env);
+        env.declared_in_method.insert(idx_var.clone());
+        out.push(Stmt::VarDecl {
+            var: idx_var.clone(),
+            ty: None,
+            val: Expr::IntLit(0),
+        });
+
+        let seq_str = format_expr_for_spec(&seq_expr);
+        let bounds_inv = format!("0 <= {idx_var} <= |{seq_str}|");
+        let mut invariants = Vec::with_capacity(user_invariants.len() + 1);
+        let mut invariant_locs = Vec::with_capacity(user_inv_locs.len() + 1);
+        if !user_invariants.iter().any(|inv| inv.trim() == bounds_inv) {
+            invariants.push(bounds_inv);
+            invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+        }
+        invariants.extend(user_invariants);
+        invariant_locs.extend(user_inv_locs);
+
+        // Build loop body: bind target variable(s) from `seq_expr[idx_var]`.
+        let mut loop_env = env.clone();
+        loop_env
+            .vars
+            .insert(idx_var.clone(), (idx_var.clone(), Type::Int));
+        loop_env.declared_in_method.insert(idx_var.clone());
+
+        let elem_access = Expr::Index {
+            target: Box::new(seq_expr.clone()),
+            index: Box::new(Expr::Var(idx_var.clone())),
+        };
+        let mut body = Vec::new();
+        match for_stmt.target.as_ref() {
+            py::Expr::Name(n) => {
+                let py_n = n.id.as_str();
+                if py_n != "_" {
+                    let dn = sanitize_ident(py_n);
+                    loop_env.insert_method_var(py_n.to_string(), dn.clone(), (*elem_ty).clone());
+                    body.push(Stmt::VarDecl {
+                        var: dn,
+                        ty: None,
+                        val: elem_access,
+                    });
+                }
+            }
+            py::Expr::Tuple(t) => {
+                let Type::Tuple(elem_tys) = elem_ty.as_ref() else {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "tuple unpacking in `for` loop requires sequence of tuples",
+                    ));
+                };
+                if elem_tys.len() != t.elts.len() {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "tuple unpacking arity mismatch in `for` loop",
+                    ));
+                }
+                let mut dafny_names = Vec::with_capacity(t.elts.len());
+                for (k, elt) in t.elts.iter().enumerate() {
+                    let py::Expr::Name(n) = elt else {
+                        return Err(self.err_at(
+                            module,
+                            stmt_line,
+                            "nested tuple unpacking in `for` loop is not supported",
+                        ));
+                    };
+                    let py_n = n.id.as_str();
+                    let dn = if py_n == "_" {
+                        self.fresh_local_name(&loop_env, "unused")
+                    } else {
+                        let dn = sanitize_ident(py_n);
+                        loop_env.insert_method_var(
+                            py_n.to_string(),
+                            dn.clone(),
+                            elem_tys[k].clone(),
+                        );
+                        dn
+                    };
+                    dafny_names.push(dn);
+                }
+                body.push(Stmt::TupleUnpackDecl {
+                    vars: dafny_names,
+                    val: elem_access,
+                });
+            }
+            _ => {
+                return Err(self.err_at(module, stmt_line, "unsupported `for` loop target"));
+            }
+        }
+
+        let body_stmts: Vec<&py::Stmt> = for_stmt.body.iter().collect();
+        let lowered_body = self.lower_method_stmts(
+            module,
+            &body_stmts,
+            &mut loop_env,
+            ret_ty,
+            inline_specs,
+            stmt_line,
+            stmt_end_line,
+            true,
+        )?;
+        body.extend(lowered_body);
+
+        // Increment index at bottom of loop body.
+        body.push(Stmt::Assign {
+            var: idx_var.clone(),
+            val: Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var(idx_var.clone())),
+                right: Box::new(Expr::IntLit(1)),
+            },
+        });
+
+        out.push(Stmt::While {
+            cond: Expr::BinOp {
+                op: BinOp::Lt,
+                left: Box::new(Expr::Var(idx_var)),
+                right: Box::new(Expr::Len(Box::new(seq_expr))),
+            },
+            invariants,
+            invariant_locs,
+            decreases: user_decreases,
+            decreases_locs: user_dec_locs,
+            body,
+        });
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_while(
+        &mut self,
+        module: &str,
+        while_stmt: &py::StmtWhile,
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        prev_line: usize,
+        stmt_line: usize,
+        stmt_end_line: usize,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), VerifyError> {
+        let cond = self.lower_as_bool(module, &while_stmt.test, env)?;
+        let first_body_line = while_stmt
+            .body
+            .first()
+            .map(|s| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(s.range().start().to_usize())
+            })
+            .unwrap_or(stmt_end_line + 1);
+
+        let mut invariants = Vec::new();
+        let mut invariant_locs = Vec::new();
+        let mut decreases = Vec::new();
+        let mut decreases_locs = Vec::new();
+        for sp in inline_specs {
+            let in_header = (sp.line > prev_line && sp.line < stmt_line)
+                || (sp.line > stmt_line && sp.line < first_body_line);
+            if !in_header {
+                continue;
+            }
+            match sp.kind {
+                InlineSpecKind::Invariant => {
+                    invariants.push(sp.text.clone());
+                    invariant_locs.push(Some(self.loc_at(module, sp.line)));
+                }
+                InlineSpecKind::Decreases => {
+                    decreases.push(sp.text.clone());
+                    decreases_locs.push(Some(self.loc_at(module, sp.line)));
+                }
+                InlineSpecKind::Assert => {}
+            }
+        }
+
+        let mut loop_env = env.clone();
+        let body_stmts: Vec<&py::Stmt> = while_stmt.body.iter().collect();
+        let body = self.lower_method_stmts(
+            module,
+            &body_stmts,
+            &mut loop_env,
+            ret_ty,
+            inline_specs,
+            stmt_line,
+            stmt_end_line,
+            true,
+        )?;
+        out.push(Stmt::While {
+            cond,
+            invariants,
+            invariant_locs,
+            decreases,
+            decreases_locs,
+            body,
+        });
+        Ok(())
+    }
+
+    /// Lower `d.setdefault(k, default).append(v)`, `d.setdefault(k, default).add(v)`,
+    /// or bare `d.setdefault(k, default)` in imperative method bodies.
+    pub(super) fn try_lower_setdefault_stmt(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        env: &mut LocalEnv,
+        out: &mut Vec<Stmt>,
+        line: usize,
+    ) -> Result<bool, VerifyError> {
+        let py::Expr::Call(outer_call) = expr else {
+            return Ok(false);
+        };
+        let py::Expr::Attribute(outer_attr) = outer_call.func.as_ref() else {
+            return Ok(false);
+        };
+        let outer_method = outer_attr.attr.as_str();
+
+        // Case 1: `d.setdefault(k, default).append(v)` or `.add(v)`
+        if matches!(outer_method, "append" | "add")
+            && outer_call.arguments.args.len() == 1
+            && outer_call.arguments.keywords.is_empty()
+            && let py::Expr::Call(sd_call) = outer_attr.value.as_ref()
+            && let py::Expr::Attribute(sd_attr) = sd_call.func.as_ref()
+            && sd_attr.attr.as_str() == "setdefault"
+            && sd_call.arguments.args.len() == 2
+            && sd_call.arguments.keywords.is_empty()
+            && let py::Expr::Name(map_name) = sd_attr.value.as_ref()
+        {
+            let map_py = map_name.id.as_str();
+            let Some((dafny_map, Type::Map(k_ty, v_ty))) = env.vars.get(map_py).cloned() else {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `.setdefault(...)` target `{map_py}` must be a local dict"
+                )));
+            };
+            let (k_expr, k_actual) =
+                self.lower_expr(module, &sd_call.arguments.args[0], env, Some(&k_ty))?;
+            let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, line)?;
+            let (def_expr, def_actual) =
+                self.lower_expr(module, &sd_call.arguments.args[1], env, Some(&v_ty))?;
+            let def_expr = self.coerce_expr(def_expr, &def_actual, &v_ty, line)?;
+
+            let k_ref = if is_cheap_scrutinee(&k_expr) {
+                k_expr
+            } else {
+                let k_tmp = self.fresh_local_name(env, "sd_key");
+                env.declared_in_method.insert(k_tmp.clone());
+                out.push(Stmt::VarDecl {
+                    var: k_tmp.clone(),
+                    ty: None,
+                    val: k_expr,
+                });
+                Expr::Var(k_tmp)
+            };
+
+            out.push(Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::NotIn,
+                    left: Box::new(k_ref.clone()),
+                    right: Box::new(Expr::Var(dafny_map.clone())),
+                },
+                then_body: vec![Stmt::Assign {
+                    var: dafny_map.clone(),
+                    val: Expr::MapUpdate {
+                        map: Box::new(Expr::Var(dafny_map.clone())),
+                        key: Box::new(k_ref.clone()),
+                        val: Box::new(def_expr),
+                    },
+                }],
+                else_body: Vec::new(),
+            });
+
+            match (outer_method, v_ty.as_ref()) {
+                ("append", Type::Seq(elem_ty)) => {
+                    let (item_expr, item_ty) =
+                        self.lower_expr(module, &outer_call.arguments.args[0], env, Some(elem_ty))?;
+                    let item_expr = self.coerce_expr(item_expr, &item_ty, elem_ty, line)?;
+                    out.push(Stmt::Assign {
+                        var: dafny_map.clone(),
+                        val: Expr::MapUpdate {
+                            map: Box::new(Expr::Var(dafny_map.clone())),
+                            key: Box::new(k_ref.clone()),
+                            val: Box::new(Expr::BinOp {
+                                op: BinOp::Add,
+                                left: Box::new(Expr::Index {
+                                    target: Box::new(Expr::Var(dafny_map)),
+                                    index: Box::new(k_ref),
+                                }),
+                                right: Box::new(Expr::SeqLit(vec![item_expr])),
+                            }),
+                        },
+                    });
+                    return Ok(true);
+                }
+                ("add", Type::Set(elem_ty)) => {
+                    let (item_expr, item_ty) =
+                        self.lower_expr(module, &outer_call.arguments.args[0], env, Some(elem_ty))?;
+                    let item_expr = self.coerce_expr(item_expr, &item_ty, elem_ty, line)?;
+                    out.push(Stmt::Assign {
+                        var: dafny_map.clone(),
+                        val: Expr::MapUpdate {
+                            map: Box::new(Expr::Var(dafny_map.clone())),
+                            key: Box::new(k_ref.clone()),
+                            val: Box::new(Expr::BinOp {
+                                op: BinOp::SetUnion,
+                                left: Box::new(Expr::Index {
+                                    target: Box::new(Expr::Var(dafny_map)),
+                                    index: Box::new(k_ref),
+                                }),
+                                right: Box::new(Expr::SetLit(vec![item_expr])),
+                            }),
+                        },
+                    });
+                    return Ok(true);
+                }
+                _ => {
+                    return Err(VerifyError::new(format!(
+                        "line {line}: `.setdefault(...).{outer_method}(...)` incompatible with value type `{}`",
+                        v_ty.dafny_name()
+                    )));
+                }
+            }
+        }
+
+        // Case 2: bare `d.setdefault(k, default)`
+        if outer_method == "setdefault"
+            && outer_call.arguments.args.len() == 2
+            && outer_call.arguments.keywords.is_empty()
+            && let py::Expr::Name(map_name) = outer_attr.value.as_ref()
+        {
+            let map_py = map_name.id.as_str();
+            let Some((dafny_map, Type::Map(k_ty, v_ty))) = env.vars.get(map_py).cloned() else {
+                return Err(VerifyError::new(format!(
+                    "line {line}: `.setdefault(...)` target `{map_py}` must be a local dict"
+                )));
+            };
+            let (k_expr, k_actual) =
+                self.lower_expr(module, &outer_call.arguments.args[0], env, Some(&k_ty))?;
+            let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, line)?;
+            let (def_expr, def_actual) =
+                self.lower_expr(module, &outer_call.arguments.args[1], env, Some(&v_ty))?;
+            let def_expr = self.coerce_expr(def_expr, &def_actual, &v_ty, line)?;
+            let k_ref = if is_cheap_scrutinee(&k_expr) {
+                k_expr
+            } else {
+                let k_tmp = self.fresh_local_name(env, "sd_key");
+                env.declared_in_method.insert(k_tmp.clone());
+                out.push(Stmt::VarDecl {
+                    var: k_tmp.clone(),
+                    ty: None,
+                    val: k_expr,
+                });
+                Expr::Var(k_tmp)
+            };
+            out.push(Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::NotIn,
+                    left: Box::new(k_ref.clone()),
+                    right: Box::new(Expr::Var(dafny_map.clone())),
+                },
+                then_body: vec![Stmt::Assign {
+                    var: dafny_map.clone(),
+                    val: Expr::MapUpdate {
+                        map: Box::new(Expr::Var(dafny_map)),
+                        key: Box::new(k_ref),
+                        val: Box::new(def_expr),
+                    },
+                }],
+                else_body: Vec::new(),
+            });
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    /// Lower `x = d.setdefault(k, default)` in imperative method bodies.
+    pub(super) fn try_lower_setdefault_assign(
+        &mut self,
+        module: &str,
+        target_py: &str,
+        val_ast: &py::Expr,
+        env: &mut LocalEnv,
+        out: &mut Vec<Stmt>,
+        line: usize,
+    ) -> Result<bool, VerifyError> {
+        let py::Expr::Call(sd_call) = val_ast else {
+            return Ok(false);
+        };
+        let py::Expr::Attribute(sd_attr) = sd_call.func.as_ref() else {
+            return Ok(false);
+        };
+        if sd_attr.attr.as_str() != "setdefault"
+            || sd_call.arguments.args.len() != 2
+            || !sd_call.arguments.keywords.is_empty()
+        {
+            return Ok(false);
+        }
+        let py::Expr::Name(map_name) = sd_attr.value.as_ref() else {
+            return Ok(false);
+        };
+        let map_py = map_name.id.as_str();
+        let Some((dafny_map, Type::Map(k_ty, v_ty))) = env.vars.get(map_py).cloned() else {
+            return Err(VerifyError::new(format!(
+                "line {line}: `.setdefault(...)` target `{map_py}` must be a local dict"
+            )));
+        };
+        let (k_expr, k_actual) =
+            self.lower_expr(module, &sd_call.arguments.args[0], env, Some(&k_ty))?;
+        let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, line)?;
+        let (def_expr, def_actual) =
+            self.lower_expr(module, &sd_call.arguments.args[1], env, Some(&v_ty))?;
+        let def_expr = self.coerce_expr(def_expr, &def_actual, &v_ty, line)?;
+        let k_ref = if is_cheap_scrutinee(&k_expr) {
+            k_expr
+        } else {
+            let k_tmp = self.fresh_local_name(env, "sd_key");
+            env.declared_in_method.insert(k_tmp.clone());
+            out.push(Stmt::VarDecl {
+                var: k_tmp.clone(),
+                ty: None,
+                val: k_expr,
+            });
+            Expr::Var(k_tmp)
+        };
+        out.push(Stmt::If {
+            cond: Expr::BinOp {
+                op: BinOp::NotIn,
+                left: Box::new(k_ref.clone()),
+                right: Box::new(Expr::Var(dafny_map.clone())),
+            },
+            then_body: vec![Stmt::Assign {
+                var: dafny_map.clone(),
+                val: Expr::MapUpdate {
+                    map: Box::new(Expr::Var(dafny_map.clone())),
+                    key: Box::new(k_ref.clone()),
+                    val: Box::new(def_expr),
+                },
+            }],
+            else_body: Vec::new(),
+        });
+        let lookup = Expr::Index {
+            target: Box::new(Expr::Var(dafny_map)),
+            index: Box::new(k_ref),
+        };
+        let dafny_var = sanitize_ident(target_py);
+        if env.declared_in_method.contains(target_py) {
+            env.clear_narrowing_for(target_py);
+            out.push(Stmt::Assign {
+                var: dafny_var,
+                val: lookup,
+            });
+        } else {
+            env.insert_method_var(target_py.to_string(), dafny_var.clone(), (*v_ty).clone());
+            out.push(Stmt::VarDecl {
+                var: dafny_var,
+                ty: None,
+                val: lookup,
+            });
+        }
+        Ok(true)
+    }
+
+    pub(super) fn try_lower_direct_method_call(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Option<DirectMethodCall>, VerifyError> {
+        let py::Expr::Call(call) = expr else {
+            return Ok(None);
+        };
+        if let py::Expr::Attribute(attr) = call.func.as_ref() {
+            let method = attr.attr.as_str();
+            // `cls.<classmethod>(...)` inside a `@classmethod`
+            if let py::Expr::Name(base) = attr.value.as_ref()
+                && base.id.as_str() == "cls"
+                && let Some(ref dc_name) = env.current_cls
+                && self
+                    .dataclass_meta
+                    .get(dc_name)
+                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+            {
+                let dc_mod = self.dataclass_meta[dc_name].module.clone();
+                let (dafny_m, param_metas, ret_ty) =
+                    self.ensure_dataclass_method(dc_name, method)?;
+                if self
+                    .dataclass_method_is_method
+                    .get(&(dc_name.clone(), method.to_string()))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &dc_mod,
+                        &format!("{dc_name}.{method}"),
+                        &param_metas
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok(Some((None, format!("{dc_name}.{dafny_m}"), args, ret_ty)));
+                }
+            }
+            // `ClassName.<classmethod>(...)` when target classmethod is a Dafny `method`
+            if let py::Expr::Name(base) = attr.value.as_ref()
+                && !env.vars.contains_key(base.id.as_str())
+                && base.id.as_str() != "self"
+                && base.id.as_str() != "cls"
+                && let Some(ResolvedSymbol::Class {
+                    module: def_mod,
+                    stmt_idx,
+                }) = self.loader.resolve_symbol(module, base.id.as_str())?
+            {
+                let ty = self.register_class_type(&def_mod, stmt_idx)?;
+                if let Type::Dataclass(dc_name) = ty
+                    && self
+                        .dataclass_meta
+                        .get(&dc_name)
+                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                {
+                    let dc_mod = self.dataclass_meta[&dc_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_dataclass_method(&dc_name, method)?;
+                    if self
+                        .dataclass_method_is_method
+                        .get(&(dc_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        let args = self.lower_bound_call_args(
+                            module,
+                            &dc_mod,
+                            &format!("{dc_name}.{method}"),
+                            &param_metas
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.py_name.clone(),
+                                        p.ty.clone(),
+                                        p.default_expr.clone(),
+                                        true,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            &call.arguments,
+                            env,
+                            line,
+                        )?;
+                        return Ok(Some((None, format!("{dc_name}.{dafny_m}"), args, ret_ty)));
+                    }
+                }
+                return Ok(None);
+            }
+            // Skip module-qualified stdlib calls (`math.ceil`, `uuid.uuid5`, etc.)
+            if let py::Expr::Name(mod_alias) = attr.value.as_ref()
+                && !env.vars.contains_key(mod_alias.id.as_str())
+                && mod_alias.id.as_str() != "self"
+                && mod_alias.id.as_str() != "cls"
+                && self
+                    .loader
+                    .get(module)
+                    .module_imports
+                    .contains_key(mod_alias.id.as_str())
+            {
+                return Ok(None);
+            }
+            // Instance method call `obj.method(...)` when target is a Dafny `method`
+            if let Ok((recv_expr, recv_ty)) = self.lower_expr(module, &attr.value, env, None) {
+                if let Type::Dataclass(ref dc_name) = recv_ty
+                    && self
+                        .dataclass_meta
+                        .get(dc_name)
+                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| !mm.is_classmethod))
+                {
+                    let dc_mod = self.dataclass_meta[dc_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_dataclass_method(dc_name, method)?;
+                    if self
+                        .dataclass_method_is_method
+                        .get(&(dc_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        let args = self.lower_bound_call_args(
+                            module,
+                            &dc_mod,
+                            &format!("{dc_name}.{method}"),
+                            &param_metas
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.py_name.clone(),
+                                        p.ty.clone(),
+                                        p.default_expr.clone(),
+                                        true,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            &call.arguments,
+                            env,
+                            line,
+                        )?;
+                        return Ok(Some((Some(recv_expr), dafny_m, args, ret_ty)));
+                    }
+                }
+                if let Type::Enum(ref enum_name) = recv_ty
+                    && self
+                        .enum_meta
+                        .get(enum_name)
+                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| !mm.is_classmethod))
+                {
+                    let enum_mod = self.enum_meta[enum_name].module.clone();
+                    let (dafny_m, param_metas, ret_ty) =
+                        self.ensure_enum_method(enum_name, method)?;
+                    if self
+                        .enum_method_is_method
+                        .get(&(enum_name.clone(), method.to_string()))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        let args = self.lower_bound_call_args(
+                            module,
+                            &enum_mod,
+                            &format!("{enum_name}.{method}"),
+                            &param_metas
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.py_name.clone(),
+                                        p.ty.clone(),
+                                        p.default_expr.clone(),
+                                        true,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            &call.arguments,
+                            env,
+                            line,
+                        )?;
+                        return Ok(Some((Some(recv_expr), dafny_m, args, ret_ty)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        let py::Expr::Name(callee) = call.func.as_ref() else {
+            return Ok(None);
+        };
+        let callee_name = callee.id.as_str();
+        let Some(ResolvedSymbol::Function {
+            module: def_mod,
+            stmt_idx,
+        }) = self.loader.resolve_symbol(module, callee_name)?
+        else {
+            return Ok(None);
+        };
+        let meta = self.register_fn_sig(&def_mod, callee_name, stmt_idx)?;
+        if !meta.is_method {
+            return Ok(None);
+        }
+        self.enqueue_fn((def_mod.clone(), callee_name.to_string()));
+        let args = self.lower_bound_call_args(
+            module,
+            &meta.module,
+            callee_name,
+            &meta
+                .params
+                .iter()
+                .map(|p| {
+                    (
+                        p.py_name.clone(),
+                        p.ty.clone(),
+                        p.default_expr.clone(),
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            &call.arguments,
+            env,
+            line,
+        )?;
+        Ok(Some((None, meta.name, args, meta.ret_ty)))
+    }
+
+    pub(super) fn fresh_local_name(&self, env: &LocalEnv, base: &str) -> String {
+        if !env.has_dafny_name(base) {
+            return base.to_string();
+        }
+        let mut n = 0;
+        loop {
+            let cand = format!("{base}_{n}");
+            if !env.has_dafny_name(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    pub(super) fn fresh_index_name(&self, env: &LocalEnv) -> String {
+        if !env.has_dafny_name("i") {
+            return "i".to_string();
+        }
+        let mut n = 1;
+        loop {
+            let cand = format!("i_{n}");
+            if !env.has_dafny_name(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+}

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use leesh_rust::{
     engine,
     model::{Finding, relative_name},
-    reporting, workspace,
+    reporting, verify, workspace,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -91,6 +91,67 @@ enum Command {
         kind: String,
         #[arg(long,default_value="domains",value_parser=["domains","hexagonal","flat","boundary","test-support"])]
         layout: String,
+    },
+    /// Formally verify pure Python modules via Dafny 4.11 (experimental).
+    #[command(after_long_help = "\
+Directives (`#@` comments):
+  #@ verify              Opt-in selective mode: verify marked functions/methods (+ callees)
+  #@ requires <expr>     Precondition (Dafny syntax; `self.` rewritten to `this.` on methods)
+  #@ ensures <expr>      Postcondition (binds return value as `result`)
+  #@ invariant <expr>    Loop invariant (before or at top of `for`/`while` body)
+  #@ decreases <expr>    Termination metric for recursive functions or loops
+  #@ assert <expr>       Inline proof hint / assertion
+  #@ spec <dafny_decl>   Module-level ghost predicate/function/lemma/const (`ghost` auto-added)
+  #@ assume_pure         Treat function/method as an uninterpreted `{:axiom}` leaf
+
+Common prelude types & helpers:
+  Option<T> (None | Some(value)), Result<T, E> (Ok(value) | Err(error)), Unit, UUID, Bytes
+  Date, DateTime, TimeDelta (auto-scaled to seconds or microseconds), DateOf, Weekday, DATE_MAX
+  Strip, Casefold, StripCasefold, Lower, CollapseWhitespace, StartsWith, EndsWith, JoinStr
+  MinInt, MaxInt, MinReal, MaxReal, MathCeil, PowInt, PyFloorDiv, PyIntFromReal")]
+    Verify {
+        #[command(subcommand)]
+        action: VerifyCommand,
+    },
+}
+#[derive(Subcommand)]
+enum VerifyCommand {
+    /// Generate `.dfy.gen` files from Python modules without invoking Dafny.
+    Gen {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+    },
+    /// Generate `.dfy.gen` files and verify them with `dafny verify` (source-mapped diagnostics).
+    Check {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        dafny: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        #[arg(long)]
+        forbid_auto_axioms: bool,
+    },
+    /// Inspect every top-level function and class method independently (READY vs BLOCKED).
+    Inspect {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Download and install pinned Dafny 4.11.0 into the managed cache (SHA-256 verified).
+    Setup {
+        #[arg(long)]
+        force: bool,
     },
 }
 fn absolute(path: &Path) -> PathBuf {
@@ -393,6 +454,43 @@ fn execute(command: Command) -> Result<u8, String> {
             println!("wrote {}; run `leesh check` next", path.display());
             Ok(0)
         }
+        Command::Verify { action } => match action {
+            VerifyCommand::Gen {
+                paths,
+                root,
+                out,
+                jobs,
+            } => verify::run_gen(&verify::VerifyOptions {
+                paths,
+                root,
+                out,
+                dafny: None,
+                jobs: jobs.map(usize::from),
+                timeout_seconds: None,
+                forbid_auto_axioms: false,
+            }),
+            VerifyCommand::Check {
+                paths,
+                root,
+                out,
+                dafny,
+                jobs,
+                timeout,
+                forbid_auto_axioms,
+            } => verify::run_check(&verify::VerifyOptions {
+                paths,
+                root,
+                out,
+                dafny,
+                jobs: jobs.map(usize::from),
+                timeout_seconds: timeout,
+                forbid_auto_axioms,
+            }),
+            VerifyCommand::Inspect { paths, root } => {
+                verify::run_inspect(&verify::InspectOptions { paths, root })
+            }
+            VerifyCommand::Setup { force } => verify::run_setup(force),
+        },
     }
 }
 // Match Python's text-mode file writes on each platform.

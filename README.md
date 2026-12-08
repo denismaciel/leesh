@@ -41,7 +41,7 @@ With [pre-commit](https://pre-commit.com/):
 ```yaml
 repos:
   - repo: https://github.com/denismaciel/leesh
-    rev: v0.23.0
+    rev: v0.24.0
     hooks:
       - id: leesh
 ```
@@ -62,6 +62,8 @@ leesh baseline                # record current findings so only new ones fail
 leesh classify src            # show each file's layer and matching glob
 leesh explain LIT101          # print a rule's documentation
 leesh rules                   # list all rules
+leesh verify inspect src      # check formal-verification readiness (experimental)
+leesh verify check            # formally verify #@ specs with Dafny (experimental)
 ```
 
 ## How it works
@@ -112,10 +114,23 @@ Describe your current layout before moving files: define a custom layout or cust
 2. Record intentional exceptions in `leesh.toml` (`[[allowed_dependencies]]`, `[[ignore]]`, `[conventions]`), each with a documented `reason`.
 3. Set `workspace.baseline` and run `leesh baseline`. `leesh check` then fails only on new findings and on stale baseline entries until you run `leesh baseline --prune`, so the baseline only shrinks.
 
+## Formal verification (experimental)
+
+Because `leesh check` enforces pure, typed, frozen `core` modules, `leesh verify` can translate annotated `core` functions directly into Dafny 4.11 and prove `#@ requires` / `#@ ensures` / `#@ invariant` contracts with Z3 — with zero runtime overhead and zero edits to executable Python.
+
+```bash
+leesh verify setup            # download & verify pinned Dafny 4.11.0 (optional; or use Nix/Homebrew)
+leesh verify inspect src/app/orders/core.py
+leesh verify check            # auto-discovers files with #@ verify and checks them in parallel
+```
+
+See [Formal verification guide](docs/verify.md) for the `#@` specification DSL, supported Python subset, and CI setup.
+
 ## Reference
 
 - [Rules reference](docs/rules.md)
 - [Configuration reference](docs/configuration.md)
+- [Formal verification guide (experimental)](docs/verify.md)
 - [Changelog](CHANGELOG.md)
 
 ## Development
