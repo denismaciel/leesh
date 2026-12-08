@@ -144,6 +144,9 @@ enum VerifyCommand {
         timeout: Option<u64>,
         #[arg(long)]
         forbid_auto_axioms: bool,
+        /// Fail verification if any module relies on any trusted axiom (auto-axiom, `#@ assume_pure`, or generated axiom).
+        #[arg(long)]
+        forbid_all_axioms: bool,
         /// Only verify files changed in git (optionally relative to BASE ref).
         #[arg(long, num_args = 0..=1, value_name = "BASE")]
         changed: Option<Option<String>>,
@@ -176,6 +179,62 @@ enum VerifyCommand {
         /// Only summarize files changed in git (optionally relative to BASE ref).
         #[arg(long, num_args = 0..=1, value_name = "BASE")]
         changed: Option<Option<String>>,
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+    /// Manage the deterministic verification trust ledger (`verify-trust.lock`).
+    Trust {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Write/update the trust lockfile (defaults to `verify-trust.lock`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = verify::DEFAULT_TRUST_LOCKFILE,
+            value_name = "PATH",
+            conflicts_with = "check"
+        )]
+        write: Option<PathBuf>,
+        /// Check live trust entries against the trust lockfile (defaults to `verify-trust.lock`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = verify::DEFAULT_TRUST_LOCKFILE,
+            value_name = "PATH",
+            conflicts_with = "write"
+        )]
+        check: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+    },
+    /// Mutate verified IR bodies and run Dafny to detect weak specifications (surviving mutants).
+    Mutate {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        dafny: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+        /// Maximum number of mutants to test per module.
+        #[arg(
+            long,
+            default_value_t = verify::mutate::DEFAULT_MAX_MUTANTS as u32,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_mutants: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Only mutate files changed in git (optionally relative to BASE ref).
+        #[arg(long, num_args = 0..=1, value_name = "BASE")]
+        changed: Option<Option<String>>,
+        /// Exit non-zero if any mutant survives (for CI gating).
+        #[arg(long)]
+        fail_on_survivor: bool,
+        /// Automatically install pinned Dafny via `leesh verify setup` if missing.
+        #[arg(long)]
+        auto_setup: bool,
     },
     /// Lint verification specs and `.verify.dfy` sidecars for orphan/stale files, proof escapes, and unused helpers.
     Lint {
@@ -516,6 +575,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs: jobs.map(usize::from),
                 timeout_seconds: None,
                 forbid_auto_axioms: false,
+                forbid_all_axioms: false,
                 changed,
                 auto_setup: false,
                 counterexamples: None,
@@ -530,6 +590,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs,
                 timeout,
                 forbid_auto_axioms,
+                forbid_all_axioms,
                 changed,
                 auto_setup,
                 no_counterexamples,
@@ -543,6 +604,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs: jobs.map(usize::from),
                 timeout_seconds: timeout,
                 forbid_auto_axioms,
+                forbid_all_axioms,
                 changed,
                 auto_setup,
                 counterexamples: if no_counterexamples {
@@ -561,11 +623,60 @@ fn execute(command: Command) -> Result<u8, String> {
                 root,
                 jobs,
                 changed,
+                format,
             } => verify::run_summary(&verify::SummaryOptions {
                 paths,
                 root,
                 jobs: jobs.map(usize::from),
                 changed,
+                format,
+            }),
+            VerifyCommand::Trust {
+                paths,
+                root,
+                write,
+                check,
+                jobs,
+            } => {
+                let (mode, lockfile) = match (write, check) {
+                    (Some(p), None) => (verify::TrustMode::Write, p),
+                    (None, Some(p)) => (verify::TrustMode::Check, p),
+                    (None, None) => {
+                        return Err(
+                            "specify either `--write [PATH]` or `--check [PATH]` for `leesh verify trust`"
+                                .into(),
+                        );
+                    }
+                    (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents both"),
+                };
+                verify::run_trust(&verify::TrustOptions {
+                    paths,
+                    root,
+                    lockfile,
+                    mode,
+                    jobs: jobs.map(usize::from),
+                })
+            }
+            VerifyCommand::Mutate {
+                paths,
+                root,
+                dafny,
+                jobs,
+                max_mutants,
+                timeout,
+                changed,
+                fail_on_survivor,
+                auto_setup,
+            } => verify::run_mutate(&verify::MutateOptions {
+                paths,
+                root,
+                dafny,
+                jobs: jobs.map(usize::from),
+                max_mutants: max_mutants as usize,
+                timeout_seconds: timeout,
+                changed,
+                fail_on_survivor,
+                auto_setup,
             }),
             VerifyCommand::Lint {
                 paths,

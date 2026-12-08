@@ -168,13 +168,64 @@ pub(crate) fn brace_delta(text: &str) -> i32 {
     delta
 }
 
+/// Return the set of 1-based line numbers containing actual Python comment tokens.
+/// Returns `None` if Python parsing fails (caller falls back to raw line scanning).
+fn python_comment_lines(source: &str) -> Option<HashSet<usize>> {
+    let parsed = ruff_python_parser::parse_module(source).ok()?;
+    let line_index = LineIndex::new(source);
+    let mut lines = HashSet::new();
+    for tok in parsed.tokens() {
+        if tok.kind() == py::token::TokenKind::Comment {
+            lines.insert(line_index.line_of(tok.range().start().to_usize()));
+        }
+    }
+    Some(lines)
+}
+
+/// Fast check for whether `source` contains any real Python comment line starting a known
+/// `#@` / `# @` verification directive (`verify`, `requires`, `ensures`, `invariant`,
+/// `decreases`, `assert`, `spec`, `assume_pure`). Ignores string literals and commented-out
+/// decorators like `# @dataclass`.
+pub fn file_has_any_known_directive(source: &str) -> bool {
+    if !source.contains("#@") && !source.contains("# @") {
+        return false;
+    }
+    let comment_lines = python_comment_lines(source);
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some(ref comments) = comment_lines
+            && !comments.contains(&line_no)
+        {
+            continue;
+        }
+        let trimmed = raw_line.trim_start();
+        let after_at = if let Some(rest) = trimmed.strip_prefix("#@") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("# @") {
+            rest
+        } else {
+            continue;
+        };
+        if parse_directive_head(after_at, false).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract raw `#@` (or Ruff-formatted `# @`) directives from Python source text.
 pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
+    let comment_lines = python_comment_lines(source);
     let mut directives: Vec<RawDirective> = Vec::new();
     let mut open_braces = 0i32;
     let mut last_comment_line: Option<usize> = None;
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx + 1;
+        if let Some(ref comments) = comment_lines
+            && !comments.contains(&line_no)
+        {
+            continue;
+        }
         let trimmed = raw_line.trim_start();
         let (after_at, is_spaced_prefix) = if let Some(rest) = trimmed.strip_prefix("#@") {
             (rest, false)
@@ -640,5 +691,27 @@ def extra_space_unspaced(z: int) -> int:
     fn rejects_unknown_ruff_spaced_directive() {
         let err = parse_raw_directives("# @ bogus foo\ndef f() -> int: return 1\n").unwrap_err();
         assert!(err.contains("unknown or misplaced"));
+    }
+
+    #[test]
+    fn ignores_directives_inside_multiline_strings() {
+        let src = r#"
+DOC = '''
+# @ verify
+# @ requires false
+'''
+def f(x: int) -> int:
+    return x
+"#;
+        assert!(!file_has_any_known_directive(src));
+        assert!(parse_raw_directives(src).unwrap().is_empty());
+
+        let real = "# @ requires x > 0\n\ndef f(x: int) -> int:\n    return x\n";
+        assert!(file_has_any_known_directive(real));
+        let parsed = ruff_python_parser::parse_module(real).unwrap();
+        let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+        let line_index = LineIndex::new(real);
+        let err = extract_file_specs(real, &stmts, &line_index).unwrap_err();
+        assert!(err.contains("not attached to any `def`"));
     }
 }
