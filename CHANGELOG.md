@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.27.0
+
+### Formal Verification Wave 2 Extensions (`leesh verify` & `leesh.pytest_verify`)
+
+Broadens real-world pure Python coverage across service classes, Pydantic models, pattern matching, collections/strings/UUIDs, and runtime contract checking without compromising soundness.
+
+- **Service-class discovery & type system:**
+  - Supports `@staticmethod` on non-dataclass service classes in selective `# @ verify` mode, plus default discovery of `@classmethod` and `@staticmethod`.
+  - Lowers frozen/pure Pydantic `BaseModel` and `StrictModel` classes as records, unwraps `typing.Annotated[T, ...]`, lowers PEP 695 generic type aliases (`type Alias[T] = ...`), flattens nested unions (preserving `Option<NamedAlias>`), and emits automatic domain preconditions for `Literal[...]` parameters.
+- **Pattern matching & parsing:**
+  - Supports `match`/`case` capture variables inside `if` guards, OR-pattern sub-union narrowing & coercion, guarded-arm exhaustiveness tracking, and `try: UUID(x) except ValueError:` parsing.
+- **Collections, strings, UUIDs, & lowering fixes:**
+  - Adds local sequence subscript assignment (`xs[-1] = val`), lexicographic tuple `sorted()` and tuple comparisons (`UuidLt`/`StrLt`), `SeqReversed` prelude for `reversed()`, `set.intersection`/`.union`/`.difference`/`.update`, trigger-clean `SeqToSet` for `set(...)`, `sum` over `bool`, `max`/`min(..., default=None)`, `uuid.uuid5` + `NAMESPACE_*`, and `str.rsplit`/`rpartition`/`removeprefix`/`removesuffix`/`isalnum` (with axiom-free `ContainsStr` postconditions).
+  - Auto-stubs unverified imported pure leaf helpers, fixes spec `.field` scanning, and renames local `result` variables cleanly to avoid colliding with the postcondition return binder.
+- **Pytest runtime contract bridge (`leesh.pytest_verify`) fixes:**
+  - Fixes `.value(...)` method calls, `Option<StrEnum>.value` vs `Enum.value` evaluation, `Seq_*` union discriminators, `tuple == list` equality, `TypeAliasType.Variant` & `py_*` private-member lookup, and `@staticmethod`/`@classmethod` wrapping.
+
 ## 0.26.0
 
 ### Verification Meta-Linter, Sidecar Stub Generator & Pytest Runtime Contract Bridge

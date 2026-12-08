@@ -118,6 +118,11 @@ pub struct PreludeNeeds {
     pub uuid_hex: bool,
     pub uuid_to_str: bool,
     pub uuid5: bool,
+    pub parse_uuid: bool,
+    pub uuid_ns_url: bool,
+    pub uuid_ns_dns: bool,
+    pub uuid_ns_oid: bool,
+    pub uuid_ns_x500: bool,
     pub int_to_str: bool,
     pub real_to_str: bool,
     pub starts_with: bool,
@@ -128,6 +133,9 @@ pub struct PreludeNeeds {
     pub rstrip: bool,
     pub lstrip: bool,
     pub split_first: bool,
+    pub rsplit_first: bool,
+    pub rpartition: bool,
+    pub isalnum: bool,
     pub collapse_whitespace: bool,
     pub slice_prefix: bool,
     pub slice_suffix: bool,
@@ -149,7 +157,11 @@ pub struct PreludeNeeds {
     pub pow_int: bool,
     pub map_keys_seq: bool,
     pub set_to_seq: bool,
+    pub seq_to_set: bool,
+    pub seq_reversed: bool,
     pub dedupe_seq: bool,
+    pub str_lt: bool,
+    pub uuid_lt: bool,
 }
 
 impl PreludeNeeds {
@@ -499,6 +511,11 @@ pub enum Expr {
         key: Box<Expr>,
         val: Box<Expr>,
     },
+    SeqUpdate {
+        seq: Box<Expr>,
+        index: Box<Expr>,
+        val: Box<Expr>,
+    },
     MapKeys(Box<Expr>),
     MapComp {
         var: String,
@@ -552,7 +569,11 @@ pub enum Expr {
     },
     MapKeysSeq(Box<Expr>),
     SetToSeq(Box<Expr>),
+    SeqToSet(Box<Expr>),
+    SeqReversed(Box<Expr>),
     DedupeSeq(Box<Expr>),
+    StrLt(Box<Expr>, Box<Expr>),
+    UuidLt(Box<Expr>, Box<Expr>),
     TimeCtor {
         hour: Option<Box<Expr>>,
         minute: Option<Box<Expr>>,
@@ -576,6 +597,15 @@ pub enum Expr {
         s: Box<Expr>,
         sep: Box<Expr>,
     },
+    RsplitFirst {
+        s: Box<Expr>,
+        sep: Box<Expr>,
+    },
+    Rpartition {
+        s: Box<Expr>,
+        sep: Box<Expr>,
+    },
+    IsAlnum(Box<Expr>),
     CollapseWhitespace(Box<Expr>),
     SlicePrefix {
         s: Box<Expr>,
@@ -619,6 +649,8 @@ pub enum Expr {
     DateMax,
     UuidHex(Box<Expr>),
     UuidToString(Box<Expr>),
+    ParseUuid(Box<Expr>),
+    UuidNamespace(String),
     Uuid5 {
         ns: Box<Expr>,
         name: Box<Expr>,

@@ -494,8 +494,8 @@ fn build_inspect_ready_from_raw(
     }
 
     let dafny_name = match owner {
-        Some(cls) => format!("{cls}.{}", decl.name),
-        None => decl.name.clone(),
+        Some(cls) if !cls.is_empty() => format!("{cls}.{}", decl.name),
+        _ => decl.name.clone(),
     };
     let params = decl
         .params
@@ -582,6 +582,33 @@ impl Lowerer {
         method_name: &str,
     ) -> Result<(String, FunctionDecl), VerifyError> {
         let target_mod = self.target_module.clone();
+        if let Some((class_py_name, body_idx)) =
+            self.find_standalone_staticmethod(&target_mod, class_idx, method_name)
+        {
+            let key_name = format!("{class_py_name}.{method_name}");
+            let key = (target_mod.clone(), key_name.clone());
+            self.seeded_verify_fns.insert(key.clone());
+            let meta = self.register_static_class_method(
+                &target_mod,
+                class_idx,
+                body_idx,
+                &class_py_name,
+                method_name,
+            )?;
+            self.enqueue_fn(key);
+            self.drain_fn_worklist()?;
+            let unions = self.finalize_unions();
+            self.recompute_prelude(&unions, &[]);
+            let decl = self
+                .functions
+                .iter()
+                .find(|f| f.name == meta.name)
+                .cloned()
+                .ok_or_else(|| {
+                    VerifyError::new(format!("internal: `{}` not lowered", meta.name))
+                })?;
+            return Ok((String::new(), decl));
+        }
         let ty = self.register_class_type(&target_mod, class_idx)?;
         let (owner_name, dafny_method) = match ty {
             Type::Dataclass(dc_name) => {

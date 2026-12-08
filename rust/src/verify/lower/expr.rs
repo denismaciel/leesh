@@ -357,6 +357,24 @@ impl Lowerer {
                         let (cname, cty) = self.register_constant(&def_mod, id, stmt_idx)?;
                         Ok((Expr::Var(cname), cty))
                     }
+                    Some(ResolvedSymbol::Stdlib(fqn)) => match fqn.as_str() {
+                        "uuid.NAMESPACE_URL" => {
+                            Ok((Expr::UuidNamespace("UUID_NAMESPACE_URL".into()), Type::Uuid))
+                        }
+                        "uuid.NAMESPACE_DNS" => {
+                            Ok((Expr::UuidNamespace("UUID_NAMESPACE_DNS".into()), Type::Uuid))
+                        }
+                        "uuid.NAMESPACE_OID" => {
+                            Ok((Expr::UuidNamespace("UUID_NAMESPACE_OID".into()), Type::Uuid))
+                        }
+                        "uuid.NAMESPACE_X500" => Ok((
+                            Expr::UuidNamespace("UUID_NAMESPACE_X500".into()),
+                            Type::Uuid,
+                        )),
+                        _ => Err(VerifyError::new(format!(
+                            "line {line}: unsupported stdlib value `{fqn}` in `{module}`"
+                        ))),
+                    },
                     Some(ResolvedSymbol::Class { .. }) => Err(VerifyError::new(format!(
                         "line {line}: type `{id}` cannot be used directly as a value"
                     ))),
@@ -383,7 +401,7 @@ impl Lowerer {
                     ));
                 }
 
-                // 1a. Check `date.max`
+                // 1a. Check `date.max` and `uuid.NAMESPACE_*`
                 if field_py == "max"
                     && let py::Expr::Name(base) = attr.value.as_ref()
                     && !env.vars.contains_key(base.id.as_str())
@@ -393,6 +411,14 @@ impl Lowerer {
                     )
                 {
                     return Ok((Expr::DateMax, Type::Date));
+                }
+                if matches!(
+                    field_py,
+                    "NAMESPACE_URL" | "NAMESPACE_DNS" | "NAMESPACE_OID" | "NAMESPACE_X500"
+                ) && let Some((mod_fqn, attr_n)) = self.resolve_qualified_attr_fqn(module, expr)
+                    && mod_fqn == "uuid"
+                {
+                    return Ok((Expr::UuidNamespace(format!("UUID_{attr_n}")), Type::Uuid));
                 }
 
                 // 1b. Check `(d1 - d2).days` on `Date`
@@ -824,6 +850,26 @@ impl Lowerer {
                     if let Some(Type::Set(inner)) = eff_expected {
                         return Ok((Expr::SetLit(Vec::new()), Type::Set(inner.clone())));
                     }
+                    if let Some(Type::Union(u_name)) = eff_expected
+                        && let Some(&uidx) = self.union_indices.get(u_name)
+                    {
+                        let seq_members: Vec<&Type> = self.unions[uidx]
+                            .member_types
+                            .iter()
+                            .filter(|m| matches!(m, Type::Seq(_)))
+                            .collect();
+                        if seq_members.len() == 1 {
+                            return Ok((Expr::SeqLit(Vec::new()), seq_members[0].clone()));
+                        }
+                        let set_members: Vec<&Type> = self.unions[uidx]
+                            .member_types
+                            .iter()
+                            .filter(|m| matches!(m, Type::Set(_)))
+                            .collect();
+                        if set_members.len() == 1 {
+                            return Ok((Expr::SetLit(Vec::new()), set_members[0].clone()));
+                        }
+                    }
                     return Ok((Expr::SeqLit(Vec::new()), Type::Seq(Box::new(Type::Int))));
                 }
                 let mut elts = Vec::with_capacity(t.elts.len());
@@ -847,15 +893,32 @@ impl Lowerer {
                     Some(Type::Option(inner)) => Some(inner.as_ref()),
                     other => other,
                 };
-                let elem_exp = match eff_expected {
-                    Some(Type::Seq(inner)) => Some(inner.as_ref()),
+                let elem_exp: Option<Type> = match eff_expected {
+                    Some(Type::Seq(inner)) => Some((**inner).clone()),
+                    Some(Type::Union(u_name)) => self.union_indices.get(u_name).and_then(|&uidx| {
+                        let seqs: Vec<&Type> = self.unions[uidx]
+                            .member_types
+                            .iter()
+                            .filter_map(|m| match m {
+                                Type::Seq(inner) => Some(inner.as_ref()),
+                                _ => None,
+                            })
+                            .collect();
+                        (seqs.len() == 1).then(|| seqs[0].clone())
+                    }),
                     _ => None,
                 };
                 if l.elts.iter().any(|e| matches!(e, py::Expr::Starred(_))) {
-                    return self.lower_starred_seq_literal(module, &l.elts, env, elem_exp, line);
+                    return self.lower_starred_seq_literal(
+                        module,
+                        &l.elts,
+                        env,
+                        elem_exp.as_ref(),
+                        line,
+                    );
                 }
                 let mut elts = Vec::with_capacity(l.elts.len());
-                let mut elem_ty: Option<Type> = elem_exp.cloned();
+                let mut elem_ty: Option<Type> = elem_exp;
                 for e in &l.elts {
                     let (le, lt) = self.lower_expr(module, e, env, elem_ty.as_ref())?;
                     if elem_ty.is_none() {
@@ -1548,25 +1611,209 @@ impl Lowerer {
                 })
             }
             py::CmpOp::Lt | py::CmpOp::LtE | py::CmpOp::Gt | py::CmpOp::GtE => {
-                let ir_op = match op {
-                    py::CmpOp::Lt => BinOp::Lt,
-                    py::CmpOp::LtE => BinOp::Le,
-                    py::CmpOp::Gt => BinOp::Gt,
-                    py::CmpOp::GtE => BinOp::Ge,
-                    _ => unreachable!(),
-                };
-                let (l, r) = match (&lhs_ty, &rhs_ty) {
-                    (Type::Int, Type::Real) => (Expr::IntToReal(Box::new(lhs_expr)), rhs_expr),
-                    (Type::Real, Type::Int) => (lhs_expr, Expr::IntToReal(Box::new(rhs_expr))),
-                    _ => (lhs_expr, rhs_expr),
-                };
-                Ok(Expr::BinOp {
-                    op: ir_op,
-                    left: Box::new(l),
-                    right: Box::new(r),
-                })
+                self.lower_ordered_compare(lhs_expr, &lhs_ty, op, rhs_expr, &rhs_ty, env, line)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_ordered_compare(
+        &self,
+        lhs_expr: Expr,
+        lhs_ty: &Type,
+        op: py::CmpOp,
+        rhs_expr: Expr,
+        rhs_ty: &Type,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        // Lexicographic tuple comparison: `(a1, b1) < (a2, b2)` -> `a1 < a2 || (a1 == a2 && b1 < b2)`
+        // Never emit Dafny `(a1, b1) < (a2, b2)` which is a ghost-only rank comparison!
+        if let (Type::Tuple(l_tys), Type::Tuple(r_tys)) = (lhs_ty, rhs_ty) {
+            if l_tys.len() != r_tys.len() {
+                return Err(VerifyError::new(format!(
+                    "line {line}: tuple comparison arity mismatch ({} vs {})",
+                    l_tys.len(),
+                    r_tys.len()
+                )));
+            }
+            if l_tys.is_empty() {
+                return Ok(Expr::BoolLit(matches!(op, py::CmpOp::LtE | py::CmpOp::GtE)));
+            }
+            let mut bindings: Vec<(String, Expr)> = Vec::new();
+            let mut next_env = env.clone();
+            let extract_elems = |e: Expr,
+                                 n: usize,
+                                 prefix: &str,
+                                 bindings: &mut Vec<(String, Expr)>,
+                                 next_env: &mut LocalEnv|
+             -> Vec<Expr> {
+                match e {
+                    Expr::TupleLit(elts) if elts.len() == n => elts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, el)| {
+                            if is_cheap_scrutinee(&el)
+                                || matches!(
+                                    el,
+                                    Expr::IntLit(_)
+                                        | Expr::RealLit(_)
+                                        | Expr::BoolLit(_)
+                                        | Expr::StrLit(_)
+                                )
+                            {
+                                el
+                            } else {
+                                let tmp =
+                                    self.fresh_local_name(next_env, &format!("{prefix}{idx}"));
+                                next_env.vars.insert(tmp.clone(), (tmp.clone(), Type::Int));
+                                bindings.push((tmp.clone(), el));
+                                Expr::Var(tmp)
+                            }
+                        })
+                        .collect(),
+                    other => {
+                        let base = if is_cheap_scrutinee(&other) {
+                            other
+                        } else {
+                            let tmp = self.fresh_local_name(next_env, prefix);
+                            next_env.vars.insert(tmp.clone(), (tmp.clone(), Type::Int));
+                            bindings.push((tmp.clone(), other));
+                            Expr::Var(tmp)
+                        };
+                        (0..n)
+                            .map(|idx| Expr::TupleIndex {
+                                target: Box::new(base.clone()),
+                                index: idx,
+                            })
+                            .collect()
+                    }
+                }
+            };
+            let l_elts = extract_elems(lhs_expr, l_tys.len(), "ltup", &mut bindings, &mut next_env);
+            let r_elts = extract_elems(rhs_expr, r_tys.len(), "rtup", &mut bindings, &mut next_env);
+            let strict_op = match op {
+                py::CmpOp::Lt | py::CmpOp::LtE => py::CmpOp::Lt,
+                py::CmpOp::Gt | py::CmpOp::GtE => py::CmpOp::Gt,
+                _ => unreachable!(),
+            };
+            let n = l_tys.len();
+            let mut acc = self.lower_ordered_compare(
+                l_elts[n - 1].clone(),
+                &l_tys[n - 1],
+                op,
+                r_elts[n - 1].clone(),
+                &r_tys[n - 1],
+                &next_env,
+                line,
+            )?;
+            for k in (0..n - 1).rev() {
+                let strict_k = self.lower_ordered_compare(
+                    l_elts[k].clone(),
+                    &l_tys[k],
+                    strict_op,
+                    r_elts[k].clone(),
+                    &r_tys[k],
+                    &next_env,
+                    line,
+                )?;
+                let (eq_l, eq_r) = match (&l_tys[k], &r_tys[k]) {
+                    (Type::Int, Type::Real) => (
+                        Expr::IntToReal(Box::new(l_elts[k].clone())),
+                        r_elts[k].clone(),
+                    ),
+                    (Type::Real, Type::Int) => (
+                        l_elts[k].clone(),
+                        Expr::IntToReal(Box::new(r_elts[k].clone())),
+                    ),
+                    _ => (l_elts[k].clone(), r_elts[k].clone()),
+                };
+                let eq_k = Expr::BinOp {
+                    op: BinOp::Eq,
+                    left: Box::new(eq_l),
+                    right: Box::new(eq_r),
+                };
+                acc = Expr::BinOp {
+                    op: BinOp::Or,
+                    left: Box::new(strict_k),
+                    right: Box::new(Expr::BinOp {
+                        op: BinOp::And,
+                        left: Box::new(eq_k),
+                        right: Box::new(acc),
+                    }),
+                };
+            }
+            for (var, val) in bindings.into_iter().rev() {
+                acc = Expr::Let {
+                    var,
+                    val: Box::new(val),
+                    body: Box::new(acc),
+                };
+            }
+            return Ok(acc);
+        }
+
+        // UUID total-order comparison via `UuidLt`
+        if *lhs_ty == Type::Uuid && *rhs_ty == Type::Uuid {
+            return Ok(match op {
+                py::CmpOp::Lt => Expr::UuidLt(Box::new(lhs_expr), Box::new(rhs_expr)),
+                py::CmpOp::Gt => Expr::UuidLt(Box::new(rhs_expr), Box::new(lhs_expr)),
+                py::CmpOp::LtE => Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::UuidLt(Box::new(rhs_expr), Box::new(lhs_expr))),
+                },
+                py::CmpOp::GtE => Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(Expr::UuidLt(Box::new(lhs_expr), Box::new(rhs_expr))),
+                },
+                _ => unreachable!(),
+            });
+        }
+
+        // Lexicographic string comparison via `StrLt` (in Dafny `<` on `string` is proper prefix!)
+        if *lhs_ty == Type::Str && *rhs_ty == Type::Str {
+            return Ok(match op {
+                py::CmpOp::Lt => Expr::StrLt(Box::new(lhs_expr), Box::new(rhs_expr)),
+                py::CmpOp::Gt => Expr::StrLt(Box::new(rhs_expr), Box::new(lhs_expr)),
+                py::CmpOp::LtE => Expr::BinOp {
+                    op: BinOp::Or,
+                    left: Box::new(Expr::BinOp {
+                        op: BinOp::Eq,
+                        left: Box::new(lhs_expr.clone()),
+                        right: Box::new(rhs_expr.clone()),
+                    }),
+                    right: Box::new(Expr::StrLt(Box::new(lhs_expr), Box::new(rhs_expr))),
+                },
+                py::CmpOp::GtE => Expr::BinOp {
+                    op: BinOp::Or,
+                    left: Box::new(Expr::BinOp {
+                        op: BinOp::Eq,
+                        left: Box::new(lhs_expr.clone()),
+                        right: Box::new(rhs_expr.clone()),
+                    }),
+                    right: Box::new(Expr::StrLt(Box::new(rhs_expr), Box::new(lhs_expr))),
+                },
+                _ => unreachable!(),
+            });
+        }
+
+        let ir_op = match op {
+            py::CmpOp::Lt => BinOp::Lt,
+            py::CmpOp::LtE => BinOp::Le,
+            py::CmpOp::Gt => BinOp::Gt,
+            py::CmpOp::GtE => BinOp::Ge,
+            _ => unreachable!(),
+        };
+        let (l, r) = match (lhs_ty, rhs_ty) {
+            (Type::Int, Type::Real) => (Expr::IntToReal(Box::new(lhs_expr)), rhs_expr),
+            (Type::Real, Type::Int) => (lhs_expr, Expr::IntToReal(Box::new(rhs_expr))),
+            _ => (lhs_expr, rhs_expr),
+        };
+        Ok(Expr::BinOp {
+            op: ir_op,
+            left: Box::new(l),
+            right: Box::new(r),
+        })
     }
 
     pub(super) fn lower_un_narrowed_if_option(

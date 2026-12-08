@@ -8,14 +8,17 @@ import functools
 import inspect
 import sys
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, TypeAliasType, TypeVar, Union, get_args, get_origin
+
+if sys.version_info >= (3, 14):
+    import annotationlib as _annotationlib
 
 __all__ = [
     "CallableContracts",
@@ -178,13 +181,75 @@ def _leesh_is_err(val: Any) -> bool:
     return type(val).__name__ == "Err"
 
 
+_PRIMITIVE_UNION_MEMBER_TYPES = types.MappingProxyType(
+    {
+        "Str": str,
+        "Bytes": bytes,
+        "Bool": bool,
+    }
+)
+
+
+def _matches_seq_elem(item: Any, elem_name: str, module_globals: dict[str, Any]) -> bool:
+    if elem_name == "Int":
+        return isinstance(item, int) and not isinstance(item, bool)
+    if elem_name == "Real":
+        return isinstance(item, (float, Decimal, int)) and not isinstance(item, bool)
+    prim = _PRIMITIVE_UNION_MEMBER_TYPES.get(elem_name)
+    if prim is not None:
+        return isinstance(item, prim)
+    if elem_name.startswith("Seq_") and len(elem_name) > 4:
+        return _leesh_is_variant(item, elem_name, module_globals)
+    resolved = module_globals.get(elem_name)
+    if resolved is not None:
+        if isinstance(resolved, TypeAliasType):
+            resolved = resolved.__value__
+        if isinstance(resolved, (type, types.UnionType)):
+            try:
+                return isinstance(item, resolved)
+            except TypeError:
+                pass
+        elif get_origin(resolved) is Union:
+            union_args = get_args(resolved)
+            if all(isinstance(arg, type) for arg in union_args):
+                return isinstance(item, union_args)
+    return True
+
+
 def _leesh_is_variant(val: Any, type_name: str, module_globals: dict[str, Any]) -> bool:
+    if type_name.startswith("Seq_") and len(type_name) > 4:
+        if not isinstance(val, (tuple, list)):
+            return False
+        if not val:
+            return True
+        elem_name = type_name[4:]
+        return all(_matches_seq_elem(item, elem_name, module_globals) for item in val)
     cls = module_globals.get(type_name)
     if isinstance(cls, type) and isinstance(val, cls):
         return True
     if type(val).__name__ == type_name:
         return True
     return isinstance(val, Enum) and val.name == type_name
+
+
+def _leesh_unwrap_option(val: Any) -> Any:
+    if isinstance(val, _ResultBox):
+        return val.value
+    if type(val).__name__ in ("Ok", "Err"):
+        try:
+            return val.value
+        except AttributeError:
+            return val
+    return val
+
+
+def _leesh_attr_value(val: Any) -> Any:
+    if isinstance(val, _ResultBox):
+        return val.value
+    try:
+        return val.value
+    except AttributeError:
+        return val
 
 
 def _leesh_opt_value(val: Any) -> Any:
@@ -196,6 +261,218 @@ def _leesh_opt_value(val: Any) -> Any:
         except AttributeError:
             return val
     return val
+
+
+def _get_safe_annotations(obj: Any) -> dict[str, Any]:
+    try:
+        return inspect.get_annotations(obj)
+    except (TypeError, ValueError, NameError, AttributeError):
+        pass
+    if sys.version_info >= (3, 14):
+        try:
+            return inspect.get_annotations(obj, format=_annotationlib.Format.STRING)
+        except (TypeError, ValueError, NameError, AttributeError):
+            pass
+    try:
+        obj_dict = vars(obj)
+    except TypeError:
+        return {}
+    raw = obj_dict.get("__annotations__")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _is_optional_ast_node(
+    node: ast.AST, ns: dict[str, Any], seen_names: frozenset[str]
+) -> bool | None:
+    if isinstance(node, ast.Constant):
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        if isinstance(node.left, ast.Constant) and node.left.value is None:
+            return True
+        if isinstance(node.right, ast.Constant) and node.right.value is None:
+            return True
+        left_res = _is_optional_ast_node(node.left, ns, seen_names)
+        right_res = _is_optional_ast_node(node.right, ns, seen_names)
+        if left_res is True or right_res is True:
+            return True
+        if left_res is None or right_res is None:
+            return None
+        return False
+    if isinstance(node, ast.Subscript):
+        base_name = (
+            node.value.id
+            if isinstance(node.value, ast.Name)
+            else node.value.attr
+            if isinstance(node.value, ast.Attribute)
+            else None
+        )
+        if base_name == "Optional":
+            return True
+        if base_name == "Union":
+            elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            unknown = False
+            for elt in elts:
+                if isinstance(elt, ast.Constant) and elt.value is None:
+                    return True
+                res = _is_optional_ast_node(elt, ns, seen_names)
+                if res is True:
+                    return True
+                if res is None:
+                    unknown = True
+            return None if unknown else False
+        if base_name == "Annotated":
+            first = (
+                node.slice.elts[0]
+                if isinstance(node.slice, ast.Tuple) and node.slice.elts
+                else node.slice
+            )
+            return _is_optional_ast_node(first, ns, seen_names)
+        return False
+    if isinstance(node, ast.Name):
+        if node.id in ("Any", "object"):
+            return None
+        if node.id in seen_names:
+            return False
+        if node.id in ns:
+            return _is_optional_annotation(ns[node.id], ns, _seen_names=seen_names | {node.id})
+        return False
+    if isinstance(node, ast.Attribute):
+        if node.attr == "Any":
+            return None
+        return False
+    return False
+
+
+def _is_optional_annotation(
+    ann: Any,
+    ns: dict[str, Any],
+    *,
+    _seen_ids: frozenset[int] = frozenset(),
+    _seen_names: frozenset[str] = frozenset(),
+) -> bool | None:
+    if ann is inspect.Parameter.empty or ann is Any or ann is object or isinstance(ann, TypeVar):
+        return None
+    if ann is None or ann is type(None):
+        return False
+    if isinstance(ann, str):
+        stripped = ann.strip()
+        if not stripped:
+            return None
+        try:
+            evaluated = eval(stripped, ns)
+        except (TypeError, ValueError, NameError, AttributeError, KeyError, SyntaxError):
+            try:
+                tree = ast.parse(stripped, mode="eval")
+            except SyntaxError:
+                return None
+            return _is_optional_ast_node(tree.body, ns, _seen_names)
+        if isinstance(evaluated, str):
+            return False
+        return _is_optional_annotation(evaluated, ns, _seen_ids=_seen_ids, _seen_names=_seen_names)
+    ann_id = id(ann)
+    if ann_id in _seen_ids:
+        return False
+    next_seen = _seen_ids | {ann_id}
+    if isinstance(ann, TypeAliasType):
+        return _is_optional_annotation(
+            ann.__value__, ns, _seen_ids=next_seen, _seen_names=_seen_names
+        )
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return (
+            _is_optional_annotation(args[0], ns, _seen_ids=next_seen, _seen_names=_seen_names)
+            if args
+            else None
+        )
+    if origin is types.UnionType or origin is Union:
+        unknown = False
+        for arg in get_args(ann):
+            if arg is type(None):
+                return True
+            res = _is_optional_annotation(arg, ns, _seen_ids=next_seen, _seen_names=_seen_names)
+            if res is True:
+                return True
+            if res is None:
+                unknown = True
+        return None if unknown else False
+    return False
+
+
+def _is_container_elem_optional(ann: Any, ns: dict[str, Any]) -> bool | None:
+    if ann is inspect.Parameter.empty or ann is None:
+        return None
+    if isinstance(ann, str):
+        try:
+            ann = eval(ann.strip(), ns)
+        except (TypeError, ValueError, NameError, AttributeError, KeyError, SyntaxError):
+            return None
+    if isinstance(ann, TypeAliasType):
+        ann = ann.__value__
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return _is_container_elem_optional(args[0], ns) if args else None
+    args = get_args(ann)
+    if origin in (list, set, frozenset, Sequence, Collection, Iterable) and len(args) == 1:
+        return _is_optional_annotation(args[0], ns)
+    if origin is tuple and args:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return _is_optional_annotation(args[0], ns)
+        results = [_is_optional_annotation(a, ns) for a in args]
+        if all(r is True for r in results):
+            return True
+        if all(r is False for r in results):
+            return False
+        return None
+    if origin in (dict, types.MappingProxyType, Mapping) and len(args) == 2:
+        return _is_optional_annotation(args[1], ns)
+    return None
+
+
+def _is_attr_optional(obj: Any, attr: str, module_globals: dict[str, Any]) -> bool | None:
+    if isinstance(obj, types.ModuleType):
+        return None
+    if isinstance(obj, type):
+        if issubclass(obj, Enum):
+            return False
+        return None
+    cls = type(obj)
+    candidate_names: list[str] = [attr]
+    if attr.endswith("_") and len(attr) > 1:
+        candidate_names.append(attr[:-1])
+    if attr.startswith("py_") and len(attr) > 3:
+        py_attr = f"_{attr[3:]}"
+        candidate_names.append(py_attr)
+        if py_attr.endswith("_") and len(py_attr) > 2:
+            candidate_names.append(py_attr[:-1])
+    names = tuple(candidate_names)
+    for base in cls.__mro__:
+        base_mod = sys.modules.get(base.__module__)
+        if base_mod is None or base_mod.__dict__ is module_globals:
+            ns = module_globals
+        else:
+            ns = {**module_globals, **base_mod.__dict__}
+        anns = _get_safe_annotations(base)
+        for cand in names:
+            if cand in anns:
+                return _is_optional_annotation(anns[cand], ns)
+            raw_member = base.__dict__.get(cand)
+            if isinstance(raw_member, property) and raw_member.fget is not None:
+                fget_anns = _get_safe_annotations(raw_member.fget)
+                if "return" in fget_anns:
+                    return _is_optional_annotation(fget_anns["return"], ns)
+    return None
+
+
+def _leesh_opt_value_attr(obj: Any, attr: str, module_globals: dict[str, Any]) -> Any:
+    val = _leesh_getattr(obj, attr)
+    is_opt = _is_attr_optional(obj, attr, module_globals)
+    if is_opt is True:
+        return _leesh_unwrap_option(val)
+    if is_opt is False:
+        return _leesh_attr_value(val)
+    return _leesh_opt_value(val)
 
 
 def _is_wrapped(obj: Any) -> bool:
@@ -240,6 +517,31 @@ def _camel_to_snake(name: str) -> str:
     return "".join(out)
 
 
+def _resolve_union_member_attr(target: Any, name: str, seen: frozenset[int] | None = None) -> Any:
+    active_seen = seen if seen is not None else frozenset()
+    target_id = id(target)
+    if target_id in active_seen:
+        return None
+    next_seen = active_seen | {target_id}
+    if isinstance(target, TypeAliasType):
+        return _resolve_union_member_attr(target.__value__, name, next_seen)
+    origin = get_origin(target)
+    if origin is Annotated:
+        args = get_args(target)
+        return _resolve_union_member_attr(args[0], name, next_seen) if args else None
+    if origin is types.UnionType or origin is Union:
+        for arg in get_args(target):
+            if isinstance(arg, type) and arg.__name__ == name:
+                return arg
+            nested = _resolve_union_member_attr(arg, name, next_seen)
+            if nested is not None:
+                return nested
+        return None
+    if isinstance(target, type) and target.__name__ == name:
+        return target
+    return None
+
+
 def _leesh_getattr(obj: Any, name: str) -> Any:
     try:
         return getattr(obj, name)
@@ -249,6 +551,22 @@ def _leesh_getattr(obj: Any, name: str) -> Any:
                 return getattr(obj, name[:-1])
             except AttributeError:
                 pass
+        if name.startswith("py_") and len(name) > 3:
+            py_target = f"_{name[3:]}"
+            try:
+                return getattr(obj, py_target)
+            except AttributeError:
+                if py_target.endswith("_") and len(py_target) > 2:
+                    try:
+                        return getattr(obj, py_target[:-1])
+                    except AttributeError:
+                        pass
+        if isinstance(obj, (TypeAliasType, types.UnionType)) or get_origin(obj) is Union:
+            member = _resolve_union_member_attr(obj, name)
+            if member is not None:
+                return member
+        if isinstance(obj, (tuple, list)) and name.startswith("seq_") and len(name) > 4:
+            return obj
         snake = _camel_to_snake(type(obj).__name__)
         if name in (snake, f"{snake}_"):
             return obj
@@ -320,6 +638,11 @@ def _leesh_eq(lhs: Any, rhs: Any) -> bool:
         return len(lhs) == 0
     if isinstance(rhs, (set, frozenset)) and isinstance(lhs, dict) and not lhs:
         return len(rhs) == 0
+    # In Dafny both Python `tuple[T, ...]` and `list[T]` lower to `seq<T>`.
+    if isinstance(lhs, (tuple, list)) and isinstance(rhs, (tuple, list)):
+        if len(lhs) != len(rhs):
+            return False
+        return all(_leesh_eq(a, b) for a, b in zip(lhs, rhs, strict=True))
     return bool(lhs == rhs)
 
 
@@ -1188,7 +1511,10 @@ class _ContractParser:
                         raise _UnsupportedContractError(f"unsupported discriminator: {name}")
                     expr = f"_leesh_is_variant({expr}, {type_name!r}, _leesh_globals)"
                 elif name == "value":
-                    expr = f"_leesh_opt_value({expr})"
+                    if self._peek_is("LPAREN"):
+                        expr = f"{expr}.value"
+                    else:
+                        expr = f"_leesh_opt_value({expr})"
                 elif name == "Keys":
                     expr = f"_leesh_keys({expr})"
                 else:
@@ -1466,6 +1792,9 @@ _DIRECT_CALL_NAMES = frozenset(
         "_leesh_is_err",
         "_leesh_is_variant",
         "_leesh_opt_value",
+        "_leesh_unwrap_option",
+        "_leesh_attr_value",
+        "_leesh_opt_value_attr",
         "_leesh_as_real",
         "_leesh_keys",
         "_leesh_getattr",
@@ -1483,6 +1812,90 @@ _DIRECT_CALL_NAMES = frozenset(
         "Decimal",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _OptContext:
+    optional_names: frozenset[str] = frozenset()
+    non_optional_names: frozenset[str] = frozenset()
+    optional_elem_names: frozenset[str] = frozenset()
+    non_optional_elem_names: frozenset[str] = frozenset()
+    uses_result_box: bool = False
+    return_is_optional: bool = False
+
+
+def _extract_opt_context(
+    fn: Callable[..., Any],
+    sig: inspect.Signature | None,
+    module_globals: dict[str, Any],
+    *,
+    uses_result_box: bool,
+    method_kind: Literal["function", "method", "classmethod", "staticmethod"] = "function",
+) -> _OptContext:
+    anns = _get_safe_annotations(fn)
+    optional_names: set[str] = set()
+    non_optional_names: set[str] = set()
+    optional_elem_names: set[str] = set()
+    non_optional_elem_names: set[str] = set()
+
+    for param_name, ann in anns.items():
+        if param_name == "return":
+            continue
+        opt = _is_optional_annotation(ann, module_globals)
+        if opt is True:
+            optional_names.add(param_name)
+        elif opt is False:
+            non_optional_names.add(param_name)
+        elem_opt = _is_container_elem_optional(ann, module_globals)
+        if elem_opt is True:
+            optional_elem_names.add(param_name)
+        elif elem_opt is False:
+            non_optional_elem_names.add(param_name)
+
+    if method_kind in ("method", "classmethod") and sig is not None:
+        params = list(sig.parameters.keys())
+        if params:
+            first_name = params[0]
+            if first_name not in optional_names and first_name not in non_optional_names:
+                non_optional_names.add(first_name)
+
+    return_is_optional = False
+    if "return" in anns:
+        ret_ann = anns["return"]
+        ret_opt = _is_optional_annotation(ret_ann, module_globals)
+        return_is_optional = ret_opt is True
+        if not uses_result_box:
+            if ret_opt is True:
+                optional_names.add("result")
+            elif ret_opt is False:
+                non_optional_names.add("result")
+            ret_elem_opt = _is_container_elem_optional(ret_ann, module_globals)
+            if ret_elem_opt is True:
+                optional_elem_names.add("result")
+            elif ret_elem_opt is False:
+                non_optional_elem_names.add("result")
+
+    return _OptContext(
+        optional_names=frozenset(optional_names),
+        non_optional_names=frozenset(non_optional_names),
+        optional_elem_names=frozenset(optional_elem_names),
+        non_optional_elem_names=frozenset(non_optional_elem_names),
+        uses_result_box=uses_result_box,
+        return_is_optional=return_is_optional,
+    )
+
+
+def _collect_target_names(target: ast.AST) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: set[str] = set()
+        for elt in target.elts:
+            out.update(_collect_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _collect_target_names(target.value)
+    return set()
 
 
 def _build_single_compare(op: ast.cmpop, lhs: ast.expr, rhs: ast.expr) -> ast.expr:
@@ -1519,14 +1932,153 @@ def _build_single_compare(op: ast.cmpop, lhs: ast.expr, rhs: ast.expr) -> ast.ex
     return ast.Compare(left=lhs, ops=[op], comparators=[rhs])
 
 
-def _rewrite_runtime_node(node: ast.AST) -> ast.AST:
+def _is_opt_value_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_leesh_opt_value"
+        and len(node.args) == 1
+        and not node.keywords
+    )
+
+
+def _rewrite_runtime_expr(node: ast.expr, ctx: _OptContext) -> ast.expr:
+    rewritten = _rewrite_runtime_node(node, ctx)
+    assert isinstance(rewritten, ast.expr)
+    return rewritten
+
+
+def _rewrite_runtime_node(node: ast.AST, ctx: _OptContext | None = None) -> ast.AST:
+    if ctx is None:
+        ctx = _OptContext()
+    if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+        cur_ctx = ctx
+        for gen in node.generators:
+            orig_iter = gen.iter
+            gen.iter = _rewrite_runtime_expr(gen.iter, cur_ctx)
+            bound = _collect_target_names(gen.target)
+            opt_names = set(cur_ctx.optional_names) - bound
+            non_opt_names = set(cur_ctx.non_optional_names) - bound
+            opt_elem_names = set(cur_ctx.optional_elem_names) - bound
+            non_opt_elem_names = set(cur_ctx.non_optional_elem_names) - bound
+            if isinstance(gen.target, ast.Name) and isinstance(orig_iter, ast.Name):
+                if orig_iter.id in cur_ctx.optional_elem_names:
+                    opt_names.add(gen.target.id)
+                elif orig_iter.id in cur_ctx.non_optional_elem_names:
+                    non_opt_names.add(gen.target.id)
+            cur_ctx = _OptContext(
+                optional_names=frozenset(opt_names),
+                non_optional_names=frozenset(non_opt_names),
+                optional_elem_names=frozenset(opt_elem_names),
+                non_optional_elem_names=frozenset(non_opt_elem_names),
+                uses_result_box=cur_ctx.uses_result_box,
+                return_is_optional=cur_ctx.return_is_optional,
+            )
+            gen.ifs = [_rewrite_runtime_expr(cond, cur_ctx) for cond in gen.ifs]
+        if isinstance(node, ast.DictComp):
+            node.key = _rewrite_runtime_expr(node.key, cur_ctx)
+            node.value = _rewrite_runtime_expr(node.value, cur_ctx)
+        else:
+            node.elt = _rewrite_runtime_expr(node.elt, cur_ctx)
+        return node
+
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_leesh_is_variant"
+        and node.args
+        and _is_opt_value_call(node.args[0])
+    ):
+        opt_call = node.args[0]
+        assert isinstance(opt_call, ast.Call)
+        rewritten_inner = _rewrite_runtime_expr(opt_call.args[0], ctx)
+        node.args[0] = ast.Call(
+            func=ast.Name(id="_leesh_unwrap_option", ctx=ast.Load()),
+            args=[rewritten_inner],
+            keywords=[],
+        )
+        for idx in range(1, len(node.args)):
+            node.args[idx] = _rewrite_runtime_expr(node.args[idx], ctx)
+        for kw in node.keywords:
+            kw.value = _rewrite_runtime_expr(kw.value, ctx)
+        return node
+
+    if _is_opt_value_call(node):
+        assert isinstance(node, ast.Call)
+        arg = node.args[0]
+        if isinstance(arg, ast.Name):
+            if (ctx.uses_result_box and arg.id == "result") or arg.id in ctx.optional_names:
+                helper = "_leesh_unwrap_option"
+            elif arg.id in ctx.non_optional_names:
+                helper = "_leesh_attr_value"
+            else:
+                helper = "_leesh_opt_value"
+            return ast.Call(
+                func=ast.Name(id=helper, ctx=ast.Load()),
+                args=[arg],
+                keywords=[],
+            )
+        if isinstance(arg, ast.Attribute) and isinstance(arg.ctx, ast.Load):
+            rewritten_obj = _rewrite_runtime_expr(arg.value, ctx)
+            return ast.Call(
+                func=ast.Name(id="_leesh_opt_value_attr", ctx=ast.Load()),
+                args=[
+                    rewritten_obj,
+                    ast.Constant(value=arg.attr),
+                    ast.Name(id="_leesh_globals", ctx=ast.Load()),
+                ],
+                keywords=[],
+            )
+        if _is_opt_value_call(arg):
+            assert isinstance(arg, ast.Call)
+            inner = arg.args[0]
+            rewritten_arg = _rewrite_runtime_expr(arg, ctx)
+            if (
+                ctx.uses_result_box
+                and ctx.return_is_optional
+                and isinstance(inner, ast.Name)
+                and inner.id == "result"
+            ):
+                helper = "_leesh_unwrap_option"
+            else:
+                helper = "_leesh_attr_value"
+            return ast.Call(
+                func=ast.Name(id=helper, ctx=ast.Load()),
+                args=[rewritten_arg],
+                keywords=[],
+            )
+        if (
+            isinstance(arg, ast.Subscript)
+            and isinstance(arg.value, ast.Name)
+            and not isinstance(arg.slice, ast.Slice)
+        ):
+            cname = arg.value.id
+            rewritten_arg = _rewrite_runtime_expr(arg, ctx)
+            if cname in ctx.optional_elem_names:
+                helper = "_leesh_unwrap_option"
+            elif cname in ctx.non_optional_elem_names:
+                helper = "_leesh_attr_value"
+            else:
+                helper = "_leesh_opt_value"
+            return ast.Call(
+                func=ast.Name(id=helper, ctx=ast.Load()),
+                args=[rewritten_arg],
+                keywords=[],
+            )
+        rewritten_arg = _rewrite_runtime_expr(arg, ctx)
+        return ast.Call(
+            func=ast.Name(id="_leesh_opt_value", ctx=ast.Load()),
+            args=[rewritten_arg],
+            keywords=[],
+        )
+
     for field_name, value in ast.iter_fields(node):
         if isinstance(value, ast.AST):
-            setattr(node, field_name, _rewrite_runtime_node(value))
+            setattr(node, field_name, _rewrite_runtime_node(value, ctx))
         elif isinstance(value, list):
             for idx, item in enumerate(value):
                 if isinstance(item, ast.AST):
-                    value[idx] = _rewrite_runtime_node(item)
+                    value[idx] = _rewrite_runtime_node(item, ctx)
 
     if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
         return ast.Call(
@@ -1584,8 +2136,11 @@ def _decimalize_ast(node: ast.AST) -> None:
 
 
 def _compile_clauses(
-    clauses: Sequence[ContractClause], file_path: str
+    clauses: Sequence[ContractClause],
+    file_path: str,
+    opt_ctx: _OptContext | None = None,
 ) -> tuple[_CompiledClause, ...]:
+    active_ctx = opt_ctx if opt_ctx is not None else _OptContext()
     compiled: list[_CompiledClause] = []
     for clause in clauses:
         if clause.python_expr is None:
@@ -1593,7 +2148,7 @@ def _compile_clauses(
             continue
         try:
             tree = ast.parse(clause.python_expr, filename=file_path, mode="eval")
-            _rewrite_runtime_node(tree)
+            _rewrite_runtime_node(tree, active_ctx)
             ast.fix_missing_locations(tree)
             code = compile(tree, f"{file_path}:{clause.line}", "eval")
             dec_tree = copy.deepcopy(tree)
@@ -1669,6 +2224,9 @@ def _eval_compiled_clause(
     env["_leesh_is_err"] = _leesh_is_err
     env["_leesh_is_variant"] = _leesh_is_variant
     env["_leesh_opt_value"] = _leesh_opt_value
+    env["_leesh_unwrap_option"] = _leesh_unwrap_option
+    env["_leesh_attr_value"] = _leesh_attr_value
+    env["_leesh_opt_value_attr"] = _leesh_opt_value_attr
     env["_leesh_as_real"] = _leesh_as_real_decimal if prefer_decimal else _leesh_as_real
     env["_leesh_keys"] = _leesh_keys
     env["_leesh_getattr"] = _leesh_getattr
@@ -1728,12 +2286,29 @@ def wrap_callable_contracts(
     strict_requires: bool = False,
 ) -> Callable[..., Any]:
     """Wrap a single function with runtime #@ requires and #@ ensures checks."""
+    return _wrap_callable_contracts(
+        fn,
+        contract,
+        module_globals,
+        stats=stats,
+        strict_requires=strict_requires,
+        method_kind="function",
+    )
+
+
+def _wrap_callable_contracts(
+    fn: Callable[..., Any],
+    contract: CallableContracts,
+    module_globals: dict[str, Any],
+    *,
+    stats: RuntimeStats | None = None,
+    strict_requires: bool = False,
+    method_kind: Literal["function", "method", "classmethod", "staticmethod"] = "function",
+) -> Callable[..., Any]:
     if _is_wrapped(fn):
         return fn
 
     active_stats = stats if stats is not None else get_runtime_stats()
-    compiled_req = _compile_clauses(contract.requires, contract.file_path)
-    compiled_ens = _compile_clauses(contract.ensures, contract.file_path)
     uses_result_box = contract.uses_result_box
     has_err_ensures = contract.has_err_ensures
 
@@ -1741,6 +2316,16 @@ def wrap_callable_contracts(
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         sig = None
+
+    opt_ctx = _extract_opt_context(
+        fn,
+        sig,
+        module_globals,
+        uses_result_box=uses_result_box,
+        method_kind=method_kind,
+    )
+    compiled_req = _compile_clauses(contract.requires, contract.file_path, opt_ctx)
+    compiled_ens = _compile_clauses(contract.ensures, contract.file_path, opt_ctx)
 
     def _bind_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any] | None:
         if sig is None:
@@ -1926,12 +2511,13 @@ def wrap_module_contracts(
             orig = raw.__func__
             if _is_wrapped(orig):
                 continue
-            wrapped = wrap_callable_contracts(
+            wrapped = _wrap_callable_contracts(
                 orig,
                 contract,
                 module_globals,
                 stats=active_stats,
                 strict_requires=strict_requires,
+                method_kind="classmethod",
             )
             setattr(owner, attr_name, classmethod(wrapped))
             active_stats.functions_wrapped += 1
@@ -1940,12 +2526,13 @@ def wrap_module_contracts(
             orig = raw.__func__
             if _is_wrapped(orig):
                 continue
-            wrapped = wrap_callable_contracts(
+            wrapped = _wrap_callable_contracts(
                 orig,
                 contract,
                 module_globals,
                 stats=active_stats,
                 strict_requires=strict_requires,
+                method_kind="staticmethod",
             )
             setattr(owner, attr_name, staticmethod(wrapped))
             active_stats.functions_wrapped += 1
@@ -1954,12 +2541,13 @@ def wrap_module_contracts(
             fget = raw.fget
             if fget is None or _is_wrapped(fget):
                 continue
-            wrapped = wrap_callable_contracts(
+            wrapped = _wrap_callable_contracts(
                 fget,
                 contract,
                 module_globals,
                 stats=active_stats,
                 strict_requires=strict_requires,
+                method_kind="method",
             )
             setattr(owner, attr_name, property(wrapped, raw.fset, raw.fdel, raw.__doc__))
             active_stats.functions_wrapped += 1
@@ -1967,12 +2555,13 @@ def wrap_module_contracts(
         elif callable(raw):
             if _is_wrapped(raw):
                 continue
-            wrapped = wrap_callable_contracts(
+            wrapped = _wrap_callable_contracts(
                 raw,
                 contract,
                 module_globals,
                 stats=active_stats,
                 strict_requires=strict_requires,
+                method_kind="method",
             )
             setattr(owner, attr_name, wrapped)
             active_stats.functions_wrapped += 1

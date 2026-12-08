@@ -200,7 +200,7 @@ impl Lowerer {
         let mut wrapped = inner;
         for (aline, a) in leading_asserts.into_iter().rev() {
             let desugared = match &assert_ctx {
-                Some(ctx) => desugar_contract(&a, ctx),
+                Some(ctx) => self.desugar_inline_spec(&a, env, ctx),
                 None => a,
             };
             wrapped = Expr::Assert {
@@ -284,6 +284,30 @@ impl Lowerer {
         }
     }
 
+    pub(super) fn is_uuid_ctor_call(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+    ) -> Result<bool, VerifyError> {
+        if call.arguments.args.len() != 1 || !call.arguments.keywords.is_empty() {
+            return Ok(false);
+        }
+        match call.func.as_ref() {
+            py::Expr::Name(n) => {
+                if n.id.as_str() == "UUID" {
+                    return Ok(true);
+                }
+                Ok(matches!(
+                    self.loader.resolve_symbol(module, n.id.as_str())?,
+                    Some(ResolvedSymbol::Stdlib(ref fqn)) if fqn == "uuid.UUID"
+                ))
+            }
+            py::Expr::Attribute(_) => Ok(self.resolve_qualified_attr_fqn(module, &call.func)
+                == Some(("uuid".to_string(), "UUID".to_string()))),
+            _ => Ok(false),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_try_stmt(
         &mut self,
@@ -295,6 +319,133 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        // Support:
+        // 1. `try: return UUID(expr) except ValueError: <fallback>`
+        // 2. `try: x = UUID(expr) except ValueError: <fallback>` (and `x: UUID = UUID(expr)`)
+        if try_stmt.body.len() == 1 && try_stmt.handlers.len() == 1 {
+            let uuid_pattern: Option<(Option<String>, &py::Expr)> = match &try_stmt.body[0] {
+                py::Stmt::Return(py::StmtReturn {
+                    value: Some(ret_val),
+                    ..
+                }) => match ret_val.as_ref() {
+                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call)? => {
+                        Some((None, &call.arguments.args[0]))
+                    }
+                    _ => None,
+                },
+                py::Stmt::Assign(a) if a.targets.len() == 1 => {
+                    match (&a.targets[0], a.value.as_ref()) {
+                        (py::Expr::Name(tn), py::Expr::Call(call))
+                            if self.is_uuid_ctor_call(module, call)? =>
+                        {
+                            Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
+                        }
+                        _ => None,
+                    }
+                }
+                py::Stmt::AnnAssign(a) => match (a.target.as_ref(), a.value.as_deref()) {
+                    (py::Expr::Name(tn), Some(py::Expr::Call(call)))
+                        if self.is_uuid_ctor_call(module, call)? =>
+                    {
+                        Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((bind_py_name, arg_ast)) = uuid_pattern {
+                let (arg_e, arg_ty) = self.lower_expr(module, arg_ast, env, None)?;
+                let parse_expr = if arg_ty == Type::Uuid {
+                    Expr::Some(Box::new(arg_e))
+                } else {
+                    let arg_s = self.coerce_expr(arg_e, &arg_ty, &Type::Str, stmt_line)?;
+                    Expr::ParseUuid(Box::new(arg_s))
+                };
+                let py::ExceptHandler::ExceptHandler(handler) = &try_stmt.handlers[0];
+                let handler_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(handler.range().start().to_usize());
+                let try_end_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(try_stmt.range().end().to_usize());
+                let handler_stmts: Vec<&py::Stmt> = handler.body.iter().collect();
+                let handler_returns = branch_definitely_returns(&handler_stmts);
+                let mut combined_handler = handler_stmts;
+                if !handler_returns {
+                    combined_handler.extend_from_slice(rest);
+                }
+                let handler_asserts = filter_branch_asserts(
+                    inline_asserts,
+                    handler_line,
+                    try_end_line,
+                    try_end_line,
+                    !handler_returns,
+                );
+                let fallback_expr = self.lower_stmts(
+                    module,
+                    &combined_handler,
+                    env,
+                    ret_ty,
+                    &handler_asserts,
+                    handler_line,
+                )?;
+                match bind_py_name {
+                    None => {
+                        if fallback_expr == Expr::NoneLit
+                            && *ret_ty == Type::Option(Box::new(Type::Uuid))
+                            && matches!(parse_expr, Expr::ParseUuid(_))
+                        {
+                            return Ok(parse_expr);
+                        }
+                        let v_name = self.fresh_local_name(env, "parsed_uuid");
+                        let some_body = self.coerce_expr(
+                            Expr::Var(v_name.clone()),
+                            &Type::Uuid,
+                            ret_ty,
+                            stmt_line,
+                        )?;
+                        return Ok(Expr::Match {
+                            scrutinee: Box::new(parse_expr),
+                            arms: vec![
+                                (MatchPattern::CtorBind("Some".into(), v_name), some_body),
+                                (MatchPattern::Ctor("None".into()), fallback_expr),
+                            ],
+                        });
+                    }
+                    Some(py_var) => {
+                        let dafny_var = if py_var == "_" {
+                            self.fresh_local_name(env, "parsed_uuid")
+                        } else {
+                            self.fresh_local_name(env, &sanitize_ident(&py_var))
+                        };
+                        let mut next_env = env.clone();
+                        if py_var != "_" {
+                            next_env.insert(py_var, dafny_var.clone(), Type::Uuid);
+                        }
+                        let after_asserts = filter_after_asserts(inline_asserts, try_end_line);
+                        let some_body = self.lower_stmts(
+                            module,
+                            rest,
+                            &next_env,
+                            ret_ty,
+                            &after_asserts,
+                            try_end_line,
+                        )?;
+                        return Ok(Expr::Match {
+                            scrutinee: Box::new(parse_expr),
+                            arms: vec![
+                                (MatchPattern::CtorBind("Some".into(), dafny_var), some_body),
+                                (MatchPattern::Ctor("None".into()), fallback_expr),
+                            ],
+                        });
+                    }
+                }
+            }
+        }
         // Support `try: return EnumType(raw) except ValueError: return fallback`
         // and `try: return cls(raw) except ValueError: return fallback` inside StrEnum @classmethods.
         if try_stmt.body.len() == 1
@@ -1502,6 +1653,14 @@ impl Lowerer {
                     group_end_line,
                     match_end_line,
                 )?;
+                let after_group_unreachable = (after_group.len() == 1
+                    && is_wildcard_pattern(&after_group[0].pattern)
+                    && after_group[0].guard.is_none()
+                    && is_assert_never_body(&after_group[0].body.iter().collect::<Vec<_>>()))
+                    || (after_group.is_empty() && rest.is_empty() && exhaustive_union);
+                if after_group_unreachable {
+                    return Ok(inner_expr);
+                }
                 let else_expr = self.lower_match_cases_expr(
                     module,
                     scrut_expr,
@@ -1542,7 +1701,10 @@ impl Lowerer {
         )?;
 
         let full_cond = if let Some(guard) = &first.guard {
-            let guard_expr = self.lower_as_bool(module, guard, &branch_env)?;
+            let mut guard_expr = self.lower_as_bool(module, guard, &branch_env)?;
+            for (var, val) in pat_bindings.iter().rev() {
+                guard_expr = subst_expr(&guard_expr, var, val);
+            }
             match pat_cond {
                 Some(pc) => Some(Expr::BinOp {
                     op: BinOp::And,
@@ -2222,12 +2384,53 @@ impl Lowerer {
                     }
                 }
 
+                // Narrow the subject to the sub-union of matched variants inside an OR-pattern arm
+                // (e.g. `case Resolved() | Expired() | Cancelled(): return AlreadyTerminal(decision)`).
+                let mut branch_env = env.clone();
+                if let Some(path) = subj_path {
+                    let union_name_opt = match subj_ty {
+                        Type::Union(u) => Some((u.as_str(), false)),
+                        Type::Option(inner) => match inner.as_ref() {
+                            Type::Union(u) => Some((u.as_str(), true)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((u_name, is_opt)) = union_name_opt
+                        && let Some(&uidx) = self.union_indices.get(u_name)
+                    {
+                        let mut matched_variants: HashSet<Type> = HashSet::new();
+                        let mut all_narrowed = !alts.is_empty();
+                        for (_, alt_env, _) in &alts {
+                            if let Some(nv) = alt_env.narrowed_variant.get(path) {
+                                matched_variants.insert(nv.variant_ty.clone());
+                            } else {
+                                all_narrowed = false;
+                                break;
+                            }
+                        }
+                        if all_narrowed {
+                            if is_opt {
+                                branch_env.narrowed_some.insert(path.to_string());
+                            }
+                            let excl_entry = branch_env
+                                .excluded_variants
+                                .entry(path.to_string())
+                                .or_default();
+                            for member in &self.unions[uidx].member_types {
+                                if !matched_variants.contains(member) {
+                                    excl_entry.insert(member.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if first_vars.is_empty() {
-                    return Ok((combined_cond, env.clone(), Vec::new()));
+                    return Ok((combined_cond, branch_env, Vec::new()));
                 }
 
                 // Build branch_env + cascading conditional value for each bound variable.
-                let mut branch_env = env.clone();
                 let mut combined_bindings = Vec::with_capacity(first_vars.len());
                 for dafny_v in &first_vars {
                     // Find py_name + common type from alts[0].1

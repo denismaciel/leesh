@@ -279,9 +279,25 @@ impl Lowerer {
             py::Expr::Subscript(sub) => {
                 let base_name = self.resolve_type_constructor(module, &sub.value)?;
                 match base_name.as_str() {
+                    "typing.Annotated" | "Annotated" => {
+                        let items = unpack_subscript_tuple(&sub.slice);
+                        if let Some(inner) = items.first() {
+                            self.lower_type_named(module, inner, preferred_union_name)
+                        } else {
+                            Err(self.err_node(
+                                module,
+                                expr.range(),
+                                "`Annotated[...]` expects at least 1 type argument",
+                            ))
+                        }
+                    }
                     "typing.Optional" | "Optional" => {
                         let inner = self.lower_type(module, &sub.slice)?;
-                        Ok(Type::Option(Box::new(inner)))
+                        match inner {
+                            Type::Option(_) => Ok(inner),
+                            Type::NoneOnly => Ok(Type::NoneOnly),
+                            other => Ok(Type::Option(Box::new(other))),
+                        }
                     }
                     "typing.Union" | "Union" => {
                         let items = unpack_subscript_tuple(&sub.slice);
@@ -377,14 +393,45 @@ impl Lowerer {
                         }
                     }
                     other => {
-                        // Support PEP 695 generic workspace dataclasses like `RenewalApprovalPolicyBatch[T]`.
-                        if let py::Expr::Name(base_n) = sub.value.as_ref()
-                            && let Some(ResolvedSymbol::Class {
+                        // Support PEP 695 generic type aliases (`type FieldUpdate[T] = T | _Unset`)
+                        // and generic workspace dataclasses (`RenewalApprovalPolicyBatch[T]`).
+                        let resolved_base = match sub.value.as_ref() {
+                            py::Expr::Name(base_n) => {
+                                self.loader.resolve_symbol(module, base_n.id.as_str())?
+                            }
+                            py::Expr::Attribute(_) => {
+                                if let Some((mod_fqn, attr_name)) =
+                                    self.resolve_qualified_attr_fqn(module, &sub.value)
+                                    && self.loader.load_module(&mod_fqn)?
+                                {
+                                    self.loader.resolve_symbol(&mod_fqn, &attr_name)?
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        match resolved_base {
+                            Some(ResolvedSymbol::TypeAlias {
                                 module: def_mod,
                                 stmt_idx,
-                            }) = self.loader.resolve_symbol(module, base_n.id.as_str())?
-                        {
-                            return self.register_class_type(&def_mod, stmt_idx);
+                            }) => {
+                                return self.lower_generic_type_alias(
+                                    module,
+                                    &def_mod,
+                                    stmt_idx,
+                                    &sub.slice,
+                                    preferred_union_name,
+                                    expr.range(),
+                                );
+                            }
+                            Some(ResolvedSymbol::Class {
+                                module: def_mod,
+                                stmt_idx,
+                            }) => {
+                                return self.register_class_type(&def_mod, stmt_idx);
+                            }
+                            _ => {}
                         }
                         Err(self.err_node(
                             module,
@@ -436,21 +483,236 @@ impl Lowerer {
         }
     }
 
+    pub(super) fn lower_generic_type_alias(
+        &mut self,
+        use_module: &str,
+        def_mod: &str,
+        stmt_idx: usize,
+        slice: &py::Expr,
+        preferred_union_name: Option<String>,
+        range: ruff_text_size::TextRange,
+    ) -> Result<Type, VerifyError> {
+        let arg_exprs = unpack_subscript_tuple(slice);
+        let mut lowered_args = Vec::with_capacity(arg_exprs.len());
+        for a in arg_exprs {
+            lowered_args.push(self.lower_type(use_module, a)?);
+        }
+
+        let (alias_name, type_params, rhs) = match &self.loader.get(def_mod).stmts[stmt_idx] {
+            py::Stmt::TypeAlias(ta) => {
+                let name = match ta.name.as_ref() {
+                    py::Expr::Name(an) => sanitize_ident(an.id.as_str()),
+                    _ => "Alias".to_string(),
+                };
+                let tps: Vec<(String, Option<py::Expr>)> = ta
+                    .type_params
+                    .as_deref()
+                    .map(|tps| {
+                        tps.type_params
+                            .iter()
+                            .filter_map(|tp| match tp {
+                                py::TypeParam::TypeVar(tv) => Some((
+                                    tv.name.as_str().to_string(),
+                                    tv.default.as_deref().cloned(),
+                                )),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (name, tps, ta.value.as_ref().clone())
+            }
+            py::Stmt::Assign(a) => {
+                let name = match a.targets.first() {
+                    Some(py::Expr::Name(an)) => sanitize_ident(an.id.as_str()),
+                    _ => "Alias".to_string(),
+                };
+                (name, Vec::new(), a.value.as_ref().clone())
+            }
+            _ => {
+                return Err(self.err_node(
+                    use_module,
+                    range,
+                    "unsupported generic type alias definition",
+                ));
+            }
+        };
+
+        let arg_sig: String = lowered_args
+            .iter()
+            .map(Type::union_member_name)
+            .collect::<Vec<_>>()
+            .join("_");
+        let alias_key = (def_mod.to_string(), format!("{alias_name}[{arg_sig}]"));
+        if !self.resolving_type_aliases.insert(alias_key.clone()) {
+            return Ok(Type::Opaque(alias_name));
+        }
+
+        let saved_tps = std::mem::take(&mut self.type_param_bounds);
+        for (idx, (tp_name, default_ast)) in type_params.into_iter().enumerate() {
+            if let Some(arg_ty) = lowered_args.get(idx) {
+                self.type_param_bounds.insert(tp_name, arg_ty.clone());
+            } else if let Some(def_expr) = default_ast {
+                let def_ty = self.lower_type(def_mod, &def_expr)?;
+                self.type_param_bounds.insert(tp_name, def_ty);
+            } else {
+                self.type_param_bounds
+                    .insert(tp_name.clone(), Type::Opaque(sanitize_ident(&tp_name)));
+            }
+        }
+        let res = self.lower_type_named(def_mod, &rhs, preferred_union_name);
+        self.type_param_bounds = saved_tps;
+        self.resolving_type_aliases.remove(&alias_key);
+        res
+    }
+
+    pub(super) fn flatten_union_member(
+        &self,
+        ty: Type,
+        has_none: &mut bool,
+        non_none: &mut Vec<Type>,
+    ) {
+        match ty {
+            Type::NoneOnly => {
+                *has_none = true;
+            }
+            Type::Option(inner) => {
+                *has_none = true;
+                self.flatten_union_member(*inner, has_none, non_none);
+            }
+            Type::Union(u_name) => {
+                if let Some(&uidx) = self.union_indices.get(&u_name) {
+                    let members = self.unions[uidx].member_types.clone();
+                    for m in members {
+                        self.flatten_union_member(m, has_none, non_none);
+                    }
+                } else if !non_none.contains(&Type::Union(u_name.clone())) {
+                    non_none.push(Type::Union(u_name));
+                }
+            }
+            other => {
+                if !non_none.contains(&other) {
+                    non_none.push(other);
+                }
+            }
+        }
+    }
+
+    /// Expand a union member expression, flattening nested union type aliases (`A | B | C`)
+    /// without eagerly registering intermediate unused union datatypes.
+    pub(super) fn collect_flattened_union_member(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        has_none: &mut bool,
+        non_none: &mut Vec<Type>,
+    ) -> Result<(), VerifyError> {
+        // Expand `Annotated[T, ...]`
+        if let py::Expr::Subscript(sub) = expr
+            && let Ok(base) = self.resolve_type_constructor(module, &sub.value)
+        {
+            match base.as_str() {
+                "typing.Annotated" | "Annotated" => {
+                    let items = unpack_subscript_tuple(&sub.slice);
+                    if let Some(inner) = items.first() {
+                        return self
+                            .collect_flattened_union_member(module, inner, has_none, non_none);
+                    }
+                }
+                "typing.Optional" | "Optional" => {
+                    *has_none = true;
+                    return self
+                        .collect_flattened_union_member(module, &sub.slice, has_none, non_none);
+                }
+                "typing.Union" | "Union" => {
+                    let items = unpack_subscript_tuple(&sub.slice);
+                    for item in items {
+                        self.collect_flattened_union_member(module, item, has_none, non_none)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        // Expand nested `A | B`
+        if let py::Expr::BinOp(b) = expr
+            && b.op == py::Operator::BitOr
+        {
+            self.collect_flattened_union_member(module, &b.left, has_none, non_none)?;
+            self.collect_flattened_union_member(module, &b.right, has_none, non_none)?;
+            return Ok(());
+        }
+        // Expand non-generic `TypeAlias` whose RHS is a union/optional without creating a dead intermediate union.
+        if let py::Expr::Name(n) = expr
+            && !self.type_param_bounds.contains_key(n.id.as_str())
+            && let Ok(Some(ResolvedSymbol::TypeAlias {
+                module: def_mod,
+                stmt_idx,
+            })) = self.loader.resolve_symbol(module, n.id.as_str())
+        {
+            let rhs_opt = match &self.loader.get(&def_mod).stmts[stmt_idx] {
+                py::Stmt::TypeAlias(ta)
+                    if ta
+                        .type_params
+                        .as_deref()
+                        .is_none_or(|t| t.type_params.is_empty()) =>
+                {
+                    Some((sanitize_ident(n.id.as_str()), ta.value.as_ref().clone()))
+                }
+                py::Stmt::Assign(a) => {
+                    Some((sanitize_ident(n.id.as_str()), a.value.as_ref().clone()))
+                }
+                _ => None,
+            };
+            if let Some((alias_name, rhs)) = rhs_opt {
+                let alias_key = (def_mod.clone(), alias_name.clone());
+                if !self.resolving_type_aliases.insert(alias_key.clone()) {
+                    let op = Type::Opaque(alias_name);
+                    if !non_none.contains(&op) {
+                        non_none.push(op);
+                    }
+                    return Ok(());
+                }
+                let res = self.collect_flattened_union_member(&def_mod, &rhs, has_none, non_none);
+                self.resolving_type_aliases.remove(&alias_key);
+                return res;
+            }
+        }
+
+        let ty = self.lower_type(module, expr)?;
+        self.flatten_union_member(ty, has_none, non_none);
+        Ok(())
+    }
+
     pub(super) fn lower_union_type(
         &mut self,
         module: &str,
         exprs: &[&py::Expr],
         preferred_name: Option<String>,
     ) -> Result<Type, VerifyError> {
+        // Preserve named union aliases inside `Alias | None` (e.g. `AgentDecisionState | None`
+        // -> `Option<AgentDecisionState>`, rather than flattening into `Option<A_or_B_or_C_or_D>`).
+        let non_none_exprs: Vec<&py::Expr> = exprs
+            .iter()
+            .copied()
+            .filter(|e| {
+                !matches!(e, py::Expr::NoneLiteral(_))
+                    && !matches!(e, py::Expr::Name(n) if n.id.as_str() == "None")
+            })
+            .collect();
+        if non_none_exprs.len() == 1 && non_none_exprs.len() < exprs.len() {
+            let inner = self.lower_type_named(module, non_none_exprs[0], None)?;
+            return match inner {
+                Type::Option(_) => Ok(inner),
+                Type::NoneOnly => Ok(Type::NoneOnly),
+                other => Ok(Type::Option(Box::new(other))),
+            };
+        }
+
         let mut has_none = false;
         let mut non_none = Vec::new();
         for e in exprs {
-            let ty = self.lower_type(module, e)?;
-            if ty == Type::NoneOnly {
-                has_none = true;
-            } else if !non_none.contains(&ty) {
-                non_none.push(ty);
-            }
+            self.collect_flattened_union_member(module, e, &mut has_none, &mut non_none)?;
         }
         let base = match non_none.len() {
             0 => return Ok(Type::NoneOnly),
@@ -483,6 +745,275 @@ impl Lowerer {
             Ok(Type::Option(Box::new(base)))
         } else {
             Ok(base)
+        }
+    }
+
+    /// Extract an automatic Dafny domain precondition for a `Literal[...]` parameter type
+    /// (including through `Annotated[...]`, type aliases, and `Literal[...] | None`).
+    pub(super) fn extract_literal_domain_precondition(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        param_dafny: &str,
+    ) -> Result<Option<String>, VerifyError> {
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let Some((values, is_optional)) =
+            self.collect_literal_domain_values(module, expr, &mut visited)?
+        else {
+            return Ok(None);
+        };
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let target = if is_optional {
+            format!("{param_dafny}.value")
+        } else {
+            param_dafny.to_string()
+        };
+        let disj = values
+            .iter()
+            .map(|v| format!("{target} == {v}"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        if is_optional {
+            Ok(Some(format!("{param_dafny}.None? || {disj}")))
+        } else {
+            Ok(Some(disj))
+        }
+    }
+
+    fn collect_literal_domain_values(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        visited: &mut HashSet<(String, String)>,
+    ) -> Result<Option<(Vec<String>, bool)>, VerifyError> {
+        match expr {
+            py::Expr::StringLiteral(s) => {
+                if let Ok(parsed) = ruff_python_parser::parse_expression(s.value.to_str()) {
+                    return self.collect_literal_domain_values(
+                        module,
+                        &parsed.into_syntax().body,
+                        visited,
+                    );
+                }
+                Ok(None)
+            }
+            py::Expr::Name(n) => {
+                let id = n.id.as_str();
+                if self.type_param_bounds.contains_key(id) {
+                    return Ok(None);
+                }
+                match self.loader.resolve_symbol(module, id)? {
+                    Some(ResolvedSymbol::TypeAlias {
+                        module: def_mod,
+                        stmt_idx,
+                    }) => {
+                        let key = (def_mod.clone(), id.to_string());
+                        if !visited.insert(key) {
+                            return Ok(None);
+                        }
+                        let rhs_opt = match &self.loader.get(&def_mod).stmts[stmt_idx] {
+                            py::Stmt::TypeAlias(ta)
+                                if ta
+                                    .type_params
+                                    .as_deref()
+                                    .is_none_or(|t| t.type_params.is_empty()) =>
+                            {
+                                Some(ta.value.as_ref().clone())
+                            }
+                            py::Stmt::Assign(a) => Some(a.value.as_ref().clone()),
+                            _ => None,
+                        };
+                        if let Some(rhs) = rhs_opt {
+                            return self.collect_literal_domain_values(&def_mod, &rhs, visited);
+                        }
+                        Ok(None)
+                    }
+                    Some(ResolvedSymbol::Constant {
+                        module: def_mod,
+                        stmt_idx,
+                    }) => {
+                        let key = (def_mod.clone(), id.to_string());
+                        if !visited.insert(key) {
+                            return Ok(None);
+                        }
+                        if let py::Stmt::Assign(a) = &self.loader.get(&def_mod).stmts[stmt_idx] {
+                            let rhs = a.value.as_ref().clone();
+                            return self.collect_literal_domain_values(&def_mod, &rhs, visited);
+                        }
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            py::Expr::Attribute(_) => {
+                if let Some((mod_fqn, attr_name)) = self.resolve_qualified_attr_fqn(module, expr)
+                    && self.loader.load_module(&mod_fqn)?
+                    && let Some(ResolvedSymbol::TypeAlias {
+                        module: def_mod,
+                        stmt_idx,
+                    }) = self.loader.resolve_symbol(&mod_fqn, &attr_name)?
+                {
+                    let key = (def_mod.clone(), attr_name);
+                    if !visited.insert(key) {
+                        return Ok(None);
+                    }
+                    let rhs_opt = match &self.loader.get(&def_mod).stmts[stmt_idx] {
+                        py::Stmt::TypeAlias(ta)
+                            if ta
+                                .type_params
+                                .as_deref()
+                                .is_none_or(|t| t.type_params.is_empty()) =>
+                        {
+                            Some(ta.value.as_ref().clone())
+                        }
+                        py::Stmt::Assign(a) => Some(a.value.as_ref().clone()),
+                        _ => None,
+                    };
+                    if let Some(rhs) = rhs_opt {
+                        return self.collect_literal_domain_values(&def_mod, &rhs, visited);
+                    }
+                }
+                Ok(None)
+            }
+            py::Expr::Subscript(sub) => {
+                let Ok(base) = self.resolve_type_constructor(module, &sub.value) else {
+                    return Ok(None);
+                };
+                match base.as_str() {
+                    "typing.Annotated" | "Annotated" => {
+                        let items = unpack_subscript_tuple(&sub.slice);
+                        if let Some(inner) = items.first() {
+                            return self.collect_literal_domain_values(module, inner, visited);
+                        }
+                        Ok(None)
+                    }
+                    "typing.Optional" | "Optional" => {
+                        if let Some((vals, _)) =
+                            self.collect_literal_domain_values(module, &sub.slice, visited)?
+                        {
+                            return Ok(Some((vals, true)));
+                        }
+                        Ok(None)
+                    }
+                    "typing.Union" | "Union" => {
+                        let items = unpack_subscript_tuple(&sub.slice);
+                        let mut all_vals = Vec::new();
+                        let mut is_opt = false;
+                        for item in items {
+                            if matches!(item, py::Expr::NoneLiteral(_))
+                                || matches!(item, py::Expr::Name(n) if n.id.as_str() == "None")
+                            {
+                                is_opt = true;
+                                continue;
+                            }
+                            let Some((sub_vals, sub_opt)) =
+                                self.collect_literal_domain_values(module, item, visited)?
+                            else {
+                                return Ok(None);
+                            };
+                            is_opt |= sub_opt;
+                            for v in sub_vals {
+                                if !all_vals.contains(&v) {
+                                    all_vals.push(v);
+                                }
+                            }
+                        }
+                        Ok((!all_vals.is_empty()).then_some((all_vals, is_opt)))
+                    }
+                    "typing.Literal" | "Literal" => {
+                        let items = unpack_subscript_tuple(&sub.slice);
+                        if !items.is_empty()
+                            && items
+                                .iter()
+                                .all(|e| matches!(e, py::Expr::StringLiteral(_)))
+                        {
+                            let mut vals = Vec::with_capacity(items.len());
+                            for item in items {
+                                if let py::Expr::StringLiteral(sl) = item {
+                                    let formatted = format_expr_for_spec(&Expr::StrLit(
+                                        sl.value.to_str().to_string(),
+                                    ));
+                                    if !vals.contains(&formatted) {
+                                        vals.push(formatted);
+                                    }
+                                }
+                            }
+                            return Ok(Some((vals, false)));
+                        }
+                        if !items.is_empty()
+                            && items.iter().all(|e| match e {
+                                py::Expr::NumberLiteral(n) => {
+                                    matches!(n.value, py::Number::Int(_))
+                                }
+                                py::Expr::UnaryOp(u)
+                                    if u.op == py::UnaryOp::USub
+                                        && matches!(
+                                            u.operand.as_ref(),
+                                            py::Expr::NumberLiteral(n)
+                                                if matches!(n.value, py::Number::Int(_))
+                                        ) =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            })
+                        {
+                            let mut vals = Vec::with_capacity(items.len());
+                            for item in items {
+                                let formatted = match item {
+                                    py::Expr::NumberLiteral(n) => match &n.value {
+                                        py::Number::Int(i) => i.to_string(),
+                                        _ => unreachable!(),
+                                    },
+                                    py::Expr::UnaryOp(u) => match u.operand.as_ref() {
+                                        py::Expr::NumberLiteral(n) => match &n.value {
+                                            py::Number::Int(i) => format!("-{i}"),
+                                            _ => unreachable!(),
+                                        },
+                                        _ => unreachable!(),
+                                    },
+                                    _ => unreachable!(),
+                                };
+                                if !vals.contains(&formatted) {
+                                    vals.push(formatted);
+                                }
+                            }
+                            return Ok(Some((vals, false)));
+                        }
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            py::Expr::BinOp(b) if b.op == py::Operator::BitOr => {
+                let mut members = Vec::new();
+                collect_union_exprs(expr, &mut members);
+                let mut all_vals = Vec::new();
+                let mut is_opt = false;
+                for m in members {
+                    if matches!(m, py::Expr::NoneLiteral(_))
+                        || matches!(m, py::Expr::Name(n) if n.id.as_str() == "None")
+                    {
+                        is_opt = true;
+                        continue;
+                    }
+                    let Some((sub_vals, sub_opt)) =
+                        self.collect_literal_domain_values(module, m, visited)?
+                    else {
+                        return Ok(None);
+                    };
+                    is_opt |= sub_opt;
+                    for v in sub_vals {
+                        if !all_vals.contains(&v) {
+                            all_vals.push(v);
+                        }
+                    }
+                }
+                Ok((!all_vals.is_empty()).then_some((all_vals, is_opt)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -675,7 +1206,8 @@ impl Lowerer {
             };
             let (_, ref param_ty, _, _) = params[slot];
             let (e, ety) = self.lower_expr(call_module, arg, env, Some(param_ty))?;
-            bound[slot] = Some(self.coerce_expr(e, &ety, param_ty, line)?);
+            bound[slot] =
+                Some(self.coerce_expr_with_env(e, &ety, param_ty, Some(arg), env, line)?);
         }
 
         // Keyword arguments
@@ -696,7 +1228,8 @@ impl Lowerer {
                 })?;
             let (_, ref param_ty, _, _) = params[pos];
             let (e, ety) = self.lower_expr(call_module, &kw.value, env, Some(param_ty))?;
-            bound[pos] = Some(self.coerce_expr(e, &ety, param_ty, line)?);
+            bound[pos] =
+                Some(self.coerce_expr_with_env(e, &ety, param_ty, Some(&kw.value), env, line)?);
         }
 
         // Fill defaults for any omitted arguments (including `init=False` dataclass fields).
@@ -816,6 +1349,55 @@ impl Lowerer {
                 self.try_widen_sub_union(expr.clone(), src_u, dst_u, excluded, Some(env))
             {
                 return Ok(widened);
+            }
+        }
+        // Narrow `Option<Union>` -> `Option<T>` or `Option<SubUnion>` when variants were excluded
+        // (e.g., `FieldUpdate[UUID | None]` after `if isinstance(x, _Unset): ...`).
+        if let (Type::Option(a_inner), Type::Option(e_inner)) = (actual, expected)
+            && let Type::Union(src_u) = a_inner.as_ref()
+            && let Some(excluded) = val_ast
+                .and_then(expr_path)
+                .and_then(|p| env.excluded_variants.get(&p))
+            && let Some(&src_idx) = self.union_indices.get(src_u)
+        {
+            let remaining: Vec<Type> = self.unions[src_idx]
+                .member_types
+                .iter()
+                .filter(|m| !excluded.contains(*m))
+                .cloned()
+                .collect();
+            let v_var = self.fresh_local_name(env, "v_opt");
+            let mapped = if remaining.len() == 1 && &remaining[0] == e_inner.as_ref() {
+                let ctor = remaining[0].union_member_name();
+                Some(Expr::UnionUnwrap {
+                    target: Box::new(Expr::Var(v_var.clone())),
+                    union_name: src_u.clone(),
+                    ctor_name: ctor,
+                    field_name: String::new(),
+                    is_merged: false,
+                })
+            } else if let Type::Union(dst_u) = e_inner.as_ref() {
+                self.try_widen_sub_union(
+                    Expr::Var(v_var.clone()),
+                    src_u,
+                    dst_u,
+                    Some(excluded),
+                    Some(env),
+                )
+            } else {
+                None
+            };
+            if let Some(mapped_expr) = mapped {
+                return Ok(Expr::Match {
+                    scrutinee: Box::new(expr),
+                    arms: vec![
+                        (MatchPattern::Ctor("None".into()), Expr::NoneLit),
+                        (
+                            MatchPattern::CtorBind("Some".into(), v_var),
+                            Expr::Some(Box::new(mapped_expr)),
+                        ),
+                    ],
+                });
             }
         }
         self.coerce_expr(expr, actual, expected, line)
@@ -943,6 +1525,55 @@ impl Lowerer {
                     qualified: true,
                     args: vec![expr],
                 });
+            }
+            // Empty collection literal or homogeneous tuple -> unique `Seq<T>` / `Set<T>` union variant
+            if matches!(&expr, Expr::SeqLit(v) if v.is_empty()) {
+                let seq_variants: Vec<&Type> = spec
+                    .member_types
+                    .iter()
+                    .filter(|m| matches!(m, Type::Seq(_)))
+                    .collect();
+                if seq_variants.len() == 1 {
+                    return Ok(Expr::UnionWrap {
+                        union_name: union_name.clone(),
+                        ctor_name: seq_variants[0].union_member_name(),
+                        qualified: true,
+                        args: vec![Expr::SeqLit(Vec::new())],
+                    });
+                }
+            }
+            if matches!(&expr, Expr::SetLit(v) if v.is_empty()) {
+                let set_variants: Vec<&Type> = spec
+                    .member_types
+                    .iter()
+                    .filter(|m| matches!(m, Type::Set(_)))
+                    .collect();
+                if set_variants.len() == 1 {
+                    return Ok(Expr::UnionWrap {
+                        union_name: union_name.clone(),
+                        ctor_name: set_variants[0].union_member_name(),
+                        qualified: true,
+                        args: vec![Expr::SetLit(Vec::new())],
+                    });
+                }
+            }
+            if matches!(actual, Type::Tuple(_)) {
+                let seq_variants: Vec<&Type> = spec
+                    .member_types
+                    .iter()
+                    .filter(|m| matches!(m, Type::Seq(_)))
+                    .collect();
+                if seq_variants.len() == 1
+                    && let Ok(coerced_seq) =
+                        self.coerce_expr(expr.clone(), actual, seq_variants[0], line)
+                {
+                    return Ok(Expr::UnionWrap {
+                        union_name: union_name.clone(),
+                        ctor_name: seq_variants[0].union_member_name(),
+                        qualified: true,
+                        args: vec![coerced_seq],
+                    });
+                }
             }
             if let Type::Union(src_union) = actual
                 && let Some(widened) =

@@ -95,6 +95,20 @@ pub(super) fn is_dataclass(c: &py::StmtClassDef) -> bool {
     })
 }
 
+pub(super) fn is_pydantic_model(c: &py::StmtClassDef) -> bool {
+    c.arguments.as_ref().is_some_and(|args| {
+        args.args.iter().any(|b| match b {
+            py::Expr::Name(n) => matches!(n.id.as_str(), "BaseModel" | "StrictModel"),
+            py::Expr::Attribute(a) => matches!(a.attr.as_str(), "BaseModel" | "StrictModel"),
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn is_record_or_enum_class(c: &py::StmtClassDef) -> bool {
+    is_enum_class(c) || is_dataclass(c) || is_protocol_class(c) || is_pydantic_model(c)
+}
+
 pub(super) fn has_decorator(f: &py::StmtFunctionDef, name: &str) -> bool {
     f.decorator_list.iter().any(|d| match &d.expression {
         py::Expr::Name(n) => n.id.as_str() == name,
@@ -110,11 +124,17 @@ pub(super) fn extract_dataclass_field_default(val: Option<&py::Expr>) -> (Option
     if let py::Expr::Call(call) = expr
         && matches!(
             call.func.as_ref(),
-            py::Expr::Name(n) if n.id.as_str() == "field"
+            py::Expr::Name(n) if matches!(n.id.as_str(), "field" | "Field")
         )
     {
         let mut init = true;
         let mut default_expr = None;
+        // Pydantic `Field(default_val, ...)` supports a positional default (excluding `...`).
+        if let Some(pos0) = call.arguments.args.first()
+            && !matches!(pos0, py::Expr::EllipsisLiteral(_))
+        {
+            default_expr = Some(pos0.clone());
+        }
         for kw in &call.arguments.keywords {
             if let Some(arg_name) = &kw.arg {
                 match arg_name.as_str() {
@@ -124,7 +144,9 @@ pub(super) fn extract_dataclass_field_default(val: Option<&py::Expr>) -> (Option
                         }
                     }
                     "default" => {
-                        default_expr = Some(kw.value.clone());
+                        if !matches!(kw.value, py::Expr::EllipsisLiteral(_)) {
+                            default_expr = Some(kw.value.clone());
+                        }
                     }
                     "default_factory" => {
                         if let py::Expr::Name(fn_name) = &kw.value {
@@ -140,6 +162,13 @@ pub(super) fn extract_dataclass_field_default(val: Option<&py::Expr>) -> (Option
                                 "set" | "frozenset" => {
                                     default_expr = Some(py::Expr::Set(py::ExprSet {
                                         elts: Vec::new(),
+                                        range: kw.value.range(),
+                                        node_index: Default::default(),
+                                    }));
+                                }
+                                "dict" => {
+                                    default_expr = Some(py::Expr::Dict(py::ExprDict {
+                                        items: Vec::new(),
                                         range: kw.value.range(),
                                         node_index: Default::default(),
                                     }));
@@ -477,7 +506,7 @@ pub(super) fn stmts_have_imperative_construct(stmts: &[py::Stmt]) -> bool {
                 }
                 if let py::Expr::Call(c) = e.value.as_ref()
                     && let py::Expr::Attribute(a) = c.func.as_ref()
-                    && matches!(a.attr.as_str(), "add")
+                    && matches!(a.attr.as_str(), "add" | "update")
                 {
                     return true;
                 }
@@ -744,7 +773,16 @@ pub(super) fn expr_uses_unsupported_runtime(
                 && let py::Expr::Name(m) = a.value.as_ref()
                 && let Some(real_mod) = module_imports.get(m.id.as_str())
                 && (matches!(real_mod.as_str(), "json" | "hashlib" | "base64" | "re")
-                    || (real_mod.as_str() == "uuid" && a.attr.as_str() != "uuid5"))
+                    || (real_mod.as_str() == "uuid"
+                        && !matches!(
+                            a.attr.as_str(),
+                            "uuid5"
+                                | "UUID"
+                                | "NAMESPACE_URL"
+                                | "NAMESPACE_DNS"
+                                | "NAMESPACE_OID"
+                                | "NAMESPACE_X500"
+                        )))
             {
                 return true;
             }
@@ -945,20 +983,276 @@ pub(super) fn extract_spec_identifiers(text: &str) -> Vec<String> {
             continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            // Ignore field/member accesses like `d.email_draft.sent_form.Some?` (preceded by a single `.`),
+            // while still capturing slice endpoints like `xs[..MAX_ITEMS]` (preceded by `..`).
+            let preceded_by_single_dot =
+                i > 0 && bytes[i - 1] == b'.' && !(i >= 2 && bytes[i - 2] == b'.');
             let start = i;
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let ident = &text[start..i];
-            if !out.iter().any(|x| x == ident) {
-                out.push(ident.to_string());
+            if !preceded_by_single_dot {
+                let ident = &text[start..i];
+                if !out.iter().any(|x| x == ident) {
+                    out.push(ident.to_string());
+                }
             }
             continue;
         }
         i += 1;
     }
     out
+}
+
+/// Rewrite standalone identifier tokens matching `from` (not preceded by a single `.`,
+/// and outside `//` comments and `"..."` strings) to `to`.
+pub(super) fn rewrite_ident_in_spec(text: &str, from: &str, to: &str) -> String {
+    if from == to || !text.contains(from) {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0;
+    while i < len {
+        // Preserve `// ...` comments verbatim.
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // Preserve `"..."` string literals verbatim.
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let preceded_by_single_dot =
+                i > 0 && bytes[i - 1] == b'.' && !(i >= 2 && bytes[i - 2] == b'.');
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if !preceded_by_single_dot && ident == from {
+                out.push_str(to);
+            } else {
+                out.push_str(ident);
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Return `true` iff `stmts` contains no inherently impure/non-functional Python constructs
+/// (`yield`, `yield from`, `await`, `global`, `nonlocal`, `with`, `del`).
+pub(super) fn stmts_are_pure_python_candidate(stmts: &[py::Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Global(_)
+            | py::Stmt::Nonlocal(_)
+            | py::Stmt::With(_)
+            | py::Stmt::Delete(_) => return false,
+            py::Stmt::Return(r) => {
+                if r.value
+                    .as_deref()
+                    .is_some_and(|v| !expr_is_pure_python_candidate(v))
+                {
+                    return false;
+                }
+            }
+            py::Stmt::Assign(a) => {
+                if !expr_is_pure_python_candidate(&a.value) {
+                    return false;
+                }
+            }
+            py::Stmt::AnnAssign(a) => {
+                if a.value
+                    .as_deref()
+                    .is_some_and(|v| !expr_is_pure_python_candidate(v))
+                {
+                    return false;
+                }
+            }
+            py::Stmt::AugAssign(a) => {
+                if !expr_is_pure_python_candidate(&a.value) {
+                    return false;
+                }
+            }
+            py::Stmt::Expr(e) => {
+                if !expr_is_pure_python_candidate(&e.value) {
+                    return false;
+                }
+            }
+            py::Stmt::If(i) => {
+                if !expr_is_pure_python_candidate(&i.test)
+                    || !stmts_are_pure_python_candidate(&i.body)
+                    || i.elif_else_clauses.iter().any(|c| {
+                        c.test
+                            .as_ref()
+                            .is_some_and(|t| !expr_is_pure_python_candidate(t))
+                            || !stmts_are_pure_python_candidate(&c.body)
+                    })
+                {
+                    return false;
+                }
+            }
+            py::Stmt::Match(m) => {
+                if !expr_is_pure_python_candidate(&m.subject)
+                    || m.cases.iter().any(|c| {
+                        c.guard
+                            .as_deref()
+                            .is_some_and(|g| !expr_is_pure_python_candidate(g))
+                            || !stmts_are_pure_python_candidate(&c.body)
+                    })
+                {
+                    return false;
+                }
+            }
+            py::Stmt::For(f) => {
+                if f.is_async
+                    || !expr_is_pure_python_candidate(&f.iter)
+                    || !stmts_are_pure_python_candidate(&f.body)
+                    || !stmts_are_pure_python_candidate(&f.orelse)
+                {
+                    return false;
+                }
+            }
+            py::Stmt::While(w) => {
+                if !expr_is_pure_python_candidate(&w.test)
+                    || !stmts_are_pure_python_candidate(&w.body)
+                    || !stmts_are_pure_python_candidate(&w.orelse)
+                {
+                    return false;
+                }
+            }
+            py::Stmt::Try(t) => {
+                if !stmts_are_pure_python_candidate(&t.body)
+                    || t.handlers.iter().any(|h| {
+                        let py::ExceptHandler::ExceptHandler(eh) = h;
+                        !stmts_are_pure_python_candidate(&eh.body)
+                    })
+                    || !stmts_are_pure_python_candidate(&t.orelse)
+                    || !stmts_are_pure_python_candidate(&t.finalbody)
+                {
+                    return false;
+                }
+            }
+            py::Stmt::FunctionDef(f) if f.is_async || !stmts_are_pure_python_candidate(&f.body) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expr_is_pure_python_candidate(expr: &py::Expr) -> bool {
+    match expr {
+        py::Expr::Yield(_) | py::Expr::YieldFrom(_) | py::Expr::Await(_) => false,
+        py::Expr::Call(c) => {
+            expr_is_pure_python_candidate(&c.func)
+                && c.arguments.args.iter().all(expr_is_pure_python_candidate)
+                && c.arguments
+                    .keywords
+                    .iter()
+                    .all(|kw| expr_is_pure_python_candidate(&kw.value))
+        }
+        py::Expr::BoolOp(b) => b.values.iter().all(expr_is_pure_python_candidate),
+        py::Expr::BinOp(b) => {
+            expr_is_pure_python_candidate(&b.left) && expr_is_pure_python_candidate(&b.right)
+        }
+        py::Expr::UnaryOp(u) => expr_is_pure_python_candidate(&u.operand),
+        py::Expr::If(i) => {
+            expr_is_pure_python_candidate(&i.test)
+                && expr_is_pure_python_candidate(&i.body)
+                && expr_is_pure_python_candidate(&i.orelse)
+        }
+        py::Expr::Compare(c) => c.operands.iter().all(expr_is_pure_python_candidate),
+        py::Expr::Attribute(a) => expr_is_pure_python_candidate(&a.value),
+        py::Expr::Subscript(s) => {
+            expr_is_pure_python_candidate(&s.value) && expr_is_pure_python_candidate(&s.slice)
+        }
+        py::Expr::Tuple(t) => t.elts.iter().all(expr_is_pure_python_candidate),
+        py::Expr::List(l) => l.elts.iter().all(expr_is_pure_python_candidate),
+        py::Expr::Set(s) => s.elts.iter().all(expr_is_pure_python_candidate),
+        py::Expr::Dict(d) => d.items.iter().all(|it| {
+            it.key.as_ref().is_none_or(expr_is_pure_python_candidate)
+                && expr_is_pure_python_candidate(&it.value)
+        }),
+        py::Expr::Generator(g) => {
+            expr_is_pure_python_candidate(&g.elt)
+                && g.generators.iter().all(|c| {
+                    !c.is_async
+                        && expr_is_pure_python_candidate(&c.iter)
+                        && c.ifs.iter().all(expr_is_pure_python_candidate)
+                })
+        }
+        py::Expr::ListComp(g) => {
+            expr_is_pure_python_candidate(&g.elt)
+                && g.generators.iter().all(|c| {
+                    !c.is_async
+                        && expr_is_pure_python_candidate(&c.iter)
+                        && c.ifs.iter().all(expr_is_pure_python_candidate)
+                })
+        }
+        py::Expr::SetComp(g) => {
+            expr_is_pure_python_candidate(&g.elt)
+                && g.generators.iter().all(|c| {
+                    !c.is_async
+                        && expr_is_pure_python_candidate(&c.iter)
+                        && c.ifs.iter().all(expr_is_pure_python_candidate)
+                })
+        }
+        py::Expr::DictComp(g) => {
+            g.key.as_deref().is_none_or(expr_is_pure_python_candidate)
+                && expr_is_pure_python_candidate(&g.value)
+                && g.generators.iter().all(|c| {
+                    !c.is_async
+                        && expr_is_pure_python_candidate(&c.iter)
+                        && c.ifs.iter().all(expr_is_pure_python_candidate)
+                })
+        }
+        py::Expr::Lambda(l) => expr_is_pure_python_candidate(&l.body),
+        py::Expr::Named(n) => expr_is_pure_python_candidate(&n.value),
+        py::Expr::Starred(s) => expr_is_pure_python_candidate(&s.value),
+        py::Expr::FString(fs) => fs.value.iter().all(|part| {
+            if let py::FStringPartRef::FString(fstr) = part {
+                fstr.elements.iter().all(|elem| {
+                    if let py::InterpolatedStringElement::Interpolation(interp) = elem {
+                        expr_is_pure_python_candidate(&interp.expression)
+                    } else {
+                        true
+                    }
+                })
+            } else {
+                true
+            }
+        }),
+        _ => true,
+    }
 }
 
 pub(super) fn stmts_use_unsupported_stdlib(
@@ -1059,7 +1353,6 @@ pub(super) fn expr_uses_unsupported_stdlib(
                 if matches!(
                     a.attr.as_str(),
                     "strftime"
-                        | "rpartition"
                         | "partition"
                         | "rstrip"
                         | "lstrip"
@@ -1080,7 +1373,16 @@ pub(super) fn expr_uses_unsupported_stdlib(
                 if let py::Expr::Name(m) = a.value.as_ref()
                     && let Some(real_mod) = module_imports.get(m.id.as_str())
                     && (is_unsupported_stdlib_mod(real_mod)
-                        || (real_mod == "uuid" && a.attr.as_str() != "uuid5"))
+                        || (real_mod == "uuid"
+                            && !matches!(
+                                a.attr.as_str(),
+                                "uuid5"
+                                    | "UUID"
+                                    | "NAMESPACE_URL"
+                                    | "NAMESPACE_DNS"
+                                    | "NAMESPACE_OID"
+                                    | "NAMESPACE_X500"
+                            )))
                 {
                     return true;
                 }

@@ -60,15 +60,32 @@ impl Lowerer {
         }
 
         let (elt_expr, elt_ty) = self.lower_expr(module, &sc.elt, &inner_env, None)?;
-        Ok((
-            Expr::SetComp {
-                var: dafny_var,
-                iter: Box::new(iter_expr),
-                cond: cond.map(Box::new),
-                elt: Box::new(elt_expr),
-            },
-            Type::Set(Box::new(elt_ty)),
-        ))
+        if is_cheap_scrutinee(&iter_expr) {
+            Ok((
+                Expr::SetComp {
+                    var: dafny_var,
+                    iter: Box::new(iter_expr),
+                    cond: cond.map(Box::new),
+                    elt: Box::new(elt_expr),
+                },
+                Type::Set(Box::new(elt_ty)),
+            ))
+        } else {
+            let tmp = self.fresh_local_name(env, "set_src");
+            Ok((
+                Expr::Let {
+                    var: tmp.clone(),
+                    val: Box::new(iter_expr),
+                    body: Box::new(Expr::SetComp {
+                        var: dafny_var,
+                        iter: Box::new(Expr::Var(tmp)),
+                        cond: cond.map(Box::new),
+                        elt: Box::new(elt_expr),
+                    }),
+                },
+                Type::Set(Box::new(elt_ty)),
+            ))
+        }
     }
 
     pub(super) fn lower_dict_comp(
@@ -664,7 +681,7 @@ impl Lowerer {
         params.extend(cap_params);
         let ret_ty = Type::Seq(res_elem_ty);
 
-        let xs_var = Expr::Var(xs_name);
+        let xs_var = Expr::Var(xs_name.clone());
         let tail_slice = Expr::Slice {
             target: Box::new(xs_var.clone()),
             start: Some(Box::new(Expr::IntLit(1))),
@@ -1398,19 +1415,19 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         let py::Expr::Generator(gen_expr) = arg else {
-            // Also support `sum(seq_of_int)` / `sum(seq_of_real)` directly.
+            // Also support `sum(seq_of_int)` / `sum(seq_of_real)` / `sum(seq_of_bool)` directly.
             let (seq_expr, seq_ty) = self.lower_expr(module, arg, env, None)?;
             let Type::Seq(elem_ty) = seq_ty else {
                 return Err(VerifyError::new(format!(
                     "line {line}: `sum(...)` expects a generator or sequence"
                 )));
             };
-            let zero = match elem_ty.as_ref() {
-                Type::Int => Expr::IntLit(0),
-                Type::Real => Expr::RealLit("0.0".into()),
+            let (zero, ret_ty) = match elem_ty.as_ref() {
+                Type::Int | Type::Bool => (Expr::IntLit(0), Type::Int),
+                Type::Real => (Expr::RealLit("0.0".into()), Type::Real),
                 other => {
                     return Err(VerifyError::new(format!(
-                        "line {line}: `sum(...)` requires numeric elements, got `{}`",
+                        "line {line}: `sum(...)` requires numeric or bool elements, got `{}`",
                         other.dafny_name()
                     )));
                 }
@@ -1419,10 +1436,10 @@ impl Lowerer {
             let helper_name = if let Some(existing) = self.sum_field_helpers.get(&key) {
                 existing.clone()
             } else {
-                let name = if *elem_ty == Type::Int {
-                    "sum_int".to_string()
-                } else {
-                    "sum_real".to_string()
+                let name = match elem_ty.as_ref() {
+                    Type::Int => "sum_int".to_string(),
+                    Type::Bool => "sum_bool".to_string(),
+                    _ => "sum_real".to_string(),
                 };
                 self.used_helper_names.insert(name.clone());
                 self.sum_field_helpers.insert(key, name.clone());
@@ -1431,6 +1448,19 @@ impl Lowerer {
                     op: BinOp::Sub,
                     left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
                     right: Box::new(Expr::IntLit(1)),
+                };
+                let last_elem = Expr::Index {
+                    target: Box::new(xs_var.clone()),
+                    index: Box::new(last_idx.clone()),
+                };
+                let last_val = if *elem_ty == Type::Bool {
+                    Expr::If {
+                        cond: Box::new(last_elem),
+                        then_br: Box::new(Expr::IntLit(1)),
+                        else_br: Box::new(Expr::IntLit(0)),
+                    }
+                } else {
+                    last_elem
                 };
                 let body = Expr::If {
                     cond: Box::new(Expr::BinOp {
@@ -1444,29 +1474,31 @@ impl Lowerer {
                         left: Box::new(Expr::Call {
                             callee: name.clone(),
                             args: vec![Expr::Slice {
-                                target: Box::new(xs_var.clone()),
+                                target: Box::new(xs_var),
                                 start: None,
-                                end: Some(Box::new(last_idx.clone())),
+                                end: Some(Box::new(last_idx)),
                             }],
                         }),
-                        right: Box::new(Expr::Index {
-                            target: Box::new(xs_var),
-                            index: Box::new(last_idx),
-                        }),
+                        right: Box::new(last_val),
                     }),
+                };
+                let sum_ensures = if *elem_ty == Type::Bool {
+                    vec!["0 <= result <= |xs|".to_string()]
+                } else {
+                    Vec::new()
                 };
                 self.helper_functions.push(FunctionDecl {
                     name: name.clone(),
                     params: vec![Param {
                         name: "xs".into(),
                         py_name: "xs".into(),
-                        ty: Type::Seq(elem_ty.clone()),
+                        ty: Type::Seq(elem_ty),
                         default: None,
                     }],
-                    ret_ty: (*elem_ty).clone(),
+                    ret_ty: ret_ty.clone(),
                     requires: Vec::new(),
                     requires_locs: Vec::new(),
-                    ensures: Vec::new(),
+                    ensures: sum_ensures,
                     ensures_locs: Vec::new(),
                     decreases: Vec::new(),
                     decreases_locs: Vec::new(),
@@ -1483,7 +1515,7 @@ impl Lowerer {
                     callee: helper_name,
                     args: vec![seq_expr],
                 },
-                *elem_ty,
+                ret_ty,
             ));
         };
 
@@ -1493,19 +1525,29 @@ impl Lowerer {
             )));
         }
         let comp = &gen_expr.generators[0];
-        let (iter_expr, iter_ty, loop_var, cond, elt_expr, elt_ty) =
+        let (iter_expr, iter_ty, loop_var, cond, raw_elt_expr, raw_elt_ty) =
             self.lower_generator_clauses(module, comp, &gen_expr.elt, env, false, line)?;
         let Type::Seq(elem_ty) = iter_ty else {
             return Err(VerifyError::new(format!(
                 "line {line}: `sum(...)` generator requires a sequence iterable"
             )));
         };
-        let zero = match elt_ty {
-            Type::Int => Expr::IntLit(0),
-            Type::Real => Expr::RealLit("0.0".into()),
+        let is_bool_sum = raw_elt_ty == Type::Bool;
+        let (elt_expr, elt_ty, zero) = match raw_elt_ty {
+            Type::Int => (raw_elt_expr, Type::Int, Expr::IntLit(0)),
+            Type::Real => (raw_elt_expr, Type::Real, Expr::RealLit("0.0".into())),
+            Type::Bool => (
+                Expr::If {
+                    cond: Box::new(raw_elt_expr),
+                    then_br: Box::new(Expr::IntLit(1)),
+                    else_br: Box::new(Expr::IntLit(0)),
+                },
+                Type::Int,
+                Expr::IntLit(0),
+            ),
             ref other => {
                 return Err(VerifyError::new(format!(
-                    "line {line}: `sum(...)` requires numeric elements, got `{}`",
+                    "line {line}: `sum(...)` requires numeric or bool elements, got `{}`",
                     other.dafny_name()
                 )));
             }
@@ -1618,7 +1660,7 @@ impl Lowerer {
         }];
         params.extend(cap_params);
 
-        let xs_var = Expr::Var(xs_name);
+        let xs_var = Expr::Var(xs_name.clone());
         let last_idx = Expr::BinOp {
             op: BinOp::Sub,
             left: Box::new(Expr::Len(Box::new(xs_var.clone()))),
@@ -1675,13 +1717,18 @@ impl Lowerer {
             }),
         };
 
+        let gen_ensures = if is_bool_sum {
+            vec![format!("0 <= result <= |{xs_name}|")]
+        } else {
+            Vec::new()
+        };
         self.helper_functions.push(FunctionDecl {
             name: helper_name.clone(),
             params,
             ret_ty: elt_ty.clone(),
             requires: Vec::new(),
             requires_locs: Vec::new(),
-            ensures: Vec::new(),
+            ensures: gen_ensures,
             ensures_locs: Vec::new(),
             decreases: Vec::new(),
             decreases_locs: Vec::new(),

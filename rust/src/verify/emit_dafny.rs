@@ -401,6 +401,11 @@ impl Emitter {
             || p.uuid_hex
             || p.uuid_to_str
             || p.uuid5
+            || p.parse_uuid
+            || p.uuid_ns_url
+            || p.uuid_ns_dns
+            || p.uuid_ns_oid
+            || p.uuid_ns_x500
             || p.int_to_str
             || p.real_to_str
             || p.starts_with
@@ -411,6 +416,9 @@ impl Emitter {
             || p.rstrip
             || p.lstrip
             || p.split_first
+            || p.rsplit_first
+            || p.rpartition
+            || p.isalnum
             || p.collapse_whitespace
             || p.slice_prefix
             || p.slice_suffix
@@ -432,7 +440,11 @@ impl Emitter {
             || p.pow_int
             || p.map_keys_seq
             || p.set_to_seq
+            || p.seq_to_set
+            || p.seq_reversed
             || p.dedupe_seq
+            || p.str_lt
+            || p.uuid_lt
     }
 
     fn emit_prelude(&mut self, p: &PreludeNeeds, spec_decls: &[String]) {
@@ -459,7 +471,7 @@ impl Emitter {
         }
         if p.uuid {
             sep(self);
-            self.emit_line("  type UUID(==, !new)");
+            self.emit_line("  type UUID(==, !new, 0)");
         }
         if p.bytes {
             sep(self);
@@ -519,13 +531,36 @@ impl Emitter {
             sep(self);
             self.emit_line("  function {:axiom} UuidHex(u: UUID): string");
         }
+        if p.parse_uuid {
+            sep(self);
+            self.emit_line("  function {:axiom} ParseUuid(s: string): Option<UUID>");
+        }
         if p.uuid_to_str {
             sep(self);
             self.emit_line("  function {:axiom} UuidToString(u: UUID): string");
+            if p.parse_uuid {
+                self.emit_line("    ensures ParseUuid(UuidToString(u)) == Some(u)");
+            }
         }
         if p.uuid5 {
             sep(self);
             self.emit_line("  function {:axiom} Uuid5(ns: UUID, name: string): UUID");
+        }
+        if p.uuid_ns_url {
+            sep(self);
+            self.emit_line("  const UUID_NAMESPACE_URL: UUID");
+        }
+        if p.uuid_ns_dns {
+            sep(self);
+            self.emit_line("  const UUID_NAMESPACE_DNS: UUID");
+        }
+        if p.uuid_ns_oid {
+            sep(self);
+            self.emit_line("  const UUID_NAMESPACE_OID: UUID");
+        }
+        if p.uuid_ns_x500 {
+            sep(self);
+            self.emit_line("  const UUID_NAMESPACE_X500: UUID");
         }
         if p.int_to_str {
             sep(self);
@@ -549,7 +584,7 @@ impl Emitter {
             self.emit_line("    |suffix| <= |s| && s[|s| - |suffix|..] == suffix");
             self.emit_line("  }");
         }
-        if p.contains_str {
+        if p.contains_str || p.rsplit_first || p.rpartition {
             sep(self);
             self.emit_line("  predicate ContainsStr(s: string, sub: string)");
             self.emit_line("    decreases |s|");
@@ -620,6 +655,127 @@ impl Emitter {
             self.emit_line("      var idx := FindSubstr(s, sep);");
             self.emit_line("      if idx < 0 then [s]");
             self.emit_line("      else [s[..idx], s[idx + |sep|..]]");
+            self.emit_line("  }");
+        }
+        if p.rsplit_first || p.rpartition {
+            sep(self);
+            self.emit_line("  lemma ContainsStrFromPrefix(s: string, sub: string)");
+            self.emit_line("    requires |s| > 0 && ContainsStr(s[..|s| - 1], sub)");
+            self.emit_line("    ensures ContainsStr(s, sub)");
+            self.emit_line("    decreases |s|");
+            self.emit_line("  {");
+            self.emit_line("    if |sub| == 0 || |s| - 1 < |sub| {");
+            self.emit_line("    } else if s[..|s| - 1][..|sub|] == sub {");
+            self.emit_line("      assert s[..|sub|] == sub;");
+            self.emit_line("    } else {");
+            self.emit_line("      assert s[..|s| - 1][1..] == s[1..][..|s[1..]| - 1];");
+            self.emit_line("      ContainsStrFromPrefix(s[1..], sub);");
+            self.emit_line("    }");
+            self.emit_line("  }");
+            self.emit_blank();
+            self.emit_line("  lemma ContainsStrFromSuffix(s: string, sub: string)");
+            self.emit_line("    requires |s| >= |sub| && s[|s| - |sub|..] == sub");
+            self.emit_line("    ensures ContainsStr(s, sub)");
+            self.emit_line("    decreases |s|");
+            self.emit_line("  {");
+            self.emit_line("    if |sub| == 0 {");
+            self.emit_line("    } else if |s| == |sub| {");
+            self.emit_line("      assert s[..|sub|] == sub;");
+            self.emit_line("    } else {");
+            self.emit_line("      assert s[1..][|s[1..]| - |sub|..] == sub;");
+            self.emit_line("      ContainsStrFromSuffix(s[1..], sub);");
+            self.emit_line("    }");
+            self.emit_line("  }");
+            self.emit_blank();
+            self.emit_line("  lemma ContainsStrDropLast(s: string, sub: string)");
+            self.emit_line(
+                "    requires |sub| > 0 && |s| >= |sub| && s[|s| - |sub|..] != sub && ContainsStr(s, sub)",
+            );
+            self.emit_line("    ensures ContainsStr(s[..|s| - 1], sub)");
+            self.emit_line("    decreases |s|");
+            self.emit_line("  {");
+            self.emit_line("    if |s| == |sub| {");
+            self.emit_line("      assert s[..|sub|] == s[|s| - |sub|..];");
+            self.emit_line("    } else {");
+            self.emit_line("      var p := s[..|s| - 1];");
+            self.emit_line("      if s[..|sub|] == sub {");
+            self.emit_line("        assert p[..|sub|] == s[..|sub|];");
+            self.emit_line("      } else {");
+            self.emit_line("        var t := s[1..];");
+            self.emit_line("        assert t[|t| - |sub|..] == s[|s| - |sub|..];");
+            self.emit_line("        ContainsStrDropLast(t, sub);");
+            self.emit_line("        assert t[..|t| - 1] == p[1..];");
+            self.emit_line("        assert ContainsStr(p[1..], sub);");
+            self.emit_line("      }");
+            self.emit_line("    }");
+            self.emit_line("  }");
+            self.emit_blank();
+            self.emit_line("  function RfindSubstr(s: string, sep: string): (idx: int)");
+            self.emit_line("    requires |sep| > 0");
+            self.emit_line(
+                "    ensures idx == -1 || (0 <= idx <= |s| - |sep| && s[idx..idx + |sep|] == sep)",
+            );
+            self.emit_line("    ensures idx >= 0 <==> ContainsStr(s, sep)");
+            self.emit_line("    decreases |s|");
+            self.emit_line("  {");
+            self.emit_line("    if |s| < |sep| then -1");
+            self.emit_line("    else if s[|s| - |sep|..] == sep then");
+            self.emit_line("      ContainsStrFromSuffix(s, sep);");
+            self.emit_line("      |s| - |sep|");
+            self.emit_line("    else");
+            self.emit_line("      var prev := RfindSubstr(s[..|s| - 1], sep);");
+            self.emit_line("      if prev >= 0 then");
+            self.emit_line("        ContainsStrFromPrefix(s, sep);");
+            self.emit_line("        prev");
+            self.emit_line("      else");
+            self.emit_line("        assert !ContainsStr(s, sep) by {");
+            self.emit_line("          if ContainsStr(s, sep) {");
+            self.emit_line("            ContainsStrDropLast(s, sep);");
+            self.emit_line("          }");
+            self.emit_line("        }");
+            self.emit_line("        -1");
+            self.emit_line("  }");
+        }
+        if p.rsplit_first {
+            sep(self);
+            self.emit_line("  function RsplitFirst(s: string, sep: string): (result: seq<string>)");
+            self.emit_line("    ensures 1 <= |result| <= 2");
+            self.emit_line("    ensures |sep| > 0 && ContainsStr(s, sep) ==> |result| == 2");
+            self.emit_line("  {");
+            self.emit_line("    if |sep| == 0 then [s]");
+            self.emit_line("    else");
+            self.emit_line("      var idx := RfindSubstr(s, sep);");
+            self.emit_line("      if idx < 0 then [s]");
+            self.emit_line("      else [s[..idx], s[idx + |sep|..]]");
+            self.emit_line("  }");
+        }
+        if p.rpartition {
+            sep(self);
+            self.emit_line(
+                "  function Rpartition(s: string, sep: string): (result: (string, string, string))",
+            );
+            self.emit_line("    ensures result.0 + result.1 + result.2 == s");
+            self.emit_line(
+                "    ensures |sep| > 0 ==> (result.1 == \"\" <==> !ContainsStr(s, sep))",
+            );
+            self.emit_line("  {");
+            self.emit_line("    if |sep| == 0 then (\"\", \"\", s)");
+            self.emit_line("    else");
+            self.emit_line("      var idx := RfindSubstr(s, sep);");
+            self.emit_line("      if idx < 0 then (\"\", \"\", s)");
+            self.emit_line("      else (s[..idx], sep, s[idx + |sep|..])");
+            self.emit_line("  }");
+        }
+        if p.isalnum {
+            sep(self);
+            self.emit_line("  predicate IsAlnumChar(c: char)");
+            self.emit_line("  {");
+            self.emit_line("    ('0' <= c <= '9') || ('a' <= c <= 'z') || ('A' <= c <= 'Z')");
+            self.emit_line("  }");
+            self.emit_blank();
+            self.emit_line("  predicate IsAlnum(s: string)");
+            self.emit_line("  {");
+            self.emit_line("    |s| > 0 && forall i :: 0 <= i < |s| ==> IsAlnumChar(s[i])");
             self.emit_line("  }");
         }
         if p.collapse_whitespace {
@@ -895,6 +1051,53 @@ impl Emitter {
             self.emit_line(
                 "    ensures forall i, j :: 0 <= i < j < |result| ==> result[i] != result[j]",
             );
+        }
+        if p.seq_to_set {
+            sep(self);
+            self.emit_line("  function SeqToSet<T(==)>(s: seq<T>): set<T>");
+            self.emit_line("  {");
+            self.emit_line("    set x | x in s");
+            self.emit_line("  }");
+        }
+        if p.seq_reversed {
+            sep(self);
+            self.emit_line("  function SeqReversed<T(==, !new)>(s: seq<T>): (r: seq<T>)");
+            self.emit_line("    ensures |r| == |s|");
+            self.emit_line("    ensures forall i :: 0 <= i < |s| ==> r[i] == s[|s| - 1 - i]");
+            self.emit_line("    ensures forall x :: x in r <==> x in s");
+            self.emit_line("  {");
+            self.emit_line("    var r := seq(|s|, i requires 0 <= i < |s| => s[|s| - 1 - i]);");
+            self.emit_line("    assert forall x :: x in r <==> x in s by {");
+            self.emit_line("      forall x ensures x in r <==> x in s {");
+            self.emit_line("        if x in r {");
+            self.emit_line("          var i :| 0 <= i < |r| && r[i] == x;");
+            self.emit_line("          assert s[|s| - 1 - i] == x;");
+            self.emit_line("        }");
+            self.emit_line("        if x in s {");
+            self.emit_line("          var i :| 0 <= i < |s| && s[i] == x;");
+            self.emit_line("          assert r[|s| - 1 - i] == x;");
+            self.emit_line("        }");
+            self.emit_line("      }");
+            self.emit_line("    }");
+            self.emit_line("    r");
+            self.emit_line("  }");
+        }
+        if p.str_lt {
+            sep(self);
+            self.emit_line("  predicate StrLt(a: string, b: string)");
+            self.emit_line("    decreases |a|");
+            self.emit_line("  {");
+            self.emit_line("    if |a| == 0 then |b| > 0");
+            self.emit_line("    else if |b| == 0 then false");
+            self.emit_line("    else a[0] < b[0] || (a[0] == b[0] && StrLt(a[1..], b[1..]))");
+            self.emit_line("  }");
+        }
+        if p.uuid_lt {
+            sep(self);
+            self.emit_line("  function {:axiom} UuidOrd(u: UUID): int");
+            self.emit_line("  function {:axiom} UuidLt(a: UUID, b: UUID): (r: bool)");
+            self.emit_line("    ensures r <==> UuidOrd(a) < UuidOrd(b)");
+            self.emit_line("    ensures UuidOrd(a) == UuidOrd(b) ==> a == b");
         }
         if p.dedupe_seq {
             sep(self);
@@ -1795,6 +1998,12 @@ impl Emitter {
                 let v = self.fmt_expr(val, 0);
                 format!("{m}[{k} := {v}]")
             }
+            Expr::SeqUpdate { seq, index, val } => {
+                let s = self.fmt_expr(seq, 7);
+                let i = self.fmt_expr(index, 0);
+                let v = self.fmt_expr(val, 0);
+                format!("{s}[{i} := {v}]")
+            }
             Expr::MapKeys(inner) => format!("{}.Keys", self.fmt_expr(inner, 7)),
             Expr::MapComp {
                 var,
@@ -1894,6 +2103,14 @@ impl Emitter {
             }
             Expr::MapKeysSeq(m) => format!("MapKeysSeq({})", self.fmt_expr(m, 0)),
             Expr::SetToSeq(s) => format!("SetToSeq({})", self.fmt_expr(s, 0)),
+            Expr::SeqToSet(s) => format!("SeqToSet({})", self.fmt_expr(s, 0)),
+            Expr::SeqReversed(s) => format!("SeqReversed({})", self.fmt_expr(s, 0)),
+            Expr::StrLt(a, b) => {
+                format!("StrLt({}, {})", self.fmt_expr(a, 0), self.fmt_expr(b, 0))
+            }
+            Expr::UuidLt(a, b) => {
+                format!("UuidLt({}, {})", self.fmt_expr(a, 0), self.fmt_expr(b, 0))
+            }
             Expr::DedupeSeq(xs) => format!("DedupeSeq({})", self.fmt_expr(xs, 0)),
             Expr::TimeCtor {
                 hour,
@@ -1973,6 +2190,21 @@ impl Emitter {
                     self.fmt_expr(sep, 0)
                 )
             }
+            Expr::RsplitFirst { s, sep } => {
+                format!(
+                    "RsplitFirst({}, {})",
+                    self.fmt_expr(s, 0),
+                    self.fmt_expr(sep, 0)
+                )
+            }
+            Expr::Rpartition { s, sep } => {
+                format!(
+                    "Rpartition({}, {})",
+                    self.fmt_expr(s, 0),
+                    self.fmt_expr(sep, 0)
+                )
+            }
+            Expr::IsAlnum(s) => format!("IsAlnum({})", self.fmt_expr(s, 0)),
             Expr::CollapseWhitespace(s) => format!("CollapseWhitespace({})", self.fmt_expr(s, 0)),
             Expr::SlicePrefix { s, n } => {
                 format!(
@@ -2049,6 +2281,8 @@ impl Emitter {
             Expr::DateMax => "DATE_MAX".into(),
             Expr::UuidHex(u) => format!("UuidHex({})", self.fmt_expr(u, 0)),
             Expr::UuidToString(u) => format!("UuidToString({})", self.fmt_expr(u, 0)),
+            Expr::ParseUuid(s) => format!("ParseUuid({})", self.fmt_expr(s, 0)),
+            Expr::UuidNamespace(name) => name.clone(),
             Expr::Uuid5 { ns, name } => {
                 format!(
                     "Uuid5({}, {})",

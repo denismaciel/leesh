@@ -44,7 +44,11 @@ impl Lowerer {
                 if sp.kind == InlineSpecKind::Assert && sp.line > prev_line && sp.line < stmt_line {
                     out.push(Stmt::Located(
                         self.loc_at(module, sp.line),
-                        Box::new(Stmt::Assert(desugar_contract(&sp.text, &assert_ctx))),
+                        Box::new(Stmt::Assert(self.desugar_inline_spec(
+                            &sp.text,
+                            env,
+                            &assert_ctx,
+                        ))),
                     ));
                 }
             }
@@ -308,33 +312,86 @@ impl Lowerer {
                             }
                         }
                         py::Expr::Subscript(sub) => {
-                            let py::Expr::Name(map_name) = sub.value.as_ref() else {
+                            let py::Expr::Name(target_name) = sub.value.as_ref() else {
                                 return Err(VerifyError::new(format!(
-                                    "line {stmt_line}: subscript assignment target must be a local dict variable"
+                                    "line {stmt_line}: subscript assignment target must be a local dict or list variable"
                                 )));
                             };
-                            let map_py = map_name.id.as_str();
-                            let Some((dafny_map, Type::Map(k_ty, v_ty))) =
-                                env.vars.get(map_py).cloned()
-                            else {
-                                return Err(VerifyError::new(format!(
-                                    "line {stmt_line}: subscript assignment target `{map_py}` must be a local dict"
-                                )));
-                            };
-                            let (k_expr, k_actual) =
-                                self.lower_expr(module, &sub.slice, env, Some(&k_ty))?;
-                            let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, stmt_line)?;
-                            let (v_expr, v_actual) =
-                                self.lower_expr(module, &assign.value, env, Some(&v_ty))?;
-                            let v_expr = self.coerce_expr(v_expr, &v_actual, &v_ty, stmt_line)?;
-                            out.push(Stmt::Assign {
-                                var: dafny_map.clone(),
-                                val: Expr::MapUpdate {
-                                    map: Box::new(Expr::Var(dafny_map)),
-                                    key: Box::new(k_expr),
-                                    val: Box::new(v_expr),
-                                },
-                            });
+                            let target_py = target_name.id.as_str();
+                            match env.vars.get(target_py).cloned() {
+                                Some((dafny_map, Type::Map(k_ty, v_ty))) => {
+                                    let (k_expr, k_actual) =
+                                        self.lower_expr(module, &sub.slice, env, Some(&k_ty))?;
+                                    let k_expr =
+                                        self.coerce_expr(k_expr, &k_actual, &k_ty, stmt_line)?;
+                                    let (v_expr, v_actual) =
+                                        self.lower_expr(module, &assign.value, env, Some(&v_ty))?;
+                                    let v_expr =
+                                        self.coerce_expr(v_expr, &v_actual, &v_ty, stmt_line)?;
+                                    out.push(Stmt::Assign {
+                                        var: dafny_map.clone(),
+                                        val: Expr::MapUpdate {
+                                            map: Box::new(Expr::Var(dafny_map)),
+                                            key: Box::new(k_expr),
+                                            val: Box::new(v_expr),
+                                        },
+                                    });
+                                }
+                                Some((dafny_seq, Type::Seq(elem_ty))) => {
+                                    let idx_expr = if let py::Expr::UnaryOp(u) = sub.slice.as_ref()
+                                        && u.op == py::UnaryOp::USub
+                                    {
+                                        let (pos_e, pos_ty) = self.lower_expr(
+                                            module,
+                                            &u.operand,
+                                            env,
+                                            Some(&Type::Int),
+                                        )?;
+                                        let pos_e = self.coerce_expr(
+                                            pos_e,
+                                            &pos_ty,
+                                            &Type::Int,
+                                            stmt_line,
+                                        )?;
+                                        Expr::BinOp {
+                                            op: BinOp::Sub,
+                                            left: Box::new(Expr::Len(Box::new(Expr::Var(
+                                                dafny_seq.clone(),
+                                            )))),
+                                            right: Box::new(pos_e),
+                                        }
+                                    } else {
+                                        let (i_e, i_ty) = self.lower_expr(
+                                            module,
+                                            &sub.slice,
+                                            env,
+                                            Some(&Type::Int),
+                                        )?;
+                                        self.coerce_expr(i_e, &i_ty, &Type::Int, stmt_line)?
+                                    };
+                                    let (v_expr, v_actual) = self.lower_expr(
+                                        module,
+                                        &assign.value,
+                                        env,
+                                        Some(&elem_ty),
+                                    )?;
+                                    let v_expr =
+                                        self.coerce_expr(v_expr, &v_actual, &elem_ty, stmt_line)?;
+                                    out.push(Stmt::Assign {
+                                        var: dafny_seq.clone(),
+                                        val: Expr::SeqUpdate {
+                                            seq: Box::new(Expr::Var(dafny_seq)),
+                                            index: Box::new(idx_expr),
+                                            val: Box::new(v_expr),
+                                        },
+                                    });
+                                }
+                                _ => {
+                                    return Err(VerifyError::new(format!(
+                                        "line {stmt_line}: subscript assignment target `{target_py}` must be a local dict or list"
+                                    )));
+                                }
+                            }
                         }
                         _ => {
                             return Err(VerifyError::new(format!(
@@ -517,6 +574,55 @@ impl Lowerer {
                                 right: Box::new(Expr::SetLit(vec![item_expr])),
                             },
                         });
+                    } else if let py::Expr::Call(call) = e.value.as_ref()
+                        && let py::Expr::Attribute(attr) = call.func.as_ref()
+                        && attr.attr.as_str() == "update"
+                        && !call.arguments.args.is_empty()
+                        && call.arguments.keywords.is_empty()
+                        && let py::Expr::Name(set_name) = attr.value.as_ref()
+                        && let Some((dafny_set, Type::Set(elem_ty))) =
+                            env.vars.get(set_name.id.as_str()).cloned()
+                    {
+                        let mut acc = Expr::Var(dafny_set.clone());
+                        for arg in &call.arguments.args {
+                            let (raw, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                            let (other_expr, other_ty) =
+                                self.coerce_tuple_to_seq_if_unifiable(raw, raw_ty, stmt_line)?;
+                            let other_set = match other_ty {
+                                Type::Set(ref o_elem) if o_elem == &elem_ty => other_expr,
+                                Type::Seq(ref o_elem) if o_elem == &elem_ty => {
+                                    Expr::SeqToSet(Box::new(other_expr))
+                                }
+                                Type::Map(ref k_ty, _) if k_ty == &elem_ty => {
+                                    Expr::MapKeys(Box::new(other_expr))
+                                }
+                                _ if matches!(&other_expr, Expr::SeqLit(v) if v.is_empty())
+                                    || matches!(&other_expr, Expr::SetLit(v) if v.is_empty()) =>
+                                {
+                                    Expr::SetLit(Vec::new())
+                                }
+                                _ => {
+                                    return Err(self.err_at(
+                                        module,
+                                        stmt_line,
+                                        format!(
+                                            "`.update(...)` argument type `{}` is incompatible with `set<{}>`",
+                                            other_ty.dafny_name(),
+                                            elem_ty.dafny_name()
+                                        ),
+                                    ));
+                                }
+                            };
+                            acc = Expr::BinOp {
+                                op: BinOp::SetUnion,
+                                left: Box::new(acc),
+                                right: Box::new(other_set),
+                            };
+                        }
+                        out.push(Stmt::Assign {
+                            var: dafny_set,
+                            val: acc,
+                        });
                     } else if self
                         .try_lower_setdefault_stmt(module, &e.value, env, &mut out, stmt_line)?
                     {
@@ -635,6 +741,19 @@ impl Lowerer {
                         return Ok(out);
                     }
                 }
+                py::Stmt::Try(try_stmt) => {
+                    self.lower_method_try(
+                        module,
+                        try_stmt,
+                        env,
+                        ret_ty,
+                        inline_specs,
+                        stmt_line,
+                        stmt_end_line,
+                        in_loop,
+                        &mut out,
+                    )?;
+                }
                 py::Stmt::Match(match_stmt) => {
                     let stmt_node = self.lower_method_match(
                         module,
@@ -705,7 +824,11 @@ impl Lowerer {
             {
                 out.push(Stmt::Located(
                     self.loc_at(module, sp.line),
-                    Box::new(Stmt::Assert(desugar_contract(&sp.text, &trailing_ctx))),
+                    Box::new(Stmt::Assert(self.desugar_inline_spec(
+                        &sp.text,
+                        env,
+                        &trailing_ctx,
+                    ))),
                 ));
             }
         }
@@ -1060,6 +1183,23 @@ impl Lowerer {
             Expr::Var(tmp)
         };
 
+        let exhaustive_union = if let Type::Union(ref u_name) = subj_ty
+            && let Some(&uidx) = self.union_indices.get(u_name)
+        {
+            let mut covered: HashSet<String> = HashSet::new();
+            for c in &match_stmt.cases {
+                if c.guard.is_none() {
+                    collect_unconstrained_class_patterns(&c.pattern, &mut covered);
+                }
+            }
+            self.unions[uidx]
+                .member_types
+                .iter()
+                .all(|m| matches!(m, Type::Dataclass(dc) if covered.contains(dc)))
+        } else {
+            false
+        };
+
         let stmts = self.lower_method_match_cases(
             module,
             &scrut_expr,
@@ -1071,9 +1211,135 @@ impl Lowerer {
             inline_specs,
             stmt_line,
             in_loop,
+            exhaustive_union,
         )?;
         prefix.extend(stmts);
         Ok(prefix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_method_try(
+        &mut self,
+        module: &str,
+        try_stmt: &py::StmtTry,
+        env: &mut LocalEnv,
+        ret_ty: &Type,
+        inline_specs: &[InlineSpec],
+        stmt_line: usize,
+        stmt_end_line: usize,
+        in_loop: bool,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), VerifyError> {
+        if try_stmt.body.len() == 1 && try_stmt.handlers.len() == 1 {
+            let uuid_pattern: Option<(Option<String>, &py::Expr)> = match &try_stmt.body[0] {
+                py::Stmt::Return(py::StmtReturn {
+                    value: Some(ret_val),
+                    ..
+                }) => match ret_val.as_ref() {
+                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call)? => {
+                        Some((None, &call.arguments.args[0]))
+                    }
+                    _ => None,
+                },
+                py::Stmt::Assign(a) if a.targets.len() == 1 => {
+                    match (&a.targets[0], a.value.as_ref()) {
+                        (py::Expr::Name(tn), py::Expr::Call(call))
+                            if self.is_uuid_ctor_call(module, call)? =>
+                        {
+                            Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
+                        }
+                        _ => None,
+                    }
+                }
+                py::Stmt::AnnAssign(a) => match (a.target.as_ref(), a.value.as_deref()) {
+                    (py::Expr::Name(tn), Some(py::Expr::Call(call)))
+                        if self.is_uuid_ctor_call(module, call)? =>
+                    {
+                        Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((bind_py_name, arg_ast)) = uuid_pattern {
+                let (arg_e, arg_ty) = self.lower_expr(module, arg_ast, env, None)?;
+                let parse_expr = if arg_ty == Type::Uuid {
+                    Expr::Some(Box::new(arg_e))
+                } else {
+                    let arg_s = self.coerce_expr(arg_e, &arg_ty, &Type::Str, stmt_line)?;
+                    Expr::ParseUuid(Box::new(arg_s))
+                };
+                let py::ExceptHandler::ExceptHandler(handler) = &try_stmt.handlers[0];
+                let handler_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(handler.range().start().to_usize());
+                let handler_stmts: Vec<&py::Stmt> = handler.body.iter().collect();
+                let mut handler_env = env.clone();
+                let lowered_handler = self.lower_method_stmts(
+                    module,
+                    &handler_stmts,
+                    &mut handler_env,
+                    ret_ty,
+                    inline_specs,
+                    handler_line,
+                    stmt_end_line,
+                    in_loop,
+                )?;
+                let tmp = self.fresh_local_name(env, "parsed_uuid");
+                out.push(Stmt::VarDecl {
+                    var: tmp.clone(),
+                    ty: None,
+                    val: parse_expr,
+                });
+                let none_cond = Expr::OptionIsNone(Box::new(Expr::Var(tmp.clone())));
+                match bind_py_name {
+                    None => {
+                        let ok_ret = self.coerce_expr(
+                            Expr::OptionValue(Box::new(Expr::Var(tmp))),
+                            &Type::Uuid,
+                            ret_ty,
+                            stmt_line,
+                        )?;
+                        out.push(Stmt::If {
+                            cond: none_cond,
+                            then_body: lowered_handler,
+                            else_body: vec![Stmt::Return(ok_ret)],
+                        });
+                    }
+                    Some(py_var) => {
+                        out.push(Stmt::If {
+                            cond: none_cond,
+                            then_body: lowered_handler,
+                            else_body: Vec::new(),
+                        });
+                        if py_var != "_" {
+                            let val_expr = Expr::OptionValue(Box::new(Expr::Var(tmp)));
+                            if let Some((existing_dafny, _)) = env.vars.get(&py_var).cloned() {
+                                env.insert_method_var(py_var, existing_dafny.clone(), Type::Uuid);
+                                out.push(Stmt::Assign {
+                                    var: existing_dafny,
+                                    val: val_expr,
+                                });
+                            } else {
+                                let dafny_var = sanitize_ident(&py_var);
+                                env.insert_method_var(py_var, dafny_var.clone(), Type::Uuid);
+                                out.push(Stmt::VarDecl {
+                                    var: dafny_var,
+                                    ty: None,
+                                    val: val_expr,
+                                });
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Err(VerifyError::new(format!(
+            "line {stmt_line}: unsupported `try`/`except` pattern in imperative method lowering"
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1089,6 +1355,7 @@ impl Lowerer {
         inline_specs: &[InlineSpec],
         _prev_line: usize,
         in_loop: bool,
+        exhaustive_union: bool,
     ) -> Result<Vec<Stmt>, VerifyError> {
         let Some((first, tail)) = cases.split_first() else {
             return Ok(Vec::new());
@@ -1114,7 +1381,10 @@ impl Lowerer {
             case_line,
         )?;
         let full_cond = if let Some(guard) = &first.guard {
-            let guard_expr = self.lower_as_bool(module, guard, &branch_env)?;
+            let mut guard_expr = self.lower_as_bool(module, guard, &branch_env)?;
+            for (var, val) in pat_bindings.iter().rev() {
+                guard_expr = subst_expr(&guard_expr, var, val);
+            }
             match pat_cond {
                 Some(pc) => Some(Expr::BinOp {
                     op: BinOp::And,
@@ -1145,10 +1415,11 @@ impl Lowerer {
         )?;
         arm_stmts.extend(lowered_body);
 
-        let tail_is_unreachable = tail.len() == 1
+        let tail_is_unreachable = (tail.len() == 1
             && is_wildcard_pattern(&tail[0].pattern)
             && tail[0].guard.is_none()
-            && is_assert_never_body(&tail[0].body.iter().collect::<Vec<_>>());
+            && is_assert_never_body(&tail[0].body.iter().collect::<Vec<_>>()))
+            || (tail.is_empty() && exhaustive_union);
 
         if full_cond.is_none() || (tail_is_unreachable && first.guard.is_none()) {
             return Ok(arm_stmts);
@@ -1165,6 +1436,7 @@ impl Lowerer {
             inline_specs,
             case_end,
             in_loop,
+            exhaustive_union,
         )?;
         Ok(vec![Stmt::If {
             cond: full_cond.unwrap(),
@@ -1212,11 +1484,11 @@ impl Lowerer {
             }
             match sp.kind {
                 InlineSpecKind::Invariant => {
-                    user_invariants.push(desugar_contract(&sp.text, &loop_spec_ctx));
+                    user_invariants.push(self.desugar_inline_spec(&sp.text, env, &loop_spec_ctx));
                     user_inv_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Decreases => {
-                    user_decreases.push(desugar_contract(&sp.text, &loop_spec_ctx));
+                    user_decreases.push(self.desugar_inline_spec(&sp.text, env, &loop_spec_ctx));
                     user_dec_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Assert => {}
@@ -2242,11 +2514,11 @@ impl Lowerer {
             }
             match sp.kind {
                 InlineSpecKind::Invariant => {
-                    invariants.push(desugar_contract(&sp.text, &loop_spec_ctx));
+                    invariants.push(self.desugar_inline_spec(&sp.text, env, &loop_spec_ctx));
                     invariant_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Decreases => {
-                    decreases.push(desugar_contract(&sp.text, &loop_spec_ctx));
+                    decreases.push(self.desugar_inline_spec(&sp.text, env, &loop_spec_ctx));
                     decreases_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Assert => {}
@@ -2551,14 +2823,15 @@ impl Lowerer {
         };
         if let py::Expr::Attribute(attr) = call.func.as_ref() {
             let method = attr.attr.as_str();
-            // `cls.<classmethod>(...)` inside a `@classmethod`
+            // `cls.<classmethod|staticmethod>(...)` inside a `@classmethod`
             if let py::Expr::Name(base) = attr.value.as_ref()
                 && base.id.as_str() == "cls"
                 && let Some(ref dc_name) = env.current_cls
-                && self
-                    .dataclass_meta
-                    .get(dc_name)
-                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                && self.dataclass_meta.get(dc_name).is_some_and(|m| {
+                    m.methods
+                        .get(method)
+                        .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                })
             {
                 let dc_mod = self.dataclass_meta[dc_name].module.clone();
                 let (dafny_m, param_metas, ret_ty) =
@@ -2591,7 +2864,7 @@ impl Lowerer {
                     return Ok(Some((None, format!("{dc_name}.{dafny_m}"), args, ret_ty)));
                 }
             }
-            // `ClassName.<classmethod>(...)` when target classmethod is a Dafny `method`
+            // `ClassName.<classmethod|staticmethod>(...)` when target is a Dafny `method`
             if let py::Expr::Name(base) = attr.value.as_ref()
                 && !env.vars.contains_key(base.id.as_str())
                 && base.id.as_str() != "self"
@@ -2601,12 +2874,49 @@ impl Lowerer {
                     stmt_idx,
                 }) = self.loader.resolve_symbol(module, base.id.as_str())?
             {
+                if let Some((class_py_name, body_idx)) =
+                    self.find_standalone_staticmethod(&def_mod, stmt_idx, method)
+                {
+                    let meta = self.register_static_class_method(
+                        &def_mod,
+                        stmt_idx,
+                        body_idx,
+                        &class_py_name,
+                        method,
+                    )?;
+                    self.enqueue_fn((def_mod.clone(), format!("{class_py_name}.{method}")));
+                    if meta.is_method {
+                        let args = self.lower_bound_call_args(
+                            module,
+                            &def_mod,
+                            &format!("{class_py_name}.{method}"),
+                            &meta
+                                .params
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.py_name.clone(),
+                                        p.ty.clone(),
+                                        p.default_expr.clone(),
+                                        true,
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            &call.arguments,
+                            env,
+                            line,
+                        )?;
+                        return Ok(Some((None, meta.name, args, meta.ret_ty)));
+                    }
+                    return Ok(None);
+                }
                 let ty = self.register_class_type(&def_mod, stmt_idx)?;
                 if let Type::Dataclass(dc_name) = ty
-                    && self
-                        .dataclass_meta
-                        .get(&dc_name)
-                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                    && self.dataclass_meta.get(&dc_name).is_some_and(|m| {
+                        m.methods
+                            .get(method)
+                            .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                    })
                 {
                     let dc_mod = self.dataclass_meta[&dc_name].module.clone();
                     let (dafny_m, param_metas, ret_ty) =

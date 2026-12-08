@@ -66,6 +66,7 @@ struct DataclassMethodMeta {
     body_idx: usize,
     is_property: bool,
     is_classmethod: bool,
+    is_staticmethod: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +99,7 @@ struct FnMeta {
     name: String,
     module: String,
     stmt_idx: usize,
+    class_body_idx: Option<usize>,
     params: Vec<FnParamMeta>,
     ret_ty: Type,
     is_method: bool,
@@ -615,6 +617,7 @@ impl Lowerer {
                         }
                     }
                     py::Stmt::ClassDef(c) => {
+                        let is_dc_or_model = is_dataclass(c) || is_pydantic_model(c);
                         for member in &c.body {
                             if let py::Stmt::FunctionDef(m) = member {
                                 let mname = m.name.as_str();
@@ -629,6 +632,11 @@ impl Lowerer {
                                     method_seeds.push((idx, mname.to_string()));
                                 } else if has_verify {
                                     skipped_unmarked.push(format!("{}.{mname}", c.name.as_str()));
+                                } else if is_dc_or_model
+                                    && (has_decorator(m, "classmethod")
+                                        || has_decorator(m, "staticmethod"))
+                                {
+                                    method_seeds.push((idx, mname.to_string()));
                                 } else {
                                     skipped_methods.push(format!("{}.{mname}", c.name.as_str()));
                                 }
@@ -713,9 +721,25 @@ impl Lowerer {
             self.enqueue_fn(key);
         }
 
-        // Lower seeded class methods (dataclasses and StrEnums).
+        // Lower seeded class methods (dataclasses, Pydantic models, StrEnums, and standalone @staticmethods).
         for (class_idx, method_name) in &seed_methods {
             let target_mod = self.target_module.clone();
+            if let Some((class_py_name, body_idx)) =
+                self.find_standalone_staticmethod(&target_mod, *class_idx, method_name)
+            {
+                let key_name = format!("{class_py_name}.{method_name}");
+                let key = (target_mod.clone(), key_name.clone());
+                self.seeded_verify_fns.insert(key.clone());
+                self.register_static_class_method(
+                    &target_mod,
+                    *class_idx,
+                    body_idx,
+                    &class_py_name,
+                    method_name,
+                )?;
+                self.enqueue_fn(key);
+                continue;
+            }
             let ty = self.register_class_type(&target_mod, *class_idx)?;
             match ty {
                 Type::Dataclass(dc_name) => {
@@ -1363,10 +1387,16 @@ impl Lowerer {
                 Ok(None)
             }
             py::Expr::Subscript(s) => {
-                if let py::Expr::Name(base) = s.value.as_ref()
-                    && base.id.as_str() == "Optional"
-                {
-                    return self.resolve_ann_to_class(module, &s.slice, self_class);
+                if let py::Expr::Name(base) = s.value.as_ref() {
+                    if base.id.as_str() == "Optional" {
+                        return self.resolve_ann_to_class(module, &s.slice, self_class);
+                    }
+                    if base.id.as_str() == "Annotated" {
+                        let items = unpack_subscript_tuple(&s.slice);
+                        if let Some(first) = items.first() {
+                            return self.resolve_ann_to_class(module, first, self_class);
+                        }
+                    }
                 }
                 Ok(None)
             }
@@ -1586,9 +1616,14 @@ impl Lowerer {
                     | "upper"
                     | "casefold"
                     | "split"
+                    | "rsplit"
+                    | "rpartition"
+                    | "isalnum"
                     | "join"
                     | "startswith"
                     | "endswith"
+                    | "removeprefix"
+                    | "removesuffix"
                     | "replace"
                     | "get"
                     | "items"
@@ -1598,6 +1633,10 @@ impl Lowerer {
                     | "fromkeys"
                     | "append"
                     | "add"
+                    | "update"
+                    | "intersection"
+                    | "union"
+                    | "difference"
                     | "issubset"
                     | "issuperset"
                     | "isdisjoint"
@@ -1662,11 +1701,66 @@ impl Lowerer {
         Ok(false)
     }
 
+    fn find_standalone_staticmethod(
+        &self,
+        module: &str,
+        class_stmt_idx: usize,
+        method_name: &str,
+    ) -> Option<(String, usize)> {
+        let pm = self.loader.get(module);
+        let py::Stmt::ClassDef(cd) = &pm.stmts[class_stmt_idx] else {
+            return None;
+        };
+        if is_record_or_enum_class(cd) {
+            return None;
+        }
+        for (body_idx, member) in cd.body.iter().enumerate() {
+            if let py::Stmt::FunctionDef(f) = member
+                && f.name.as_str() == method_name
+                && has_decorator(f, "staticmethod")
+            {
+                return Some((cd.name.as_str().to_string(), body_idx));
+            }
+        }
+        None
+    }
+
+    fn get_fn_def_stmt(
+        pm: &ParsedModule,
+        stmt_idx: usize,
+        class_body_idx: Option<usize>,
+    ) -> &py::StmtFunctionDef {
+        match class_body_idx {
+            Some(bidx) => match &pm.stmts[stmt_idx] {
+                py::Stmt::ClassDef(c) => match &c.body[bidx] {
+                    py::Stmt::FunctionDef(f) => f,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            },
+            None => match &pm.stmts[stmt_idx] {
+                py::Stmt::FunctionDef(f) => f,
+                _ => unreachable!(),
+            },
+        }
+    }
+
     fn compute_is_method(
         &mut self,
         module: &str,
         py_name: &str,
         stmt_idx: usize,
+        visiting: &mut HashSet<(String, String)>,
+    ) -> Result<bool, VerifyError> {
+        self.compute_is_method_inner(module, py_name, stmt_idx, None, visiting)
+    }
+
+    fn compute_is_method_inner(
+        &mut self,
+        module: &str,
+        py_name: &str,
+        stmt_idx: usize,
+        class_body_idx: Option<usize>,
         visiting: &mut HashSet<(String, String)>,
     ) -> Result<bool, VerifyError> {
         let key = (module.to_string(), py_name.to_string());
@@ -1679,10 +1773,7 @@ impl Lowerer {
 
         let (func, fn_spec) = {
             let pm = self.loader.get(module);
-            let func = match &pm.stmts[stmt_idx] {
-                py::Stmt::FunctionDef(f) => f.clone(),
-                _ => unreachable!(),
-            };
+            let func = Self::get_fn_def_stmt(pm, stmt_idx, class_body_idx).clone();
             let def_line = pm.line_index.line_of(func.name.range().start().to_usize());
             let fn_spec = pm
                 .specs
@@ -1725,6 +1816,40 @@ impl Lowerer {
         py_name: &str,
         stmt_idx: usize,
     ) -> Result<FnMeta, VerifyError> {
+        self.register_fn_sig_inner(module, py_name, sanitize_ident(py_name), stmt_idx, None)
+    }
+
+    pub(super) fn register_static_class_method(
+        &mut self,
+        module: &str,
+        class_stmt_idx: usize,
+        body_idx: usize,
+        class_py_name: &str,
+        method_py_name: &str,
+    ) -> Result<FnMeta, VerifyError> {
+        let key_name = format!("{class_py_name}.{method_py_name}");
+        let dafny_name = format!(
+            "{}_{}",
+            sanitize_ident(class_py_name),
+            sanitize_ident(method_py_name)
+        );
+        self.register_fn_sig_inner(
+            module,
+            &key_name,
+            dafny_name,
+            class_stmt_idx,
+            Some(body_idx),
+        )
+    }
+
+    fn register_fn_sig_inner(
+        &mut self,
+        module: &str,
+        py_name: &str,
+        dafny_name: String,
+        stmt_idx: usize,
+        class_body_idx: Option<usize>,
+    ) -> Result<FnMeta, VerifyError> {
         let key = (module.to_string(), py_name.to_string());
         if let Some(existing) = self.fn_meta.get(&key) {
             return Ok(existing.clone());
@@ -1732,10 +1857,7 @@ impl Lowerer {
 
         let (func, def_line, fn_spec) = {
             let pm = self.loader.get(module);
-            let func = match &pm.stmts[stmt_idx] {
-                py::Stmt::FunctionDef(f) => f.clone(),
-                _ => unreachable!(),
-            };
+            let func = Self::get_fn_def_stmt(pm, stmt_idx, class_body_idx).clone();
             let def_line = pm.line_index.line_of(func.name.range().start().to_usize());
             let fn_spec = pm
                 .specs
@@ -1822,12 +1944,14 @@ impl Lowerer {
         };
 
         let mut visiting = HashSet::new();
-        let is_method = self.compute_is_method(module, py_name, stmt_idx, &mut visiting)?;
+        let is_method =
+            self.compute_is_method_inner(module, py_name, stmt_idx, class_body_idx, &mut visiting)?;
 
         let meta = FnMeta {
-            name: sanitize_ident(py_name),
+            name: dafny_name,
             module: module.to_string(),
             stmt_idx,
+            class_body_idx,
             params,
             ret_ty,
             is_method,
@@ -1961,16 +2085,32 @@ impl Lowerer {
         }
     }
 
+    /// Desugar an inline spec (`invariant`, `decreases`, `assert`) inside a function/method body.
+    /// If the body has a local variable named `result` (renamed in Dafny to `result_`), rewrite
+    /// standalone `result` references to that local Dafny variable name before desugaring.
+    pub(super) fn desugar_inline_spec(
+        &self,
+        text: &str,
+        env: &LocalEnv,
+        ctx: &SpecTypeContext,
+    ) -> String {
+        if let Some((dafny_name, _)) = env.vars.get("result")
+            && dafny_name != "result"
+        {
+            let rewritten = rewrite_ident_in_spec(text, "result", dafny_name);
+            desugar_contract(&rewritten, ctx)
+        } else {
+            desugar_contract(text, ctx)
+        }
+    }
+
     fn lower_fn_body(&mut self, meta: &FnMeta) -> Result<FunctionDecl, VerifyError> {
         self.current_fn_name = meta.name.clone();
         self.helper_counter = 0;
 
         let (func, mut fn_spec, inline_specs, def_line, fn_end_line) = {
             let pm = self.loader.get(&meta.module);
-            let func = match &pm.stmts[meta.stmt_idx] {
-                py::Stmt::FunctionDef(f) => f.clone(),
-                _ => unreachable!(),
-            };
+            let func = Self::get_fn_def_stmt(pm, meta.stmt_idx, meta.class_body_idx).clone();
             let def_line = pm.line_index.line_of(func.name.range().start().to_usize());
             let fn_spec = pm
                 .specs
@@ -1994,7 +2134,7 @@ impl Lowerer {
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
 
         let fn_loc = Some(self.loc_at(&meta.module, def_line));
-        let requires_locs: Vec<Option<SourceLoc>> = fn_spec
+        let mut requires_locs: Vec<Option<SourceLoc>> = fn_spec
             .requires_lines
             .iter()
             .map(|&l| Some(self.loc_at(&meta.module, l)))
@@ -2011,6 +2151,34 @@ impl Lowerer {
             .collect();
 
         let saved_tps = self.push_type_params(&meta.module, func.type_params.as_deref())?;
+        // Emit automatic `requires` preconditions for `Literal[...]` parameters so dict lookups
+        // indexed by Literal parameters prove domain membership automatically.
+        let mut lit_reqs: Vec<String> = Vec::new();
+        for p in func
+            .parameters
+            .posonlyargs
+            .iter()
+            .chain(func.parameters.args.iter())
+            .chain(func.parameters.kwonlyargs.iter())
+        {
+            if let Some(ann) = p.parameter.annotation.as_deref() {
+                let dafny_p = sanitize_ident(p.parameter.name.as_str());
+                if let Some(req) =
+                    self.extract_literal_domain_precondition(&meta.module, ann, &dafny_p)?
+                    && !fn_spec.requires.contains(&req)
+                {
+                    lit_reqs.push(req);
+                }
+            }
+        }
+        if !lit_reqs.is_empty() {
+            let n = lit_reqs.len();
+            lit_reqs.extend(fn_spec.requires);
+            fn_spec.requires = lit_reqs;
+            let mut new_locs: Vec<Option<SourceLoc>> = vec![fn_loc.clone(); n];
+            new_locs.extend(requires_locs);
+            requires_locs = new_locs;
+        }
         let params = self.lower_params(&meta.module, &meta.params)?;
 
         if self.fn_is_uninterpreted_leaf(&meta.module, func.name.as_str(), &func, &fn_spec)? {
@@ -2088,12 +2256,24 @@ impl Lowerer {
             });
         }
 
-        let result = if meta.is_method {
+        let can_auto_stub_imported = meta.module != self.target_module
+            && !fn_spec.verify
+            && fn_spec.ensures.is_empty()
+            && fn_spec.requires.is_empty()
+            && !self
+                .seeded_verify_fns
+                .contains(&(meta.module.clone(), func.name.as_str().to_string()))
+            && stmts_are_pure_python_candidate(&func.body);
+        let saved_helpers_len = self.helper_functions.len();
+        let saved_worklist_len = self.fn_worklist.len();
+        let saved_fn_order_len = self.fn_order.len();
+
+        let result: Result<FunctionDecl, VerifyError> = if meta.is_method {
             let mut env = LocalEnv::default();
             for p in &meta.params {
                 env.insert_method_var(p.py_name.clone(), p.name.clone(), p.ty.clone());
             }
-            let mut stmts = self.lower_method_stmts(
+            self.lower_method_stmts(
                 &meta.module,
                 &exec_stmts,
                 &mut env,
@@ -2102,30 +2282,32 @@ impl Lowerer {
                 0,
                 fn_end_line,
                 false,
-            )?;
-            if matches!(&meta.ret_ty, Type::Result(ok, _) if **ok == Type::Unit)
-                && !matches!(
-                    stmts.last(),
-                    Some(Stmt::Return(_) | Stmt::ReturnMethodCall { .. })
-                )
-            {
-                stmts.push(Stmt::Return(Expr::Ok(Box::new(Expr::UnitLit))));
-            }
-            Ok(FunctionDecl {
-                name: meta.name.clone(),
-                params,
-                ret_ty: meta.ret_ty.clone(),
-                requires: fn_spec.requires,
-                requires_locs,
-                ensures: fn_spec.ensures,
-                ensures_locs,
-                decreases: fn_spec.decreases,
-                decreases_locs,
-                assume_pure: false,
-                is_method: true,
-                is_static: false,
-                body: Some(FnBody::Stmts(stmts)),
-                loc: fn_loc,
+            )
+            .map(|mut stmts| {
+                if matches!(&meta.ret_ty, Type::Result(ok, _) if **ok == Type::Unit)
+                    && !matches!(
+                        stmts.last(),
+                        Some(Stmt::Return(_) | Stmt::ReturnMethodCall { .. })
+                    )
+                {
+                    stmts.push(Stmt::Return(Expr::Ok(Box::new(Expr::UnitLit))));
+                }
+                FunctionDecl {
+                    name: meta.name.clone(),
+                    params: params.clone(),
+                    ret_ty: meta.ret_ty.clone(),
+                    requires: fn_spec.requires,
+                    requires_locs,
+                    ensures: fn_spec.ensures,
+                    ensures_locs,
+                    decreases: fn_spec.decreases,
+                    decreases_locs,
+                    assume_pure: false,
+                    is_method: true,
+                    is_static: false,
+                    body: Some(FnBody::Stmts(stmts)),
+                    loc: fn_loc.clone(),
+                }
             })
         } else {
             let mut env = LocalEnv::default();
@@ -2137,17 +2319,17 @@ impl Lowerer {
                 .filter(|s| s.kind == InlineSpecKind::Assert)
                 .map(|s| (s.line, s.text.clone()))
                 .collect();
-            let body_expr = self.lower_stmts(
+            self.lower_stmts(
                 &meta.module,
                 &exec_stmts,
                 &env,
                 &meta.ret_ty,
                 &inline_asserts,
                 0,
-            )?;
-            Ok(FunctionDecl {
+            )
+            .map(|body_expr| FunctionDecl {
                 name: meta.name.clone(),
-                params,
+                params: params.clone(),
                 ret_ty: meta.ret_ty.clone(),
                 requires: fn_spec.requires,
                 requires_locs,
@@ -2159,10 +2341,40 @@ impl Lowerer {
                 is_method: false,
                 is_static: false,
                 body: Some(FnBody::Expr(body_expr)),
-                loc: fn_loc,
+                loc: fn_loc.clone(),
             })
         };
-        let result = result.map_err(|e| self.enrich_err(&meta.module, e));
+        let result = match result {
+            Ok(decl) => Ok(decl),
+            Err(_) if can_auto_stub_imported => {
+                // Roll back partial helpers / transitive worklist entries from the failed body.
+                self.helper_functions.truncate(saved_helpers_len);
+                while self.fn_worklist.len() > saved_worklist_len {
+                    if let Some(k) = self.fn_worklist.pop_back() {
+                        self.fn_enqueued.remove(&k);
+                    }
+                }
+                self.fn_order.truncate(saved_fn_order_len);
+                self.record_auto_axiom(meta.name.clone());
+                Ok(FunctionDecl {
+                    name: meta.name.clone(),
+                    params,
+                    ret_ty: meta.ret_ty.clone(),
+                    requires: Vec::new(),
+                    requires_locs: Vec::new(),
+                    ensures: Vec::new(),
+                    ensures_locs: Vec::new(),
+                    decreases: Vec::new(),
+                    decreases_locs: Vec::new(),
+                    assume_pure: true,
+                    is_method: meta.is_method,
+                    is_static: false,
+                    body: None,
+                    loc: fn_loc,
+                })
+            }
+            Err(e) => Err(self.enrich_err(&meta.module, e)),
+        };
         self.type_param_bounds = saved_tps;
         result
     }
@@ -2813,6 +3025,710 @@ lemma BudgetMonotone(a: int, b: int, limit: int)
 
         if let Some(dafny_bin) = try_find_dafny() {
             run_dafny_verify(&dafny_bin, &dir, "billing", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_dafny_verify_strict(dafny_bin: &Path, dir: &Path, name: &str, code: &str) {
+        let dfy = dir.join(format!("{name}.dfy"));
+        std::fs::write(&dfy, code).unwrap();
+        let output = std::process::Command::new(dafny_bin)
+            .args([
+                "verify",
+                "--allow-warnings=false",
+                "--verification-time-limit",
+                "30",
+            ])
+            .arg(&dfy)
+            .output()
+            .expect("failed to execute dafny");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "Strict Dafny verification failed for {name}:\n{combined}\n--- Generated Dafny ---\n{code}"
+        );
+    }
+
+    #[test]
+    fn v027_group1_class_and_type_system_e2e() {
+        let dir = write_test_dir(
+            "v027_group1",
+            &[
+                (
+                    "src/shared.py",
+                    r#"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class _Unset:
+    pass
+
+UNSET = _Unset()
+
+type FieldUpdate[T] = T | _Unset
+"#,
+                ),
+                (
+                    "src/group1_selective.py",
+                    r#"
+from dataclasses import dataclass
+from typing import Annotated
+from uuid import UUID
+from pydantic import BaseModel, ConfigDict, Field
+from shared import FieldUpdate, _Unset
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+class CustomerModel(StrictModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    id: Annotated[int, "gt=0"]
+    name: Annotated[str, "min_length=1"] = Field(min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    note: str | None = Field(default=None)
+
+@dataclass(frozen=True)
+class BookedMeeting:
+    id: int
+
+@dataclass(frozen=True)
+class UnconfirmedBooking:
+    reason: str
+
+@dataclass(frozen=True)
+class BookingFailed:
+    code: str
+
+@dataclass(frozen=True)
+class CreateEvent:
+    title: str
+
+type MeetingBooking = BookedMeeting | UnconfirmedBooking | BookingFailed
+
+class BookingService:
+    def __init__(self, db: object) -> None:
+        self._db = db
+
+    @staticmethod
+    def _helper_double(x: Annotated[int, "nonneg"]) -> int:
+        return x * 2
+
+    # @ verify
+    # @ requires n >= 0
+    # @ ensures result == n * 2 + 1
+    @staticmethod
+    def compute_score(n: Annotated[int, "nonneg"]) -> int:
+        return BookingService._helper_double(n) + 1
+
+    # @ verify
+    # @ ensures result.BookedMeeting? ==> result.id == m.id
+    @staticmethod
+    def plan_booking(m: CustomerModel, create: bool) -> MeetingBooking | CreateEvent:
+        if create:
+            return CreateEvent(title=m.name)
+        return BookedMeeting(id=m.id)
+
+    # @ verify
+    # @ ensures !(update.Some? && update.value.py_Unset?) || result == current
+    @staticmethod
+    def apply_owner_update(
+        current: UUID | None,
+        update: FieldUpdate[UUID | None],
+    ) -> UUID | None:
+        if isinstance(update, _Unset):
+            return current
+        return update
+"#,
+                ),
+                (
+                    "src/group1_default_policy.py",
+                    r#"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class ThresholdPolicy:
+    # @ ensures x >= 0 => result == (x >= limit)
+    @classmethod
+    def allows(cls, x: int, limit: int) -> bool:
+        return cls.normalize(x) >= limit
+
+    # @ ensures result >= 0
+    @staticmethod
+    def normalize(x: int) -> int:
+        if x < 0:
+            return 0
+        return x
+"#,
+                ),
+            ],
+        );
+
+        let sel_path = dir.join("src/group1_selective.py");
+        let report = lower_file_with_report(
+            &sel_path,
+            "group1_selective",
+            "src/group1_selective.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        assert!(
+            report
+                .verified_callables
+                .contains(&"BookingService_compute_score".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"BookingService_plan_booking".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"BookingService_apply_owner_update".to_string())
+        );
+        let emitted_sel = emit_dafny::emit_module_with_map(&report.ir);
+
+        // Inspect also handles @staticmethod on non-dataclass class cleanly!
+        let insp = inspect_file(
+            &sel_path,
+            "group1_selective",
+            "src/group1_selective.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let score_insp = insp
+            .callables
+            .iter()
+            .find(|c| c.py_name == "BookingService.compute_score")
+            .expect("compute_score inspected");
+        assert!(
+            matches!(score_insp.outcome, InspectOutcome::Ready { .. }),
+            "expected Ready, got {:?}",
+            score_insp.outcome
+        );
+
+        // Default discovery on @dataclass with only @classmethod/@staticmethod
+        let pol_path = dir.join("src/group1_default_policy.py");
+        let pol_report = lower_file_with_report(
+            &pol_path,
+            "group1_default_policy",
+            "src/group1_default_policy.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        assert!(
+            pol_report
+                .verified_callables
+                .contains(&"ThresholdPolicy.allows".to_string())
+        );
+        assert!(
+            pol_report
+                .verified_callables
+                .contains(&"ThresholdPolicy.normalize".to_string())
+        );
+        let emitted_pol = emit_dafny::emit_module_with_map(&pol_report.ir);
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify_strict(&dafny_bin, &dir, "group1_selective", &emitted_sel.code);
+            run_dafny_verify_strict(&dafny_bin, &dir, "group1_default_policy", &emitted_pol.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v027_group2_match_and_try_uuid_e2e() {
+        let dir = write_test_dir(
+            "v027_group2",
+            &[(
+                "src/group2.py",
+                r#"
+from dataclasses import dataclass
+from enum import StrEnum
+from uuid import UUID
+
+class BookingPhase(StrEnum):
+    BEFORE_WRITE = "before_write"
+    AFTER_WRITE = "after_write"
+
+DEFINITIVE_REJECTIONS = frozenset({"not_found", "forbidden"})
+
+@dataclass(frozen=True)
+class CalendarOk:
+    event_id: str
+
+@dataclass(frozen=True)
+class CalendarFailure:
+    code: str
+
+type CalendarResult = CalendarOk | CalendarFailure
+
+# @ verify
+# @ ensures result == True <=> (res.CalendarFailure? and phase == BookingPhase.BEFORE_WRITE and res.code in DEFINITIVE_REJECTIONS)
+def is_definitive_rejection(res: CalendarResult, phase: BookingPhase) -> bool:
+    match res:
+        case CalendarFailure(code=code) if phase == BookingPhase.BEFORE_WRITE and code in DEFINITIVE_REJECTIONS:
+            return True
+        case _:
+            return False
+
+@dataclass(frozen=True)
+class Pending:
+    expires_at: int
+    valid: bool
+
+@dataclass(frozen=True)
+class Resolved:
+    choice: str
+
+@dataclass(frozen=True)
+class Expired:
+    at: int
+
+@dataclass(frozen=True)
+class Cancelled:
+    reason: str
+
+type Terminal = Resolved | Expired | Cancelled
+type State = Pending | Terminal
+
+@dataclass(frozen=True)
+class AlreadyTerminal:
+    decision: Terminal
+
+@dataclass(frozen=True)
+class PlannedExpire:
+    at: int
+
+@dataclass(frozen=True)
+class Rejected:
+    pass
+
+@dataclass(frozen=True)
+class PlannedResolve:
+    at: int
+
+type PolicyResult = AlreadyTerminal | PlannedExpire | Rejected | PlannedResolve
+
+# @ verify
+# @ ensures decision.Resolved? or decision.Expired? or decision.Cancelled? => result.AlreadyTerminal?
+def evaluate_decision(decision: State, now: int) -> PolicyResult:
+    match decision:
+        case Resolved() | Expired() | Cancelled():
+            return AlreadyTerminal(decision)
+        case Pending() if now >= decision.expires_at:
+            return PlannedExpire(now)
+        case Pending() if not decision.valid:
+            return Rejected()
+        case Pending():
+            return PlannedResolve(now)
+
+# @ verify
+def parse_optional_uuid(raw: str) -> UUID | None:
+    try:
+        return UUID(raw)
+    except ValueError:
+        return None
+
+# @ verify
+# @ ensures result.Some? ==> result.value == u
+def roundtrip_uuid(u: UUID) -> UUID | None:
+    raw = str(u)
+    try:
+        parsed = UUID(raw)
+    except ValueError:
+        return None
+    return parsed
+
+class BadUuidError(Exception):
+    pass
+
+# @ verify
+def parse_or_raise_uuid(raw: str) -> UUID:
+    try:
+        parsed = UUID(raw)
+    except ValueError:
+        raise BadUuidError("bad uuid")
+    return parsed
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/group2.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "group2",
+            "src/group2.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify_strict(&dafny_bin, &dir, "group2", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v027_group3a_collections_and_builtins_e2e() {
+        let dir = write_test_dir(
+            "v027_group3a",
+            &[(
+                "src/group3a.py",
+                r#"
+from dataclasses import dataclass
+from datetime import date
+
+@dataclass(frozen=True)
+class Item:
+    val: int
+
+@dataclass(frozen=True)
+class Rejected:
+    reason: str
+
+# @ verify
+# @ requires len(intervals) > 0
+# @ ensures len(result) > 0
+def merge_sorted_intervals(intervals: list[tuple[date, date]]) -> list[tuple[date, date]]:
+    ordered = sorted(intervals)
+    merged: list[tuple[date, date]] = [ordered[0]]
+    # @ invariant 1 <= i <= len(ordered)
+    # @ invariant len(merged) >= 1
+    for i in range(1, len(ordered)):
+        cur_start, cur_end = ordered[i]
+        last_start, last_end = merged[-1]
+        if cur_start <= last_end:
+            merged[-1] = (last_start, max(last_end, cur_end))
+        else:
+            merged.append((cur_start, cur_end))
+    return merged
+
+# @ verify
+# @ ensures len(result) == len(xs)
+# @ ensures forall i, j :: 0 <= i < j < |result| ==> result[i].0 <= result[j].0
+def sort_pairs(xs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    return sorted(xs)
+
+# @ verify
+def empty_seq_union(ok: bool) -> tuple[Item, ...] | Rejected:
+    if not ok:
+        return Rejected("no")
+    return ()
+
+# @ verify
+def empty_list_union(ok: bool) -> list[Item] | Rejected:
+    if not ok:
+        return Rejected("no")
+    return []
+
+# @ verify
+# @ ensures result == True
+def set_ops_check(a: set[int], b: list[int], c: tuple[int, ...]) -> bool:
+    inter = a.intersection(b)
+    un = a.union(c)
+    diff = un.difference(b)
+    acc: set[int] = set()
+    acc.update(inter)
+    acc.update(diff)
+    return inter <= a
+
+# @ verify
+# @ ensures len(result) == len(xs)
+# @ ensures len(xs) > 0 => result[0] == xs[len(xs) - 1]
+def reverse_list(xs: list[int]) -> list[int]:
+    return list(reversed(xs))
+
+# @ verify
+# @ ensures result >= 0
+def count_positive(xs: list[int]) -> int:
+    return sum(x > 0 for x in xs)
+
+# @ verify
+# @ ensures result >= 0
+def count_flags(flags: list[bool]) -> int:
+    return sum(flags)
+
+# @ verify
+# @ ensures len(xs) == 0 => result is None
+# @ ensures len(xs) > 0 => result is not None
+def max_or_none(xs: list[int]) -> int | None:
+    return max((x for x in xs), default=None)
+
+# @ verify
+# @ ensures len(xs) == 0 => result is None
+# @ ensures len(xs) > 0 => result is not None
+def min_or_none(xs: list[int]) -> int | None:
+    return min((x for x in xs), default=None)
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/group3a.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "group3a",
+            "src/group3a.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify_strict(&dafny_bin, &dir, "group3a", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v027_group3b_stdlib_prelude_and_bugfixes_e2e() {
+        let dir = write_test_dir(
+            "v027_group3b",
+            &[
+                (
+                    "src/text_helpers.py",
+                    r#"
+def slugify_alnum(s: str) -> str:
+    return "".join(ch for ch in s if ch.isalnum())
+"#,
+                ),
+                (
+                    "src/group3b.py",
+                    r#"
+import uuid
+from dataclasses import dataclass
+from uuid import NAMESPACE_DNS, UUID, uuid5
+from text_helpers import slugify_alnum
+
+@dataclass(frozen=True)
+class Draft:
+    sent_form: str | None
+
+@dataclass(frozen=True)
+class Envelope:
+    email_draft: Draft
+
+# Unrelated unmarked function whose name collides with field `.sent_form`
+def sent_form(x: int) -> int:
+    return (yield x)
+
+# @ verify
+# @ ensures d.email_draft.sent_form is not None => result == True
+def has_sent_form(d: Envelope) -> bool:
+    return d.email_draft.sent_form is not None
+
+# @ verify
+def make_deterministic_id(name: str) -> tuple[UUID, UUID]:
+    a = uuid.uuid5(uuid.NAMESPACE_URL, name)
+    b = uuid5(NAMESPACE_DNS, name)
+    return (a, b)
+
+# @ verify
+# @ ensures a1 > a2 => result == True
+# @ ensures a1 == a2 and u1 == u2 => result == False
+def tuple_gt_with_uuid(a1: int, u1: UUID, a2: int, u2: UUID) -> bool:
+    return (a1, u1) > (a2, u2)
+
+# @ verify
+# @ requires u1 != u2
+# @ ensures result == True
+def uuid_trichotomy(u1: UUID, u2: UUID) -> bool:
+    return (u1 < u2) or (u2 < u1)
+
+# @ verify
+def to_set_optional(opt_seq: tuple[str, ...] | None) -> set[str]:
+    return set(opt_seq or ())
+
+# @ verify
+# @ ensures len(result) == len(xs)
+def double_into_result(xs: list[int]) -> list[int]:
+    result: list[int] = []
+    # @ invariant 0 <= i <= len(xs)
+    # @ invariant len(result) == i
+    for i in range(len(xs)):
+        result.append(xs[i] * 2)
+    return result
+
+# @ verify
+# @ ensures len(result) >= 1
+def split_and_check(s: str) -> list[str]:
+    head, sep, tail = s.rpartition("/")
+    parts = s.rsplit(".", 1)
+    slug = slugify_alnum(head)
+    if tail.isalnum() and slug != "":
+        return parts
+    return parts
+"#,
+                ),
+            ],
+        );
+
+        let py_path = dir.join("src/group3b.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "group3b",
+            "src/group3b.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        // Imported unmarked pure helper `slugify_alnum` was auto-stubbed & recorded in auto_axioms.
+        assert!(
+            report.auto_axioms.contains(&"slugify_alnum".to_string()),
+            "expected slugify_alnum in auto_axioms, got: {:?}",
+            report.auto_axioms
+        );
+        // Unrelated `def sent_form` was NOT pulled in by `d.email_draft.sent_form` in spec!
+        assert!(
+            !report.ir.functions.iter().any(|f| f.name == "sent_form"),
+            "unrelated `sent_form` should not be pulled in by field access `.sent_form`"
+        );
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify_strict(&dafny_bin, &dir, "group3b", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v027_polish_five_items_e2e() {
+        let dir = write_test_dir(
+            "v027_polish",
+            &[(
+                "src/polish.py",
+                r#"
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+@dataclass(frozen=True)
+class StampTriage:
+    code: str
+
+@dataclass(frozen=True)
+class ModelTriage:
+    score: int
+
+type TriageRequest = StampTriage | ModelTriage
+
+type DateBasis = Literal["occurrence", "report", "claim_made", "proceeding"]
+
+BASIS_WEIGHT: dict[str, int] = {
+    "occurrence": 1,
+    "report": 2,
+    "claim_made": 3,
+    "proceeding": 4,
+}
+
+# @ verify
+# @ ensures req is not None => result
+def has_triage(req: TriageRequest | None) -> bool:
+    return req is not None
+
+# @ verify
+# @ ensures req is not None => result
+def has_triage_optional(req: Optional[TriageRequest]) -> bool:
+    return req is not None
+
+# @ verify
+# @ ensures ContainsStr(s, ".") => len(result) == 2
+def split_ext(s: str) -> list[str]:
+    return s.rsplit(".", 1)
+
+# @ verify
+# @ ensures ContainsStr(s, "/") => result[1] == "/"
+# @ ensures not ContainsStr(s, "/") => result[1] == ""
+def partition_path(s: str) -> tuple[str, str, str]:
+    return s.rpartition("/")
+
+# @ verify
+# @ ensures StartsWith(s, p) => result == s[len(p)..]
+# @ ensures not StartsWith(s, p) => result == s
+def strip_prefix_fn(s: str, p: str) -> str:
+    return s.removeprefix(p)
+
+# @ verify
+# @ ensures EndsWith(s, p) => result == s[..len(s) - len(p)]
+# @ ensures not EndsWith(s, p) => result == s
+def strip_suffix_fn(s: str, p: str) -> str:
+    return s.removesuffix(p)
+
+# @ verify
+# @ ensures result >= 1
+def weight_for_basis(basis: DateBasis) -> int:
+    return BASIS_WEIGHT[basis]
+
+# @ verify
+# @ ensures result >= 1
+def weight_inline_literal(kind: Literal["a", "b"]) -> int:
+    if kind == "a":
+        return 1
+    return 2
+
+# @ verify
+# @ ensures len(result) == len(xs)
+# @ ensures forall x :: x in result <==> x in xs
+def reverse_preserves_elements(xs: list[int]) -> list[int]:
+    return list(reversed(xs))
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/polish.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "polish",
+            "src/polish.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        // Item 1: `TriageRequest | None` preserves `Option<TriageRequest>` and `datatype TriageRequest`.
+        assert!(
+            emitted.code.contains("datatype TriageRequest ="),
+            "expected named datatype TriageRequest:\n{}",
+            emitted.code
+        );
+        assert!(
+            emitted.code.contains("req: Option<TriageRequest>"),
+            "expected Option<TriageRequest>:\n{}",
+            emitted.code
+        );
+        // Item 4: Automatic Literal precondition emitted for `DateBasis`.
+        assert!(
+            emitted.code.contains(
+                "requires basis == \"occurrence\" || basis == \"report\" || basis == \"claim_made\" || basis == \"proceeding\""
+            ),
+            "expected Literal domain precondition:\n{}",
+            emitted.code
+        );
+        // Item 5: Shared `SeqReversed` prelude helper used for `reversed(...)`.
+        assert!(
+            emitted
+                .code
+                .contains("function SeqReversed<T(==, !new)>(s: seq<T>)"),
+            "expected SeqReversed prelude:\n{}",
+            emitted.code
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify_strict(&dafny_bin, &dir, "polish", &emitted.code);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

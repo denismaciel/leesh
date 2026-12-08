@@ -102,16 +102,16 @@ impl Lowerer {
                 ));
             }
 
-            // `cls.<classmethod>(...)` inside a `@classmethod` (Dataclass or StrEnum)
+            // `cls.<classmethod|staticmethod>(...)` inside a `@classmethod` (Dataclass or StrEnum)
             if let py::Expr::Name(base) = attr.value.as_ref()
                 && base.id.as_str() == "cls"
                 && let Some(ref cls_name) = env.current_cls
             {
-                if self
-                    .dataclass_meta
-                    .get(cls_name)
-                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
-                {
+                if self.dataclass_meta.get(cls_name).is_some_and(|m| {
+                    m.methods
+                        .get(method)
+                        .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                }) {
                     let dc_mod = self.dataclass_meta[cls_name].module.clone();
                     let (dafny_m, param_metas, ret_ty) =
                         self.ensure_dataclass_method(cls_name, method)?;
@@ -156,11 +156,11 @@ impl Lowerer {
                         ret_ty,
                     ));
                 }
-                if self
-                    .enum_meta
-                    .get(cls_name)
-                    .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
-                {
+                if self.enum_meta.get(cls_name).is_some_and(|m| {
+                    m.methods
+                        .get(method)
+                        .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                }) {
                     let em_mod = self.enum_meta[cls_name].module.clone();
                     let (dafny_m, param_metas, ret_ty) =
                         self.ensure_enum_method(cls_name, method)?;
@@ -212,7 +212,7 @@ impl Lowerer {
                 ));
             }
 
-            // `ClassName.<classmethod>(...)` (Dataclass or StrEnum)
+            // `ClassName.<classmethod|staticmethod>(...)` (Dataclass, StrEnum, or arbitrary class @staticmethod)
             if let py::Expr::Name(base) = attr.value.as_ref()
                 && !env.vars.contains_key(base.id.as_str())
                 && base.id.as_str() != "self"
@@ -222,12 +222,61 @@ impl Lowerer {
                     stmt_idx,
                 }) = self.loader.resolve_symbol(module, base.id.as_str())?
             {
+                if let Some((class_py_name, body_idx)) =
+                    self.find_standalone_staticmethod(&def_mod, stmt_idx, method)
+                {
+                    let meta = self.register_static_class_method(
+                        &def_mod,
+                        stmt_idx,
+                        body_idx,
+                        &class_py_name,
+                        method,
+                    )?;
+                    self.enqueue_fn((def_mod.clone(), format!("{class_py_name}.{method}")));
+                    if meta.is_method {
+                        return Err(self.err_at(
+                            module,
+                            line,
+                            format!(
+                                "staticmethod `{class_py_name}.{method}` is an imperative method and cannot be called inside a nested expression; bind its result to a local variable"
+                            ),
+                        ));
+                    }
+                    let args = self.lower_bound_call_args(
+                        module,
+                        &def_mod,
+                        &format!("{class_py_name}.{method}"),
+                        &meta
+                            .params
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.py_name.clone(),
+                                    p.ty.clone(),
+                                    p.default_expr.clone(),
+                                    true,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        &call.arguments,
+                        env,
+                        line,
+                    )?;
+                    return Ok((
+                        Expr::Call {
+                            callee: meta.name,
+                            args,
+                        },
+                        meta.ret_ty,
+                    ));
+                }
                 let ty = self.register_class_type(&def_mod, stmt_idx)?;
                 if let Type::Dataclass(ref dc_name) = ty
-                    && self
-                        .dataclass_meta
-                        .get(dc_name)
-                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                    && self.dataclass_meta.get(dc_name).is_some_and(|m| {
+                        m.methods
+                            .get(method)
+                            .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                    })
                 {
                     let dc_mod = self.dataclass_meta[dc_name].module.clone();
                     let (dafny_m, param_metas, ret_ty) =
@@ -274,10 +323,11 @@ impl Lowerer {
                     ));
                 }
                 if let Type::Enum(ref enum_name) = ty
-                    && self
-                        .enum_meta
-                        .get(enum_name)
-                        .is_some_and(|m| m.methods.get(method).is_some_and(|mm| mm.is_classmethod))
+                    && self.enum_meta.get(enum_name).is_some_and(|m| {
+                        m.methods
+                            .get(method)
+                            .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod)
+                    })
                 {
                     let em_mod = self.enum_meta[enum_name].module.clone();
                     let (dafny_m, param_metas, ret_ty) =
@@ -523,7 +573,8 @@ impl Lowerer {
             }
 
             // `s.split(sep, maxsplit=1)` / `s.split(sep, 1)` -> `SplitFirst(s, sep)`
-            if method == "split" {
+            // `s.rsplit(sep, maxsplit=1)` / `s.rsplit(sep, 1)` -> `RsplitFirst(s, sep)`
+            if matches!(method, "split" | "rsplit") {
                 let mut sep_ast: Option<&py::Expr> = None;
                 let mut maxsplit_is_one = false;
                 if call.arguments.args.len() == 2 && call.arguments.keywords.is_empty() {
@@ -568,14 +619,165 @@ impl Lowerer {
                         self.lower_expr(module, sep_a, env, Some(&Type::Str))?;
                     let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
                     let sep_expr = self.coerce_expr(sep_expr, &sep_ty, &Type::Str, line)?;
-                    return Ok((
+                    let expr = if method == "rsplit" {
+                        Expr::RsplitFirst {
+                            s: Box::new(s_expr),
+                            sep: Box::new(sep_expr),
+                        }
+                    } else {
                         Expr::SplitFirst {
                             s: Box::new(s_expr),
                             sep: Box::new(sep_expr),
-                        },
-                        Type::Seq(Box::new(Type::Str)),
-                    ));
+                        }
+                    };
+                    return Ok((expr, Type::Seq(Box::new(Type::Str))));
                 }
+            }
+
+            // `s.rpartition(sep)` -> `Rpartition(s, sep)`
+            if method == "rpartition"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (sep_expr, sep_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let sep_expr = self.coerce_expr(sep_expr, &sep_ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Rpartition {
+                        s: Box::new(s_expr),
+                        sep: Box::new(sep_expr),
+                    },
+                    Type::Tuple(vec![Type::Str, Type::Str, Type::Str]),
+                ));
+            }
+
+            // `s.isalnum()` -> `IsAlnum(s)`
+            if method == "isalnum"
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                if s_ty == Type::Str {
+                    return Ok((Expr::IsAlnum(Box::new(s_expr)), Type::Bool));
+                }
+            }
+
+            // `s.removeprefix(p)` -> `if StartsWith(s, p) then s[|p|..] else s`
+            if method == "removeprefix"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (p_expr, p_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let p_expr = self.coerce_expr(p_expr, &p_ty, &Type::Str, line)?;
+                let mut env_tmp = env.clone();
+                let (s_ref, s_bind) =
+                    if is_cheap_scrutinee(&s_expr) || matches!(s_expr, Expr::StrLit(_)) {
+                        (s_expr, None)
+                    } else {
+                        let tmp = self.fresh_local_name(&env_tmp, "rp_s");
+                        env_tmp.vars.insert(tmp.clone(), (tmp.clone(), Type::Str));
+                        (Expr::Var(tmp.clone()), Some((tmp, s_expr)))
+                    };
+                let (p_ref, p_bind) =
+                    if is_cheap_scrutinee(&p_expr) || matches!(p_expr, Expr::StrLit(_)) {
+                        (p_expr, None)
+                    } else {
+                        let tmp = self.fresh_local_name(&env_tmp, "rp_p");
+                        env_tmp.vars.insert(tmp.clone(), (tmp.clone(), Type::Str));
+                        (Expr::Var(tmp.clone()), Some((tmp, p_expr)))
+                    };
+                let mut res = Expr::If {
+                    cond: Box::new(Expr::StartsWith {
+                        s: Box::new(s_ref.clone()),
+                        prefix: Box::new(p_ref.clone()),
+                    }),
+                    then_br: Box::new(Expr::Slice {
+                        target: Box::new(s_ref.clone()),
+                        start: Some(Box::new(Expr::Len(Box::new(p_ref)))),
+                        end: None,
+                    }),
+                    else_br: Box::new(s_ref),
+                };
+                if let Some((var, val)) = p_bind {
+                    res = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(res),
+                    };
+                }
+                if let Some((var, val)) = s_bind {
+                    res = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(res),
+                    };
+                }
+                return Ok((res, Type::Str));
+            }
+
+            // `s.removesuffix(p)` -> `if EndsWith(s, p) then s[..|s| - |p|] else s`
+            if method == "removesuffix"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let (p_expr, p_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                let p_expr = self.coerce_expr(p_expr, &p_ty, &Type::Str, line)?;
+                let mut env_tmp = env.clone();
+                let (s_ref, s_bind) =
+                    if is_cheap_scrutinee(&s_expr) || matches!(s_expr, Expr::StrLit(_)) {
+                        (s_expr, None)
+                    } else {
+                        let tmp = self.fresh_local_name(&env_tmp, "rs_s");
+                        env_tmp.vars.insert(tmp.clone(), (tmp.clone(), Type::Str));
+                        (Expr::Var(tmp.clone()), Some((tmp, s_expr)))
+                    };
+                let (p_ref, p_bind) =
+                    if is_cheap_scrutinee(&p_expr) || matches!(p_expr, Expr::StrLit(_)) {
+                        (p_expr, None)
+                    } else {
+                        let tmp = self.fresh_local_name(&env_tmp, "rs_p");
+                        env_tmp.vars.insert(tmp.clone(), (tmp.clone(), Type::Str));
+                        (Expr::Var(tmp.clone()), Some((tmp, p_expr)))
+                    };
+                let mut res = Expr::If {
+                    cond: Box::new(Expr::EndsWith {
+                        s: Box::new(s_ref.clone()),
+                        suffix: Box::new(p_ref.clone()),
+                    }),
+                    then_br: Box::new(Expr::Slice {
+                        target: Box::new(s_ref.clone()),
+                        start: None,
+                        end: Some(Box::new(Expr::BinOp {
+                            op: BinOp::Sub,
+                            left: Box::new(Expr::Len(Box::new(s_ref.clone()))),
+                            right: Box::new(Expr::Len(Box::new(p_ref))),
+                        })),
+                    }),
+                    else_br: Box::new(s_ref),
+                };
+                if let Some((var, val)) = p_bind {
+                    res = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(res),
+                    };
+                }
+                if let Some((var, val)) = s_bind {
+                    res = Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(res),
+                    };
+                }
+                return Ok((res, Type::Str));
             }
 
             // `s.startswith(prefix)` -> `StartsWith(s, prefix)`
@@ -853,61 +1055,108 @@ impl Lowerer {
                 }
             }
 
-            // Set methods: `s1.issubset(other)`, `s1.issuperset(other)`, `s1.isdisjoint(other)`
+            // Set methods: `issubset`, `issuperset`, `isdisjoint`, `intersection`, `union`, `difference`
             if let Type::Set(ref elem_ty) = recv_ty
-                && matches!(method, "issubset" | "issuperset" | "isdisjoint")
-                && call.arguments.args.len() == 1
+                && matches!(
+                    method,
+                    "issubset"
+                        | "issuperset"
+                        | "isdisjoint"
+                        | "intersection"
+                        | "union"
+                        | "difference"
+                )
                 && call.arguments.keywords.is_empty()
+                && ((matches!(method, "issubset" | "issuperset" | "isdisjoint")
+                    && call.arguments.args.len() == 1)
+                    || (matches!(method, "intersection" | "union" | "difference")
+                        && !call.arguments.args.is_empty()))
             {
-                let (other_raw, other_ty) =
-                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
-                let other_set = match other_ty {
-                    Type::Set(ref o_elem) if o_elem == elem_ty => other_raw,
-                    Type::Seq(ref o_elem) if o_elem == elem_ty => {
-                        let v = self.fresh_local_name(env, "x");
-                        Expr::SetComp {
-                            var: v.clone(),
-                            iter: Box::new(other_raw),
-                            cond: None,
-                            elt: Box::new(Expr::Var(v)),
+                let mut other_sets = Vec::with_capacity(call.arguments.args.len());
+                for arg in &call.arguments.args {
+                    let (raw, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                    let (other_raw, other_ty) =
+                        self.coerce_tuple_to_seq_if_unifiable(raw, raw_ty, line)?;
+                    let other_set = match other_ty {
+                        Type::Set(ref o_elem) if o_elem == elem_ty => other_raw,
+                        Type::Seq(ref o_elem) if o_elem == elem_ty => {
+                            Expr::SeqToSet(Box::new(other_raw))
                         }
-                    }
-                    Type::Map(ref k_ty, _) if k_ty == elem_ty => Expr::MapKeys(Box::new(other_raw)),
-                    _ => {
-                        return Err(self.err_at(
-                            module,
-                            line,
-                            format!(
-                                "`.{method}(...)` argument type `{}` is incompatible with `set<{}>`",
-                                other_ty.dafny_name(),
-                                elem_ty.dafny_name()
-                            ),
+                        Type::Map(ref k_ty, _) if k_ty == elem_ty => {
+                            Expr::MapKeys(Box::new(other_raw))
+                        }
+                        _ if matches!(&other_raw, Expr::SeqLit(v) if v.is_empty())
+                            || matches!(&other_raw, Expr::SetLit(v) if v.is_empty()) =>
+                        {
+                            Expr::SetLit(Vec::new())
+                        }
+                        _ => {
+                            return Err(self.err_at(
+                                module,
+                                line,
+                                format!(
+                                    "`.{method}(...)` argument type `{}` is incompatible with `set<{}>`",
+                                    other_ty.dafny_name(),
+                                    elem_ty.dafny_name()
+                                ),
+                            ));
+                        }
+                    };
+                    other_sets.push(other_set);
+                }
+                match method {
+                    "issubset" => {
+                        return Ok((
+                            Expr::BinOp {
+                                op: BinOp::Le,
+                                left: Box::new(recv_expr),
+                                right: Box::new(other_sets.into_iter().next().unwrap()),
+                            },
+                            Type::Bool,
                         ));
                     }
-                };
-                let res = match method {
-                    "issubset" => Expr::BinOp {
-                        op: BinOp::Le,
-                        left: Box::new(recv_expr),
-                        right: Box::new(other_set),
-                    },
-                    "issuperset" => Expr::BinOp {
-                        op: BinOp::Le,
-                        left: Box::new(other_set),
-                        right: Box::new(recv_expr),
-                    },
-                    "isdisjoint" => Expr::BinOp {
-                        op: BinOp::Eq,
-                        left: Box::new(Expr::BinOp {
-                            op: BinOp::SetInter,
-                            left: Box::new(recv_expr),
-                            right: Box::new(other_set),
-                        }),
-                        right: Box::new(Expr::SetLit(Vec::new())),
-                    },
+                    "issuperset" => {
+                        return Ok((
+                            Expr::BinOp {
+                                op: BinOp::Le,
+                                left: Box::new(other_sets.into_iter().next().unwrap()),
+                                right: Box::new(recv_expr),
+                            },
+                            Type::Bool,
+                        ));
+                    }
+                    "isdisjoint" => {
+                        return Ok((
+                            Expr::BinOp {
+                                op: BinOp::Eq,
+                                left: Box::new(Expr::BinOp {
+                                    op: BinOp::SetInter,
+                                    left: Box::new(recv_expr),
+                                    right: Box::new(other_sets.into_iter().next().unwrap()),
+                                }),
+                                right: Box::new(Expr::SetLit(Vec::new())),
+                            },
+                            Type::Bool,
+                        ));
+                    }
+                    "intersection" | "union" | "difference" => {
+                        let op = match method {
+                            "intersection" => BinOp::SetInter,
+                            "union" => BinOp::SetUnion,
+                            _ => BinOp::SetDiff,
+                        };
+                        let mut acc = recv_expr;
+                        for os in other_sets {
+                            acc = Expr::BinOp {
+                                op,
+                                left: Box::new(acc),
+                                right: Box::new(os),
+                            };
+                        }
+                        return Ok((acc, Type::Set(elem_ty.clone())));
+                    }
                     _ => unreachable!(),
-                };
-                return Ok((res, Type::Bool));
+                }
             }
 
             if let Type::Dataclass(ref dc_name) = recv_ty
@@ -952,6 +1201,19 @@ impl Lowerer {
                     env,
                     line,
                 )?;
+                let is_static_m = self.dataclass_meta[dc_name]
+                    .methods
+                    .get(method)
+                    .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod);
+                if is_static_m {
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{dc_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
                 return Ok((
                     Expr::MethodCall {
                         target: Box::new(recv_expr),
@@ -1003,6 +1265,19 @@ impl Lowerer {
                     env,
                     line,
                 )?;
+                let is_static_m = self.enum_meta[enum_name]
+                    .methods
+                    .get(method)
+                    .is_some_and(|mm| mm.is_classmethod || mm.is_staticmethod);
+                if is_static_m {
+                    return Ok((
+                        Expr::Call {
+                            callee: format!("{enum_name}.{dafny_m}"),
+                            args,
+                        },
+                        ret_ty,
+                    ));
+                }
                 return Ok((
                     Expr::MethodCall {
                         target: Box::new(recv_expr),
@@ -1194,21 +1469,19 @@ impl Lowerer {
                             ));
                         }
                         _ => {
+                            let (raw_e, raw_ty) = self.lower_expr(module, arg, env, expected_ty)?;
                             let (inner_e, inner_ty) =
-                                self.lower_expr(module, arg, env, expected_ty)?;
+                                self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
                             match inner_ty {
                                 Type::Set(_) => return Ok((inner_e, inner_ty)),
                                 Type::Seq(elem) => {
-                                    let v = self.fresh_local_name(env, "x");
                                     return Ok((
-                                        Expr::SetComp {
-                                            var: v.clone(),
-                                            iter: Box::new(inner_e),
-                                            cond: None,
-                                            elt: Box::new(Expr::Var(v)),
-                                        },
+                                        Expr::SeqToSet(Box::new(inner_e)),
                                         Type::Set(elem),
                                     ));
+                                }
+                                Type::Map(k, _) => {
+                                    return Ok((Expr::MapKeys(Box::new(inner_e)), Type::Set(k)));
                                 }
                                 _ => {}
                             }
@@ -1218,6 +1491,22 @@ impl Lowerer {
                 return Err(VerifyError::new(format!(
                     "line {line}: unsupported `{callee_name}(...)` argument"
                 )));
+            }
+            "reversed" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                let (raw_e, raw_ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                let (seq_e, seq_ty) = self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
+                if !matches!(seq_ty, Type::Seq(_) | Type::Str) {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!(
+                            "`reversed(...)` requires a sequence or string, got `{}`",
+                            seq_ty.dafny_name()
+                        ),
+                    ));
+                }
+                return Ok((Expr::SeqReversed(Box::new(seq_e)), seq_ty));
             }
             "sorted" if call.arguments.args.len() == 1 => {
                 return self.lower_sorted_call(module, call, env, line);
@@ -1639,12 +1928,20 @@ impl Lowerer {
                 );
             }
             "min" | "max"
-                if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() =>
+                if call.arguments.args.len() == 1
+                    && (call.arguments.keywords.is_empty()
+                        || (call.arguments.keywords.len() == 1
+                            && call.arguments.keywords[0]
+                                .arg
+                                .as_ref()
+                                .is_some_and(|k| k.as_str() == "default"))) =>
             {
+                let default_ast = call.arguments.keywords.first().map(|kw| &kw.value);
                 return self.lower_min_max_seq_call(
                     module,
                     &call.arguments.args[0],
                     callee_name == "min",
+                    default_ast,
                     env,
                     line,
                 );
@@ -2039,32 +2336,48 @@ impl Lowerer {
                     && !matches!(ty_ast, py::Expr::Tuple(_))
                     && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
                     && let Ok(target_ty) = self.lower_type(module, ty_ast)
-                    && let Type::Union(union_name) = obj_ty
-                    && let Some(&uidx) = self.union_indices.get(&union_name)
                 {
-                    target_env
-                        .excluded_variants
-                        .entry(path.clone())
-                        .or_default()
-                        .insert(target_ty);
-                    let excluded = &target_env.excluded_variants[&path];
-                    let remaining: Vec<Type> = self.unions[uidx]
-                        .member_types
-                        .iter()
-                        .filter(|m| !excluded.contains(*m))
-                        .cloned()
-                        .collect();
-                    if remaining.len() == 1 {
-                        let rem_ty = remaining.into_iter().next().unwrap();
-                        target_env.narrowed_variant.insert(
-                            path,
-                            VariantNarrowing {
-                                target_expr: obj_expr,
-                                union_name,
-                                ctor_name: rem_ty.union_member_name(),
-                                variant_ty: rem_ty,
-                            },
-                        );
+                    match obj_ty {
+                        Type::Union(union_name) => {
+                            if let Some(&uidx) = self.union_indices.get(&union_name) {
+                                target_env
+                                    .excluded_variants
+                                    .entry(path.clone())
+                                    .or_default()
+                                    .insert(target_ty);
+                                let excluded = &target_env.excluded_variants[&path];
+                                let remaining: Vec<Type> = self.unions[uidx]
+                                    .member_types
+                                    .iter()
+                                    .filter(|m| !excluded.contains(*m))
+                                    .cloned()
+                                    .collect();
+                                if remaining.len() == 1 {
+                                    let rem_ty = remaining.into_iter().next().unwrap();
+                                    target_env.narrowed_variant.insert(
+                                        path,
+                                        VariantNarrowing {
+                                            target_expr: obj_expr,
+                                            union_name,
+                                            ctor_name: rem_ty.union_member_name(),
+                                            variant_ty: rem_ty,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Type::Option(inner) => {
+                            if let Type::Union(union_name) = inner.as_ref()
+                                && self.union_indices.contains_key(union_name)
+                            {
+                                target_env
+                                    .excluded_variants
+                                    .entry(path)
+                                    .or_default()
+                                    .insert(target_ty);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2553,6 +2866,55 @@ impl Lowerer {
             ensures.push(format!(
                 "forall i, j :: 0 <= i < j < |result| ==> result[i] {cmp_op} result[j]"
             ));
+        } else if elem_ty == Type::Str {
+            let cmp = if reverse {
+                "result[i] == result[j] || StrLt(result[j], result[i])"
+            } else {
+                "result[i] == result[j] || StrLt(result[i], result[j])"
+            };
+            ensures.push(format!("forall i, j :: 0 <= i < j < |result| ==> ({cmp})"));
+        } else if let Type::Tuple(ref field_tys) = elem_ty
+            && !field_tys.is_empty()
+            && field_tys.iter().all(|ft| {
+                matches!(
+                    ft,
+                    Type::Int
+                        | Type::Date
+                        | Type::DateTime
+                        | Type::TimeDelta
+                        | Type::Real
+                        | Type::Str
+                        | Type::Uuid
+                )
+            })
+        {
+            let fmt_lt = |a: &str, b: &str, ty: &Type| -> String {
+                let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
+                match ty {
+                    Type::Str => format!("StrLt({lhs}, {rhs})"),
+                    Type::Uuid => format!("UuidLt({lhs}, {rhs})"),
+                    _ => format!("{lhs} < {rhs}"),
+                }
+            };
+            let fmt_le = |a: &str, b: &str, ty: &Type| -> String {
+                let (lhs, rhs) = if reverse { (b, a) } else { (a, b) };
+                match ty {
+                    Type::Str => format!("({lhs} == {rhs} || StrLt({lhs}, {rhs}))"),
+                    Type::Uuid => format!("({lhs} == {rhs} || UuidLt({lhs}, {rhs}))"),
+                    _ => format!("{lhs} <= {rhs}"),
+                }
+            };
+            let n = field_tys.len();
+            let last_a = format!("result[i].{}", n - 1);
+            let last_b = format!("result[j].{}", n - 1);
+            let mut lex = fmt_le(&last_a, &last_b, &field_tys[n - 1]);
+            for k in (0..n - 1).rev() {
+                let ka = format!("result[i].{k}");
+                let kb = format!("result[j].{k}");
+                let lt_k = fmt_lt(&ka, &kb, &field_tys[k]);
+                lex = format!("({lt_k} || ({ka} == {kb} && {lex}))");
+            }
+            ensures.push(format!("forall i, j :: 0 <= i < j < |result| ==> {lex}"));
         }
 
         let mut params = vec![Param {
@@ -3108,6 +3470,7 @@ impl Lowerer {
         module: &str,
         iter_ast: &py::Expr,
         is_min: bool,
+        default_ast: Option<&py::Expr>,
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
@@ -3122,7 +3485,10 @@ impl Lowerer {
             self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
         } else {
             let (raw, raw_ty) = self.lower_expr(module, iter_ast, env, None)?;
-            self.coerce_tuple_to_seq_if_unifiable(raw, raw_ty, line)?
+            match raw_ty {
+                Type::Set(inner) => (Expr::SetToSeq(Box::new(raw)), Type::Seq(inner)),
+                other => self.coerce_tuple_to_seq_if_unifiable(raw, other, line)?,
+            }
         };
         let Type::Seq(elem_ty) = iter_ty else {
             return Err(self.err_at(
@@ -3208,6 +3574,68 @@ impl Lowerer {
             body: Some(FnBody::Expr(body)),
             loc: Some(self.loc_at(module, line)),
         });
+
+        // Handle `default=None` (returns `Option<T>`) or `default=<val>` (returns `T` or `Option<T>`).
+        if let Some(def_ast) = default_ast {
+            let (def_expr, def_ty) = self.lower_expr(module, def_ast, env, None)?;
+            let is_opt = def_ty == Type::NoneOnly
+                || matches!(&def_ty, Type::Option(inner) if inner == &elem_ty);
+            let res_ty = if is_opt {
+                Type::Option(elem_ty.clone())
+            } else {
+                (*elem_ty).clone()
+            };
+            let def_coerced = self.coerce_expr(def_expr, &def_ty, &res_ty, line)?;
+            let ys_var = self.fresh_local_name(env, "mm_seq");
+            let empty_cond = Expr::BinOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Len(Box::new(Expr::Var(ys_var.clone())))),
+                right: Box::new(Expr::IntLit(0)),
+            };
+            let call_res = Expr::Call {
+                callee: helper_name,
+                args: vec![Expr::Var(ys_var.clone())],
+            };
+            let nonempty_expr = if let Expr::SeqMap { idx_var, len, body } = &iter_expr {
+                let res_var = self.fresh_local_name(env, "mm_res");
+                let len_str = format_expr_for_spec(len);
+                let body_str = format_expr_for_spec(body);
+                let assert_text = format!(
+                    "forall {idx_var} :: 0 <= {idx_var} < {len_str} ==> {body_str} {spec_cmp} {res_var} by {{ forall {idx_var} | 0 <= {idx_var} < {len_str} ensures {body_str} {spec_cmp} {res_var} {{ assert {ys_var}[{idx_var}] == {body_str}; assert {ys_var}[{idx_var}] {spec_cmp} {res_var}; }} }}"
+                );
+                let final_val = if is_opt {
+                    Expr::Some(Box::new(Expr::Var(res_var.clone())))
+                } else {
+                    Expr::Var(res_var.clone())
+                };
+                Expr::Let {
+                    var: res_var,
+                    val: Box::new(call_res),
+                    body: Box::new(Expr::Assert {
+                        expr: assert_text,
+                        body: Box::new(final_val),
+                        loc: Some(self.loc_at(module, line)),
+                    }),
+                }
+            } else if is_opt {
+                Expr::Some(Box::new(call_res))
+            } else {
+                call_res
+            };
+            return Ok((
+                Expr::Let {
+                    var: ys_var,
+                    val: Box::new(iter_expr),
+                    body: Box::new(Expr::If {
+                        cond: Box::new(empty_cond),
+                        then_br: Box::new(def_coerced),
+                        else_br: Box::new(nonempty_expr),
+                    }),
+                },
+                res_ty,
+            ));
+        }
+
         // When `min`/`max` is called on a direct comprehension (`seq(len, i => body)`),
         // bind the sequence and emit an automatic elementwise bound proof so callers can
         // immediately reason about `body <= result` without triggering on an anonymous `seq(...)`.

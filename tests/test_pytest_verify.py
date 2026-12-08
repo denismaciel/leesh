@@ -154,6 +154,8 @@ class Box:
         ("result.Permit?", "_leesh_is_variant(result, 'Permit', _leesh_globals)"),
         ("result.CloseRejection?", "_leesh_is_variant(result, 'CloseRejection', _leesh_globals)"),
         ("x.value", "_leesh_opt_value(x)"),
+        ("current.value(r.field)", "current.value(r.field)"),
+        ("maybe.value.value(k)", "_leesh_opt_value(maybe).value(k)"),
         ("m.Keys", "_leesh_keys(m)"),
         ("|m.Keys| == 2", "len(_leesh_keys(m)) == 2"),
         ("forall k :: k in m.Keys ==> m[k] > 0", "all((m[k] > 0) for k in (_leesh_keys(m)))"),
@@ -969,3 +971,588 @@ def test_dafny_empty_set_and_reserved_field_suffix() -> None:
     assert pv._leesh_eq({}, frozenset()) is True
     assert pv._leesh_eq(frozenset({1}), {}) is False
     assert pv._leesh_getattr(Outcome(result="ok"), "result_") == "ok"
+
+
+def test_bridge_value_method_call_not_clobbered_by_opt_value(tmp_path: Path) -> None:
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class FieldRequest:
+    field: str
+
+@dataclass(frozen=True, slots=True)
+class ContactSnapshot:
+    email: str
+    phone: str
+
+    def value(self, field: str) -> str:
+        return self.email if field == "email" else self.phone
+
+@dataclass(frozen=True, slots=True)
+class Snap:
+    data: dict[str, str]
+
+    def value(self, k: str) -> str:
+        return self.data[k]
+
+@dataclass(frozen=True, slots=True)
+class Box:
+    value: int
+
+    # @ verify
+    # @ ensures result == self.value + 1
+    def inc(self) -> int:
+        return self.value + 1
+
+# @ verify
+# @ ensures result == current.value(r.field)
+def read_contact_field(current: ContactSnapshot, r: FieldRequest) -> str:
+    return current.value(r.field)
+
+# @ verify
+# @ ensures result == snap.value("x")
+def h(snap: Snap) -> str:
+    return snap.value("x")
+
+# @ verify
+# @ ensures snap is not None => result == snap.value.value("x")
+# @ ensures snap is None => result == ""
+def h_optional(snap: Snap | None) -> str:
+    if snap is None:
+        return ""
+    return snap.value("x")
+
+# @ verify
+# @ ensures result == box.value
+def unbox(box: Box) -> int:
+    return box.value
+
+# @ verify
+# @ ensures box is not None => result == box.value.value
+# @ ensures box is None => result == 0
+def unbox_opt(box: Box | None) -> int:
+    return 0 if box is None else box.value
+
+# @ verify
+# @ ensures result == snap.value("x")
+def buggy_h(snap: Snap) -> str:
+    return "wrong"
+"""
+    mod = _load_temp_module(tmp_path, "mod_value_method", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 7
+
+        contact = mod.ContactSnapshot(email="a@example.com", phone="555")
+        assert mod.read_contact_field(contact, mod.FieldRequest(field="email")) == "a@example.com"
+        assert mod.read_contact_field(contact, mod.FieldRequest(field="phone")) == "555"
+
+        snap = mod.Snap(data={"x": "ok"})
+        assert mod.h(snap) == "ok"
+        assert mod.h_optional(snap) == "ok"
+        assert mod.h_optional(None) == ""
+
+        box = mod.Box(value=41)
+        assert box.inc() == 42
+        assert mod.unbox(box) == 41
+        assert mod.unbox_opt(box) == 41
+        assert mod.unbox_opt(None) == 0
+        assert stats.violations == 0
+
+        with pytest.raises(ContractViolationError) as exc_info:
+            mod.buggy_h(snap)
+        assert exc_info.value.kind == "ensures"
+        assert stats.violations == 1
+    finally:
+        sys.modules.pop("mod_value_method", None)
+
+
+def test_bridge_option_strenum_and_enum_value_disambiguation(tmp_path: Path) -> None:
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+from enum import Enum, StrEnum
+
+class MyStrEnum(StrEnum):
+    A = "a"
+    B = "b"
+
+class MyEnum(Enum):
+    A = "a"
+    B = "b"
+
+class ModelTriage(StrEnum):
+    CLASSIFY = "classify"
+    SKIP = "skip"
+
+@dataclass(frozen=True, slots=True)
+class StampTriage:
+    stamp: str
+
+TriageRequest = StampTriage | ModelTriage
+
+@dataclass(frozen=True, slots=True)
+class CarrierHolder:
+    opt_enum: MyEnum | None
+    req_enum: MyEnum
+    opt_str_enum: MyStrEnum | None
+
+# @ verify
+# @ ensures classify => result is not None and result.value.ModelTriage?
+# @ ensures not classify and stamp is not None => result is not None and result.value.StampTriage?
+# @ ensures not classify and stamp is None => result is None
+def reply_triage(classify: bool, stamp: str | None) -> TriageRequest | None:
+    if classify:
+        return ModelTriage.CLASSIFY
+    if stamp is not None:
+        return StampTriage(stamp=stamp)
+    return None
+
+# @ verify
+# @ ensures result is not None => result.value.MyStrEnum?
+# @ ensures result is not None => result.value == MyStrEnum.A
+def f(present: bool) -> MyStrEnum | None:
+    return MyStrEnum.A if present else None
+
+# @ verify
+# @ ensures result is not None => result.value.MyEnum?
+# @ ensures result is not None => result.value == MyEnum.A
+# @ ensures result is not None => result.value.value == "a"
+def f_plain_enum(present: bool) -> MyEnum | None:
+    return MyEnum.A if present else None
+
+# @ verify
+# @ ensures result == e.value
+def g(e: MyStrEnum) -> str:
+    return e.value
+
+# @ verify
+# @ ensures result == e.value
+def g_plain_enum(e: MyEnum) -> str:
+    return e.value
+
+# @ verify
+# @ ensures h.opt_enum is not None => h.opt_enum.value.MyEnum? and h.opt_enum.value == MyEnum.A
+# @ ensures h.opt_enum is not None => h.opt_enum.value.value == "a"
+# @ ensures h.opt_str_enum is not None => h.opt_str_enum.value.MyStrEnum?
+# @ ensures result == h.req_enum.value
+def read_holder(h: CarrierHolder) -> str:
+    return h.req_enum.value
+
+# @ verify
+# @ ensures ok => result.Ok? and result.value is not None and result.value.value.ModelTriage?
+# @ ensures not ok => result.Err?
+def checked_triage(ok: bool) -> TriageRequest | None:
+    if not ok:
+        raise ValueError("fail")
+    return ModelTriage.CLASSIFY
+
+# @ verify
+# @ ensures result is not None => result.value == MyStrEnum.A
+def buggy_f() -> MyStrEnum | None:
+    return MyStrEnum.B
+"""
+    mod = _load_temp_module(tmp_path, "mod_opt_enum", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 8
+
+        assert mod.reply_triage(True, None) == mod.ModelTriage.CLASSIFY
+        assert mod.reply_triage(False, "s1") == mod.StampTriage(stamp="s1")
+        assert mod.reply_triage(False, None) is None
+
+        assert mod.f(True) == mod.MyStrEnum.A
+        assert mod.f(False) is None
+
+        assert mod.f_plain_enum(True) == mod.MyEnum.A
+        assert mod.f_plain_enum(False) is None
+
+        assert mod.g(mod.MyStrEnum.A) == "a"
+        assert mod.g(mod.MyStrEnum.B) == "b"
+        assert mod.g_plain_enum(mod.MyEnum.A) == "a"
+
+        holder = mod.CarrierHolder(
+            opt_enum=mod.MyEnum.A,
+            req_enum=mod.MyEnum.B,
+            opt_str_enum=mod.MyStrEnum.A,
+        )
+        assert mod.read_holder(holder) == "b"
+
+        assert mod.checked_triage(True) == mod.ModelTriage.CLASSIFY
+        with pytest.raises(ValueError, match="fail"):
+            mod.checked_triage(False)
+        assert stats.violations == 0
+
+        with pytest.raises(ContractViolationError) as exc_info:
+            mod.buggy_f()
+        assert exc_info.value.kind == "ensures"
+        assert stats.violations == 1
+    finally:
+        sys.modules.pop("mod_opt_enum", None)
+
+
+def test_bridge_seq_union_variant_discriminator_and_payload(tmp_path: Path) -> None:
+    import leesh.pytest_verify as pv
+
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class EligibleAttachmentSource:
+    name: str
+
+@dataclass(frozen=True, slots=True)
+class OtherAttachment:
+    name: str
+
+@dataclass(frozen=True, slots=True)
+class AttachmentPreparationRejected:
+    reason: str
+
+# @ verify
+# @ ensures not reject => result.Seq_EligibleAttachmentSource?
+# @ ensures not reject => |result.seq_eligible_attachment_source| == count
+# @ ensures not reject and count > 0 => result.seq_eligible_attachment_source[0].name == "a0"
+# @ ensures reject => result.AttachmentPreparationRejected?
+# @ ensures reject => not result.Seq_EligibleAttachmentSource?
+def evaluate_candidate_artifacts(
+    count: int, reject: bool
+) -> tuple[EligibleAttachmentSource, ...] | AttachmentPreparationRejected:
+    if reject:
+        return AttachmentPreparationRejected(reason="unsupported")
+    return tuple(EligibleAttachmentSource(name=f"a{i}") for i in range(count))
+
+# @ verify
+# @ ensures result.Seq_EligibleAttachmentSource?
+def buggy_wrong_elem_type() -> tuple[OtherAttachment, ...]:
+    return (OtherAttachment(name="wrong"),)
+"""
+    mod = _load_temp_module(tmp_path, "mod_seq_union", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 2
+
+        # Empty tuple () matches Seq_EligibleAttachmentSource? and unwraps seq_* payload.
+        assert mod.evaluate_candidate_artifacts(0, False) == ()
+        # Non-empty tuple matches and exposes elements via seq_* payload accessor.
+        res = mod.evaluate_candidate_artifacts(2, False)
+        assert len(res) == 2
+        # Rejected variant does NOT match Seq_EligibleAttachmentSource?.
+        rejected = mod.evaluate_candidate_artifacts(0, True)
+        assert isinstance(rejected, mod.AttachmentPreparationRejected)
+        assert stats.violations == 0
+
+        # Non-empty tuple with wrong element class fails Seq_EligibleAttachmentSource?.
+        with pytest.raises(ContractViolationError) as exc_info:
+            mod.buggy_wrong_elem_type()
+        assert exc_info.value.kind == "ensures"
+        assert stats.violations == 1
+
+        # Direct helper checks for primitives, nested Seq_, and str/bytes exclusion.
+        assert pv._leesh_is_variant(["a", "b"], "Seq_Str", {}) is True
+        assert pv._leesh_is_variant((1, 2), "Seq_Int", {}) is True
+        assert pv._leesh_is_variant((True,), "Seq_Int", {}) is False
+        assert pv._leesh_is_variant("ab", "Seq_Str", {}) is False
+        assert pv._leesh_is_variant(((1, 2), ()), "Seq_Seq_Int", {}) is True
+        assert pv._leesh_getattr(("a",), "seq_str") == ("a",)
+        with pytest.raises(AttributeError):
+            pv._leesh_getattr("abc", "seq_str")
+    finally:
+        sys.modules.pop("mod_seq_union", None)
+
+
+def test_bridge_tuple_list_equality_excludes_str_bytes(tmp_path: Path) -> None:
+    import leesh.pytest_verify as pv
+
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class MessageContext:
+    carrier: str | None
+
+# @ verify
+# @ ensures mc.carrier is not None => result == [mc.carrier.value]
+# @ ensures mc.carrier is None => result == []
+def carrier_tuple(mc: MessageContext) -> tuple[str, ...]:
+    if mc.carrier is None:
+        return ()
+    return (mc.carrier,)
+
+# @ verify
+# @ ensures result == ["amwins"]
+def buggy_carrier_tuple() -> tuple[str, ...]:
+    return ("other",)
+"""
+    mod = _load_temp_module(tmp_path, "mod_tuple_list_eq", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 2
+
+        assert mod.carrier_tuple(mod.MessageContext(carrier="amwins")) == ("amwins",)
+        assert mod.carrier_tuple(mod.MessageContext(carrier=None)) == ()
+        assert stats.violations == 0
+
+        with pytest.raises(ContractViolationError) as exc_info:
+            mod.buggy_carrier_tuple()
+        assert exc_info.value.kind == "ensures"
+        assert stats.violations == 1
+
+        # Direct _leesh_eq checks: nested tuple/list and strict str/bytes exclusion.
+        assert pv._leesh_eq((), []) is True
+        assert pv._leesh_eq(("amwins",), ["amwins"]) is True
+        assert pv._leesh_eq(["amwins"], ("amwins",)) is True
+        assert pv._leesh_eq((("a",),), [["a"]]) is True
+        assert pv._leesh_eq([("a",)], [["a"]]) is True
+        assert pv._leesh_eq(("a", "b"), ["a"]) is False
+        assert pv._leesh_eq("ab", ["a", "b"]) is False
+        assert pv._leesh_eq("ab", ("a", "b")) is False
+        assert pv._leesh_eq(b"ab", [97, 98]) is False
+        assert pv._leesh_eq(b"ab", (97, 98)) is False
+    finally:
+        sys.modules.pop("mod_tuple_list_eq", None)
+
+
+def test_staticmethod_and_classmethod_wrapping_dataclass_and_service(tmp_path: Path) -> None:
+    import inspect
+
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class AgentDecisionPolicy:
+    threshold: int = 10
+
+    # @ verify
+    # @ requires score >= 0
+    # @ ensures result == (score >= 50)
+    @staticmethod
+    def should_escalate(score: int) -> bool:
+        return score >= 50
+
+    @staticmethod
+    # @ verify
+    # @ requires limit > 0
+    # @ ensures result <= limit
+    def clamp(val: int, limit: int) -> int:
+        return min(val, limit)
+
+    # @ verify
+    # @ requires threshold > 0
+    # @ ensures result.threshold == threshold
+    @classmethod
+    def with_threshold(cls, threshold: int) -> AgentDecisionPolicy:
+        return cls(threshold=threshold)
+
+class RenewalApplication:
+    DEFAULT_GRACE_DAYS: int = 14
+
+    @staticmethod
+    def normalize_days(days: int) -> int:
+        \"\"\"Top-of-body directives on a plain service staticmethod.\"\"\"
+        # @ verify
+        # @ requires days >= 0
+        # @ ensures result >= days
+        return days
+
+    @classmethod
+    # @ verify
+    # @ requires extra >= 0
+    # @ ensures result == cls.DEFAULT_GRACE_DAYS + extra
+    def grace_window(cls, extra: int) -> int:
+        return cls.DEFAULT_GRACE_DAYS + extra
+
+    # @ verify
+    # @ requires x > 0
+    # @ ensures result == x * 2
+    @staticmethod
+    async def async_scale(x: int) -> int:
+        return x * 2
+
+    # @ verify
+    # @ requires extra >= 0
+    # @ ensures result == cls.DEFAULT_GRACE_DAYS + extra
+    @classmethod
+    async def async_grace(cls, extra: int) -> int:
+        return cls.DEFAULT_GRACE_DAYS + extra
+
+    # @ verify
+    # @ ensures result > 0
+    @staticmethod
+    def buggy_static(x: int) -> int:
+        return -1
+
+    # @ verify
+    # @ ensures result > 0
+    @classmethod
+    def buggy_classmethod(cls) -> int:
+        return 0
+
+class ExtendedRenewalApplication(RenewalApplication):
+    DEFAULT_GRACE_DAYS: int = 30
+"""
+    mod = _load_temp_module(tmp_path, "mod_static_class_methods", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 9
+        # Re-wrapping is idempotent.
+        assert wrap_module_contracts(mod, stats=stats) == 0
+
+        # Descriptor types and signatures remain intact.
+        assert isinstance(mod.AgentDecisionPolicy.__dict__["should_escalate"], staticmethod)
+        assert isinstance(mod.AgentDecisionPolicy.__dict__["with_threshold"], classmethod)
+        assert isinstance(mod.RenewalApplication.__dict__["normalize_days"], staticmethod)
+        assert isinstance(mod.RenewalApplication.__dict__["grace_window"], classmethod)
+
+        assert list(inspect.signature(mod.AgentDecisionPolicy.should_escalate).parameters) == [
+            "score"
+        ]
+        policy = mod.AgentDecisionPolicy.with_threshold(25)
+        assert list(inspect.signature(policy.should_escalate).parameters) == ["score"]
+        assert list(inspect.signature(mod.AgentDecisionPolicy.with_threshold).parameters) == [
+            "threshold"
+        ]
+        assert list(inspect.signature(policy.with_threshold).parameters) == ["threshold"]
+        assert mod.RenewalApplication.grace_window.__self__ is mod.RenewalApplication
+        assert (
+            mod.ExtendedRenewalApplication.grace_window.__self__ is mod.ExtendedRenewalApplication
+        )
+
+        # Dataclass @staticmethod & @classmethod via Class and instance.
+        assert mod.AgentDecisionPolicy.should_escalate(75) is True
+        assert policy.should_escalate(10) is False
+        assert mod.AgentDecisionPolicy.clamp(20, 10) == 10
+        assert policy.clamp(5, 10) == 5
+        assert policy.with_threshold(40) == mod.AgentDecisionPolicy(threshold=40)
+
+        # Plain service class @staticmethod, @classmethod, instance, subclass, and async.
+        svc = mod.RenewalApplication()
+        assert mod.RenewalApplication.normalize_days(7) == 7
+        assert svc.normalize_days(0) == 0
+        assert mod.RenewalApplication.grace_window(3) == 17
+        assert svc.grace_window(3) == 17
+        assert mod.ExtendedRenewalApplication.grace_window(5) == 35
+        assert asyncio.run(mod.RenewalApplication.async_scale(4)) == 8
+        assert asyncio.run(svc.async_scale(3)) == 6
+        assert asyncio.run(mod.RenewalApplication.async_grace(2)) == 16
+        assert asyncio.run(mod.ExtendedRenewalApplication.async_grace(2)) == 32
+        assert stats.violations == 0
+
+        # Requires violations on both Class and instance calls.
+        with pytest.raises(ContractViolationError) as s_req:
+            mod.AgentDecisionPolicy.should_escalate(-1)
+        assert s_req.value.kind == "requires"
+        assert s_req.value.callable_name == "AgentDecisionPolicy.should_escalate"
+
+        with pytest.raises(ContractViolationError) as s_inst_req:
+            svc.normalize_days(-5)
+        assert s_inst_req.value.kind == "requires"
+        assert s_inst_req.value.callable_name == "RenewalApplication.normalize_days"
+
+        with pytest.raises(ContractViolationError) as c_req:
+            mod.ExtendedRenewalApplication.grace_window(-1)
+        assert c_req.value.kind == "requires"
+        assert c_req.value.callable_name == "RenewalApplication.grace_window"
+
+        # Ensures violations on @staticmethod and @classmethod.
+        with pytest.raises(ContractViolationError) as s_ens:
+            mod.RenewalApplication.buggy_static(1)
+        assert s_ens.value.kind == "ensures"
+        assert s_ens.value.callable_name == "RenewalApplication.buggy_static"
+
+        with pytest.raises(ContractViolationError) as c_ens:
+            svc.buggy_classmethod()
+        assert c_ens.value.kind == "ensures"
+        assert c_ens.value.callable_name == "RenewalApplication.buggy_classmethod"
+
+        assert stats.violations == 5
+    finally:
+        sys.modules.pop("mod_static_class_methods", None)
+
+
+def test_bridge_type_alias_variant_lookup_and_py_prefixed_private_members(tmp_path: Path) -> None:
+    import leesh.pytest_verify as pv
+
+    source = """\
+from __future__ import annotations
+from dataclasses import dataclass
+from enum import StrEnum
+
+class WakeIgnoreReason(StrEnum):
+    DISABLED = "disabled"
+    DUPLICATE = "duplicate"
+
+@dataclass(frozen=True, slots=True)
+class Wake:
+    pass
+
+@dataclass(frozen=True, slots=True)
+class Ignore:
+    reason: WakeIgnoreReason
+
+@dataclass(frozen=True, slots=True)
+class Defer:
+    seconds: int
+
+type SubDecision = Ignore | Defer
+type WakeDecision = Wake | SubDecision
+
+@dataclass(frozen=True, slots=True)
+class WakeFacts:
+    _enabled: bool
+
+    def _ignore_reason(self, duplicate: bool) -> WakeIgnoreReason | None:
+        if not self._enabled:
+            return WakeIgnoreReason.DISABLED
+        if duplicate:
+            return WakeIgnoreReason.DUPLICATE
+        return None
+
+    # @ verify
+    # @ ensures not self.py_enabled => result == WakeDecision.Ignore(WakeIgnoreReason.DISABLED)
+    # @ ensures self.py_ignore_reason(duplicate) is None => result == WakeDecision.Wake
+    # @ ensures self.py_ignore_reason(duplicate) is not None => result.Ignore?
+    def decide(self, duplicate: bool) -> WakeDecision:
+        reason = self._ignore_reason(duplicate)
+        if reason is not None:
+            return Ignore(reason=reason)
+        return Wake()
+
+    # @ verify
+    # @ ensures result == WakeDecision.Ignore(WakeIgnoreReason.DISABLED)
+    def buggy_decide(self) -> WakeDecision:
+        return Wake()
+"""
+    mod = _load_temp_module(tmp_path, "mod_alias_and_private", source)
+    try:
+        stats = RuntimeStats()
+        assert wrap_module_contracts(mod, stats=stats) == 2
+
+        disabled = mod.WakeFacts(_enabled=False)
+        assert disabled.decide(False) == mod.Ignore(reason=mod.WakeIgnoreReason.DISABLED)
+
+        enabled = mod.WakeFacts(_enabled=True)
+        assert enabled.decide(False) == mod.Wake()
+        assert enabled.decide(True) == mod.Ignore(reason=mod.WakeIgnoreReason.DUPLICATE)
+        assert stats.violations == 0
+
+        with pytest.raises(ContractViolationError) as exc_info:
+            disabled.buggy_decide()
+        assert exc_info.value.kind == "ensures"
+        assert stats.violations == 1
+
+        # Direct helper checks: nested TypeAliasType lookup and missing attributes raise.
+        assert pv._leesh_getattr(mod.WakeDecision, "Ignore") is mod.Ignore
+        assert pv._leesh_getattr(mod.WakeDecision, "Defer") is mod.Defer
+        assert pv._leesh_getattr(mod.WakeDecision, "Wake") is mod.Wake
+        with pytest.raises(AttributeError):
+            pv._leesh_getattr(mod.WakeDecision, "NoSuchVariant")
+        with pytest.raises(AttributeError):
+            pv._leesh_getattr(enabled, "py_nonexistent")
+    finally:
+        sys.modules.pop("mod_alias_and_private", None)

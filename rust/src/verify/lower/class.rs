@@ -60,13 +60,14 @@ impl Lowerer {
                     }
                     py::Stmt::FunctionDef(f) => {
                         let mname = f.name.as_str();
-                        if !mname.starts_with("__") && !has_decorator(f, "staticmethod") {
+                        if !mname.starts_with("__") {
                             methods.insert(
                                 mname.to_string(),
                                 DataclassMethodMeta {
                                     body_idx,
                                     is_property: has_decorator(f, "property"),
                                     is_classmethod: has_decorator(f, "classmethod"),
+                                    is_staticmethod: has_decorator(f, "staticmethod"),
                                 },
                             );
                         }
@@ -102,8 +103,10 @@ impl Lowerer {
             return Ok(Type::Enum(name));
         }
 
-        if is_dataclass(&class_def) || is_protocol_class(&class_def) {
-            let is_proto = !is_dataclass(&class_def);
+        let is_dc = is_dataclass(&class_def);
+        let is_proto = is_protocol_class(&class_def);
+        let is_pydantic = is_pydantic_model(&class_def);
+        if is_dc || is_proto || is_pydantic {
             let saved_tps = self.push_type_params(module, class_def.type_params.as_deref())?;
             let saved_cls = self.current_class_name.replace(name.clone());
             // Insert placeholder first to avoid infinite recursion on self-referential types.
@@ -126,6 +129,10 @@ impl Lowerer {
                     py::Stmt::AnnAssign(a) => {
                         if let py::Expr::Name(f_name) = a.target.as_ref() {
                             let py_name = f_name.id.as_str().to_string();
+                            // Skip Pydantic `model_config` annotations/assignments.
+                            if is_pydantic && py_name == "model_config" {
+                                continue;
+                            }
                             // Skip `typing.ClassVar[...]` fields from dataclass constructor params
                             // (matching Python `dataclasses` semantics); record simple constant
                             // values opportunistically for `self.<cv>` reads.
@@ -177,7 +184,7 @@ impl Lowerer {
                     }
                     py::Stmt::FunctionDef(f) => {
                         let mname = f.name.as_str();
-                        if is_proto && has_decorator(f, "property") {
+                        if is_proto && !is_dc && !is_pydantic && has_decorator(f, "property") {
                             if let Some(ret_ann) = f.returns.as_deref() {
                                 let py_name = mname.to_string();
                                 let ty = self.lower_type(module, ret_ann)?;
@@ -196,15 +203,17 @@ impl Lowerer {
                                     default: None,
                                 });
                             }
-                        } else if !mname.starts_with("__") && !has_decorator(f, "staticmethod") {
+                        } else if !mname.starts_with("__") {
                             let is_property = has_decorator(f, "property");
                             let is_classmethod = has_decorator(f, "classmethod");
+                            let is_staticmethod = has_decorator(f, "staticmethod");
                             methods.insert(
                                 mname.to_string(),
                                 DataclassMethodMeta {
                                     body_idx,
                                     is_property,
                                     is_classmethod,
+                                    is_staticmethod,
                                 },
                             );
                         }
@@ -247,7 +256,9 @@ impl Lowerer {
         Err(self.err_at(
             module,
             class_line,
-            format!("class `{name}` is neither an Enum/StrEnum, Protocol, nor a @dataclass"),
+            format!(
+                "class `{name}` is neither an Enum/StrEnum, Protocol, BaseModel, nor a @dataclass"
+            ),
         ))
     }
 
@@ -413,8 +424,9 @@ impl Lowerer {
             (f.clone(), fn_spec, specs, def_line, fn_end)
         };
 
+        let is_static = method_meta.is_classmethod || method_meta.is_staticmethod;
         // Ergonomics: allow natural Python `self.` in `#@` specs on instance methods.
-        if !method_meta.is_classmethod {
+        if !is_static {
             for r in &mut fn_spec.requires {
                 *r = rewrite_self_to_this(r);
             }
@@ -430,7 +442,7 @@ impl Lowerer {
         }
 
         let fn_loc = Some(self.loc_at(owner_module, def_line));
-        let requires_locs: Vec<Option<SourceLoc>> = fn_spec
+        let mut requires_locs: Vec<Option<SourceLoc>> = fn_spec
             .requires_lines
             .iter()
             .map(|&l| Some(self.loc_at(owner_module, l)))
@@ -448,6 +460,7 @@ impl Lowerer {
 
         let saved_cls = self.current_class_name.replace(owner_name.to_string());
         let mut param_metas = Vec::new();
+        let mut lit_reqs: Vec<String> = Vec::new();
         let all_params = func
             .parameters
             .posonlyargs
@@ -456,7 +469,9 @@ impl Lowerer {
             .chain(func.parameters.kwonlyargs.iter());
         for (i, p) in all_params.enumerate() {
             let p_py_name = p.parameter.name.as_str().to_string();
-            if i == 0 && (p_py_name == "self" || (method_meta.is_classmethod && p_py_name == "cls"))
+            if i == 0
+                && !method_meta.is_staticmethod
+                && (p_py_name == "self" || (method_meta.is_classmethod && p_py_name == "cls"))
             {
                 continue;
             }
@@ -470,8 +485,14 @@ impl Lowerer {
                 )
             })?;
             let ty = self.lower_type(owner_module, ann)?;
+            let dafny_p = sanitize_ident(&p_py_name);
+            if let Some(req) =
+                self.extract_literal_domain_precondition(owner_module, ann, &dafny_p)?
+            {
+                lit_reqs.push(req);
+            }
             param_metas.push(FnParamMeta {
-                name: sanitize_ident(&p_py_name),
+                name: dafny_p,
                 py_name: p_py_name,
                 ty,
                 default_expr: p.default.as_deref().cloned(),
@@ -508,12 +529,18 @@ impl Lowerer {
             raw_ret_ty
         };
 
-        let spec_ctx = self.build_spec_ctx(
-            &param_metas,
-            &ret_ty,
-            (!method_meta.is_classmethod).then_some(&owner_ty),
-        );
+        let spec_ctx =
+            self.build_spec_ctx(&param_metas, &ret_ty, (!is_static).then_some(&owner_ty));
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
+        lit_reqs.retain(|r| !fn_spec.requires.contains(r));
+        if !lit_reqs.is_empty() {
+            let n = lit_reqs.len();
+            lit_reqs.extend(fn_spec.requires);
+            fn_spec.requires = lit_reqs;
+            let mut new_locs: Vec<Option<SourceLoc>> = vec![fn_loc.clone(); n];
+            new_locs.extend(requires_locs);
+            requires_locs = new_locs;
+        }
 
         let dafny_method_name = sanitize_ident(method_py);
 
@@ -531,7 +558,6 @@ impl Lowerer {
         }
 
         let params = self.lower_params(owner_module, &param_metas)?;
-        let is_static = method_meta.is_classmethod;
 
         // Check whether the method body requires imperative lowering (including transitive
         // calls to imperative functions, classmethods, or instance methods).
@@ -625,7 +651,7 @@ impl Lowerer {
                 let mut env = LocalEnv::default();
                 if method_meta.is_classmethod {
                     env.current_cls = Some(owner_name.to_string());
-                } else {
+                } else if !method_meta.is_staticmethod {
                     env.current_self = Some(owner_ty);
                 }
                 for p in &param_metas {
@@ -672,7 +698,7 @@ impl Lowerer {
                 let mut env = LocalEnv::default();
                 if method_meta.is_classmethod {
                     env.current_cls = Some(owner_name.to_string());
-                } else {
+                } else if !method_meta.is_staticmethod {
                     env.current_self = Some(owner_ty);
                 }
                 for p in &param_metas {

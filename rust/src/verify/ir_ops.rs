@@ -109,11 +109,15 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::FormatDateIso(inner)
         | Expr::UuidHex(inner)
         | Expr::UuidToString(inner)
+        | Expr::ParseUuid(inner)
+        | Expr::IsAlnum(inner)
         | Expr::IntToString(inner)
         | Expr::RealToString(inner)
         | Expr::MapKeys(inner)
         | Expr::MapKeysSeq(inner)
         | Expr::SetToSeq(inner)
+        | Expr::SeqToSet(inner)
+        | Expr::SeqReversed(inner)
         | Expr::DedupeSeq(inner)
         | Expr::Len(inner)
         | Expr::Assert { body: inner, .. } => collect_binder_names(inner, out),
@@ -124,6 +128,8 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
             exp: right,
         }
         | Expr::MinInt(left, right)
+        | Expr::StrLt(left, right)
+        | Expr::UuidLt(left, right)
         | Expr::MaxInt(left, right)
         | Expr::MinReal(left, right)
         | Expr::MaxReal(left, right)
@@ -148,6 +154,14 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
             chars: right,
         }
         | Expr::SplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::RsplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::Rpartition {
             s: left,
             sep: right,
         }
@@ -189,6 +203,11 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
         Expr::MapUpdate { map, key, val } => {
             collect_binder_names(map, out);
             collect_binder_names(key, out);
+            collect_binder_names(val, out);
+        }
+        Expr::SeqUpdate { seq, index, val } => {
+            collect_binder_names(seq, out);
+            collect_binder_names(index, out);
             collect_binder_names(val, out);
         }
         Expr::DatatypeUpdate { target, updates } => {
@@ -287,6 +306,7 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::Var(_)
         | Expr::This
         | Expr::EnumLit { .. } => {}
@@ -336,6 +356,7 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::This
         | Expr::EnumLit { .. } => expr.clone(),
         Expr::Some(inner) => Expr::Some(Box::new(subst_expr(inner, var, replacement))),
@@ -480,6 +501,14 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
             Box::new(subst_expr(a, var, replacement)),
             Box::new(subst_expr(b, var, replacement)),
         ),
+        Expr::StrLt(a, b) => Expr::StrLt(
+            Box::new(subst_expr(a, var, replacement)),
+            Box::new(subst_expr(b, var, replacement)),
+        ),
+        Expr::UuidLt(a, b) => Expr::UuidLt(
+            Box::new(subst_expr(a, var, replacement)),
+            Box::new(subst_expr(b, var, replacement)),
+        ),
         Expr::MaxInt(a, b) => Expr::MaxInt(
             Box::new(subst_expr(a, var, replacement)),
             Box::new(subst_expr(b, var, replacement)),
@@ -520,6 +549,11 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
         Expr::MapUpdate { map, key, val } => Expr::MapUpdate {
             map: Box::new(subst_expr(map, var, replacement)),
             key: Box::new(subst_expr(key, var, replacement)),
+            val: Box::new(subst_expr(val, var, replacement)),
+        },
+        Expr::SeqUpdate { seq, index, val } => Expr::SeqUpdate {
+            seq: Box::new(subst_expr(seq, var, replacement)),
+            index: Box::new(subst_expr(index, var, replacement)),
             val: Box::new(subst_expr(val, var, replacement)),
         },
         Expr::MapKeys(inner) => Expr::MapKeys(Box::new(subst_expr(inner, var, replacement))),
@@ -650,6 +684,10 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
         },
         Expr::MapKeysSeq(inner) => Expr::MapKeysSeq(Box::new(subst_expr(inner, var, replacement))),
         Expr::SetToSeq(inner) => Expr::SetToSeq(Box::new(subst_expr(inner, var, replacement))),
+        Expr::SeqToSet(inner) => Expr::SeqToSet(Box::new(subst_expr(inner, var, replacement))),
+        Expr::SeqReversed(inner) => {
+            Expr::SeqReversed(Box::new(subst_expr(inner, var, replacement)))
+        }
         Expr::DedupeSeq(inner) => Expr::DedupeSeq(Box::new(subst_expr(inner, var, replacement))),
         Expr::TimeCtor {
             hour,
@@ -687,6 +725,15 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
             s: Box::new(subst_expr(s, var, replacement)),
             sep: Box::new(subst_expr(sep, var, replacement)),
         },
+        Expr::RsplitFirst { s, sep } => Expr::RsplitFirst {
+            s: Box::new(subst_expr(s, var, replacement)),
+            sep: Box::new(subst_expr(sep, var, replacement)),
+        },
+        Expr::Rpartition { s, sep } => Expr::Rpartition {
+            s: Box::new(subst_expr(s, var, replacement)),
+            sep: Box::new(subst_expr(sep, var, replacement)),
+        },
+        Expr::IsAlnum(inner) => Expr::IsAlnum(Box::new(subst_expr(inner, var, replacement))),
         Expr::CollapseWhitespace(inner) => {
             Expr::CollapseWhitespace(Box::new(subst_expr(inner, var, replacement)))
         }
@@ -762,6 +809,7 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
         Expr::UuidToString(inner) => {
             Expr::UuidToString(Box::new(subst_expr(inner, var, replacement)))
         }
+        Expr::ParseUuid(inner) => Expr::ParseUuid(Box::new(subst_expr(inner, var, replacement))),
         Expr::Uuid5 { ns, name } => Expr::Uuid5 {
             ns: Box::new(subst_expr(ns, var, replacement)),
             name: Box::new(subst_expr(name, var, replacement)),
@@ -851,6 +899,7 @@ pub fn rewrite_captures(
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::EnumLit { .. } => expr.clone(),
         Expr::Some(inner) => Expr::Some(Box::new(rewrite_captures(inner, narrowed_vars, self_var))),
         Expr::Ok(inner) => Expr::Ok(Box::new(rewrite_captures(inner, narrowed_vars, self_var))),
@@ -999,6 +1048,14 @@ pub fn rewrite_captures(
             Box::new(rewrite_captures(a, narrowed_vars, self_var)),
             Box::new(rewrite_captures(b, narrowed_vars, self_var)),
         ),
+        Expr::StrLt(a, b) => Expr::StrLt(
+            Box::new(rewrite_captures(a, narrowed_vars, self_var)),
+            Box::new(rewrite_captures(b, narrowed_vars, self_var)),
+        ),
+        Expr::UuidLt(a, b) => Expr::UuidLt(
+            Box::new(rewrite_captures(a, narrowed_vars, self_var)),
+            Box::new(rewrite_captures(b, narrowed_vars, self_var)),
+        ),
         Expr::MaxInt(a, b) => Expr::MaxInt(
             Box::new(rewrite_captures(a, narrowed_vars, self_var)),
             Box::new(rewrite_captures(b, narrowed_vars, self_var)),
@@ -1039,6 +1096,11 @@ pub fn rewrite_captures(
         Expr::MapUpdate { map, key, val } => Expr::MapUpdate {
             map: Box::new(rewrite_captures(map, narrowed_vars, self_var)),
             key: Box::new(rewrite_captures(key, narrowed_vars, self_var)),
+            val: Box::new(rewrite_captures(val, narrowed_vars, self_var)),
+        },
+        Expr::SeqUpdate { seq, index, val } => Expr::SeqUpdate {
+            seq: Box::new(rewrite_captures(seq, narrowed_vars, self_var)),
+            index: Box::new(rewrite_captures(index, narrowed_vars, self_var)),
             val: Box::new(rewrite_captures(val, narrowed_vars, self_var)),
         },
         Expr::MapKeys(inner) => {
@@ -1127,6 +1189,12 @@ pub fn rewrite_captures(
         Expr::SetToSeq(inner) => {
             Expr::SetToSeq(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
         }
+        Expr::SeqToSet(inner) => {
+            Expr::SeqToSet(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
+        }
+        Expr::SeqReversed(inner) => {
+            Expr::SeqReversed(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
+        }
         Expr::DedupeSeq(inner) => {
             Expr::DedupeSeq(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
         }
@@ -1168,6 +1236,17 @@ pub fn rewrite_captures(
             s: Box::new(rewrite_captures(s, narrowed_vars, self_var)),
             sep: Box::new(rewrite_captures(sep, narrowed_vars, self_var)),
         },
+        Expr::RsplitFirst { s, sep } => Expr::RsplitFirst {
+            s: Box::new(rewrite_captures(s, narrowed_vars, self_var)),
+            sep: Box::new(rewrite_captures(sep, narrowed_vars, self_var)),
+        },
+        Expr::Rpartition { s, sep } => Expr::Rpartition {
+            s: Box::new(rewrite_captures(s, narrowed_vars, self_var)),
+            sep: Box::new(rewrite_captures(sep, narrowed_vars, self_var)),
+        },
+        Expr::IsAlnum(inner) => {
+            Expr::IsAlnum(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
+        }
         Expr::CollapseWhitespace(inner) => {
             Expr::CollapseWhitespace(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
         }
@@ -1255,6 +1334,9 @@ pub fn rewrite_captures(
         Expr::UuidToString(inner) => {
             Expr::UuidToString(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
         }
+        Expr::ParseUuid(inner) => {
+            Expr::ParseUuid(Box::new(rewrite_captures(inner, narrowed_vars, self_var)))
+        }
         Expr::Uuid5 { ns, name } => Expr::Uuid5 {
             ns: Box::new(rewrite_captures(ns, narrowed_vars, self_var)),
             name: Box::new(rewrite_captures(name, narrowed_vars, self_var)),
@@ -1322,6 +1404,7 @@ pub fn collect_free_vars(
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::EnumLit { .. } => {}
         Expr::Some(inner)
         | Expr::Ok(inner)
@@ -1356,11 +1439,15 @@ pub fn collect_free_vars(
         | Expr::FormatDateIso(inner)
         | Expr::UuidHex(inner)
         | Expr::UuidToString(inner)
+        | Expr::ParseUuid(inner)
+        | Expr::IsAlnum(inner)
         | Expr::IntToString(inner)
         | Expr::RealToString(inner)
         | Expr::MapKeys(inner)
         | Expr::MapKeysSeq(inner)
         | Expr::SetToSeq(inner)
+        | Expr::SeqToSet(inner)
+        | Expr::SeqReversed(inner)
         | Expr::DedupeSeq(inner)
         | Expr::Len(inner) => collect_free_vars(inner, bound, out_vars, uses_this),
         Expr::OptionOrElse { opt, fallback, .. } => {
@@ -1374,6 +1461,8 @@ pub fn collect_free_vars(
             exp: right,
         }
         | Expr::MinInt(left, right)
+        | Expr::StrLt(left, right)
+        | Expr::UuidLt(left, right)
         | Expr::MaxInt(left, right)
         | Expr::MinReal(left, right)
         | Expr::MaxReal(left, right)
@@ -1398,6 +1487,14 @@ pub fn collect_free_vars(
             chars: right,
         }
         | Expr::SplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::RsplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::Rpartition {
             s: left,
             sep: right,
         }
@@ -1444,6 +1541,11 @@ pub fn collect_free_vars(
         Expr::MapUpdate { map, key, val } => {
             collect_free_vars(map, bound, out_vars, uses_this);
             collect_free_vars(key, bound, out_vars, uses_this);
+            collect_free_vars(val, bound, out_vars, uses_this);
+        }
+        Expr::SeqUpdate { seq, index, val } => {
+            collect_free_vars(seq, bound, out_vars, uses_this);
+            collect_free_vars(index, bound, out_vars, uses_this);
             collect_free_vars(val, bound, out_vars, uses_this);
         }
         Expr::DatatypeUpdate { target, updates } => {
@@ -1753,11 +1855,15 @@ pub fn rewrite_union_expr(
         | Expr::FormatDateIso(inner)
         | Expr::UuidHex(inner)
         | Expr::UuidToString(inner)
+        | Expr::ParseUuid(inner)
+        | Expr::IsAlnum(inner)
         | Expr::IntToString(inner)
         | Expr::RealToString(inner)
         | Expr::MapKeys(inner)
         | Expr::MapKeysSeq(inner)
         | Expr::SetToSeq(inner)
+        | Expr::SeqToSet(inner)
+        | Expr::SeqReversed(inner)
         | Expr::DedupeSeq(inner)
         | Expr::Len(inner) => rewrite_union_expr(inner, merged_variants, ambiguous, type_names),
         Expr::OptionOrElse { opt, fallback, .. } => {
@@ -1771,6 +1877,8 @@ pub fn rewrite_union_expr(
             exp: right,
         }
         | Expr::MinInt(left, right)
+        | Expr::StrLt(left, right)
+        | Expr::UuidLt(left, right)
         | Expr::MaxInt(left, right)
         | Expr::MinReal(left, right)
         | Expr::MaxReal(left, right)
@@ -1795,6 +1903,14 @@ pub fn rewrite_union_expr(
             chars: right,
         }
         | Expr::SplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::RsplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::Rpartition {
             s: left,
             sep: right,
         }
@@ -1841,6 +1957,11 @@ pub fn rewrite_union_expr(
         Expr::MapUpdate { map, key, val } => {
             rewrite_union_expr(map, merged_variants, ambiguous, type_names);
             rewrite_union_expr(key, merged_variants, ambiguous, type_names);
+            rewrite_union_expr(val, merged_variants, ambiguous, type_names);
+        }
+        Expr::SeqUpdate { seq, index, val } => {
+            rewrite_union_expr(seq, merged_variants, ambiguous, type_names);
+            rewrite_union_expr(index, merged_variants, ambiguous, type_names);
             rewrite_union_expr(val, merged_variants, ambiguous, type_names);
         }
         Expr::DatatypeUpdate { target, updates } => {
@@ -1955,6 +2076,7 @@ pub fn rewrite_union_expr(
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::Var(_)
         | Expr::This
         | Expr::EnumLit { .. } => {}
@@ -2026,6 +2148,11 @@ pub fn scan_spec_text_prelude(spec: &str, p: &mut PreludeNeeds) {
         p.uuid_to_str = true;
         p.uuid = true;
     }
+    if spec.contains("ParseUuid(") {
+        p.parse_uuid = true;
+        p.uuid = true;
+        p.option = true;
+    }
     if spec.contains("Uuid5(") {
         p.uuid5 = true;
         p.uuid = true;
@@ -2054,6 +2181,19 @@ pub fn scan_spec_text_prelude(spec: &str, p: &mut PreludeNeeds) {
     if spec.contains("SetToSeq(") {
         p.set_to_seq = true;
     }
+    if spec.contains("SeqToSet(") {
+        p.seq_to_set = true;
+    }
+    if spec.contains("SeqReversed(") {
+        p.seq_reversed = true;
+    }
+    if spec.contains("StrLt(") {
+        p.str_lt = true;
+    }
+    if spec.contains("UuidLt(") {
+        p.uuid_lt = true;
+        p.uuid = true;
+    }
     if spec.contains("DedupeSeq(") {
         p.dedupe_seq = true;
     }
@@ -2068,6 +2208,33 @@ pub fn scan_spec_text_prelude(spec: &str, p: &mut PreludeNeeds) {
     }
     if spec.contains("SplitFirst(") {
         p.split_first = true;
+    }
+    if spec.contains("RsplitFirst(") {
+        p.rsplit_first = true;
+        p.contains_str = true;
+    }
+    if spec.contains("Rpartition(") {
+        p.rpartition = true;
+        p.contains_str = true;
+    }
+    if spec.contains("IsAlnum(") {
+        p.isalnum = true;
+    }
+    if spec.contains("UUID_NAMESPACE_URL") {
+        p.uuid_ns_url = true;
+        p.uuid = true;
+    }
+    if spec.contains("UUID_NAMESPACE_DNS") {
+        p.uuid_ns_dns = true;
+        p.uuid = true;
+    }
+    if spec.contains("UUID_NAMESPACE_OID") {
+        p.uuid_ns_oid = true;
+        p.uuid = true;
+    }
+    if spec.contains("UUID_NAMESPACE_X500") {
+        p.uuid_ns_x500 = true;
+        p.uuid = true;
     }
     if spec.contains("CollapseWhitespace(") {
         p.collapse_whitespace = true;
@@ -2222,6 +2389,13 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         Expr::ReplaceStr { .. } => p.replace_str = true,
         Expr::MapKeysSeq(_) => p.map_keys_seq = true,
         Expr::SetToSeq(_) => p.set_to_seq = true,
+        Expr::SeqToSet(_) => p.seq_to_set = true,
+        Expr::SeqReversed(_) => p.seq_reversed = true,
+        Expr::StrLt(_, _) => p.str_lt = true,
+        Expr::UuidLt(_, _) => {
+            p.uuid = true;
+            p.uuid_lt = true;
+        }
         Expr::DedupeSeq(_) => p.dedupe_seq = true,
         Expr::TimeCtor { microsecond, .. } => {
             p.time = true;
@@ -2238,6 +2412,25 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         Expr::Rstrip { .. } => p.rstrip = true,
         Expr::Lstrip { .. } => p.lstrip = true,
         Expr::SplitFirst { .. } => p.split_first = true,
+        Expr::RsplitFirst { .. } => {
+            p.rsplit_first = true;
+            p.contains_str = true;
+        }
+        Expr::Rpartition { .. } => {
+            p.rpartition = true;
+            p.contains_str = true;
+        }
+        Expr::IsAlnum(_) => p.isalnum = true,
+        Expr::UuidNamespace(name) => {
+            p.uuid = true;
+            match name.as_str() {
+                "UUID_NAMESPACE_URL" => p.uuid_ns_url = true,
+                "UUID_NAMESPACE_DNS" => p.uuid_ns_dns = true,
+                "UUID_NAMESPACE_OID" => p.uuid_ns_oid = true,
+                "UUID_NAMESPACE_X500" => p.uuid_ns_x500 = true,
+                _ => {}
+            }
+        }
         Expr::CollapseWhitespace(_) => p.collapse_whitespace = true,
         Expr::SlicePrefix { .. } => p.slice_prefix = true,
         Expr::SliceSuffix { .. } => p.slice_suffix = true,
@@ -2310,6 +2503,11 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             p.uuid = true;
             p.uuid_to_str = true;
         }
+        Expr::ParseUuid(_) => {
+            p.uuid = true;
+            p.option = true;
+            p.parse_uuid = true;
+        }
         Expr::Uuid5 { .. } => {
             p.uuid = true;
             p.uuid5 = true;
@@ -2359,11 +2557,15 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         | Expr::FormatDateIso(inner)
         | Expr::UuidHex(inner)
         | Expr::UuidToString(inner)
+        | Expr::ParseUuid(inner)
+        | Expr::IsAlnum(inner)
         | Expr::IntToString(inner)
         | Expr::RealToString(inner)
         | Expr::MapKeys(inner)
         | Expr::MapKeysSeq(inner)
         | Expr::SetToSeq(inner)
+        | Expr::SeqToSet(inner)
+        | Expr::SeqReversed(inner)
         | Expr::DedupeSeq(inner)
         | Expr::Len(inner) => scan_expr_prelude(inner, p),
         Expr::OptionOrElse { opt, fallback, .. } => {
@@ -2377,6 +2579,8 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             exp: right,
         }
         | Expr::MinInt(left, right)
+        | Expr::StrLt(left, right)
+        | Expr::UuidLt(left, right)
         | Expr::MaxInt(left, right)
         | Expr::MinReal(left, right)
         | Expr::MaxReal(left, right)
@@ -2401,6 +2605,14 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             chars: right,
         }
         | Expr::SplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::RsplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::Rpartition {
             s: left,
             sep: right,
         }
@@ -2447,6 +2659,11 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         Expr::MapUpdate { map, key, val } => {
             scan_expr_prelude(map, p);
             scan_expr_prelude(key, p);
+            scan_expr_prelude(val, p);
+        }
+        Expr::SeqUpdate { seq, index, val } => {
+            scan_expr_prelude(seq, p);
+            scan_expr_prelude(index, p);
             scan_expr_prelude(val, p);
         }
         Expr::DatatypeUpdate { target, updates } => {
@@ -2566,6 +2783,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::Var(_)
         | Expr::This
         | Expr::EnumLit { .. } => {}
@@ -2671,11 +2889,15 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::FormatDateIso(inner)
         | Expr::UuidHex(inner)
         | Expr::UuidToString(inner)
+        | Expr::ParseUuid(inner)
+        | Expr::IsAlnum(inner)
         | Expr::IntToString(inner)
         | Expr::RealToString(inner)
         | Expr::MapKeys(inner)
         | Expr::MapKeysSeq(inner)
         | Expr::SetToSeq(inner)
+        | Expr::SeqToSet(inner)
+        | Expr::SeqReversed(inner)
         | Expr::DedupeSeq(inner)
         | Expr::Len(inner)
         | Expr::Assert { body: inner, .. } => collect_enum_value_uses_expr(inner, out),
@@ -2691,6 +2913,8 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
             exp: right,
         }
         | Expr::MinInt(left, right)
+        | Expr::StrLt(left, right)
+        | Expr::UuidLt(left, right)
         | Expr::MaxInt(left, right)
         | Expr::MinReal(left, right)
         | Expr::MaxReal(left, right)
@@ -2715,6 +2939,14 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
             chars: right,
         }
         | Expr::SplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::RsplitFirst {
+            s: left,
+            sep: right,
+        }
+        | Expr::Rpartition {
             s: left,
             sep: right,
         }
@@ -2774,6 +3006,11 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
         Expr::MapUpdate { map, key, val } => {
             collect_enum_value_uses_expr(map, out);
             collect_enum_value_uses_expr(key, out);
+            collect_enum_value_uses_expr(val, out);
+        }
+        Expr::SeqUpdate { seq, index, val } => {
+            collect_enum_value_uses_expr(seq, out);
+            collect_enum_value_uses_expr(index, out);
             collect_enum_value_uses_expr(val, out);
         }
         Expr::DatatypeUpdate { target, updates } => {
@@ -2885,6 +3122,7 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::StrLit(_)
         | Expr::NoneLit
         | Expr::DateMax
+        | Expr::UuidNamespace(_)
         | Expr::Var(_)
         | Expr::This
         | Expr::EnumLit { .. } => {}
