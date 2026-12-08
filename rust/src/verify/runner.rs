@@ -296,17 +296,28 @@ fn rewrite_diagnostic_line(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunDafnyOptions {
+    pub timeout_seconds: Option<u64>,
+    pub extract_counterexamples: bool,
+    pub analyze_proofs: bool,
+}
+
 fn invoke_dafny(
     dafny_bin: &Path,
     unit: &GeneratedUnit,
     timeout_seconds: Option<u64>,
     extract_counterexample: bool,
+    analyze_proofs: bool,
 ) -> Result<(PathBuf, std::process::Output), VerifyError> {
     if let Some(companion) = unit.companion_path.clone() {
         let mut cmd = Command::new(dafny_bin);
         cmd.arg("verify");
         if let Some(secs) = timeout_seconds {
             cmd.arg("--verification-time-limit").arg(secs.to_string());
+        }
+        if analyze_proofs {
+            cmd.arg("--analyze-proofs");
         }
         if extract_counterexample {
             cmd.arg("--extract-counterexample")
@@ -335,6 +346,9 @@ fn invoke_dafny(
         cmd.arg("verify");
         if let Some(secs) = timeout_seconds {
             cmd.arg("--verification-time-limit").arg(secs.to_string());
+        }
+        if analyze_proofs {
+            cmd.arg("--analyze-proofs");
         }
         if extract_counterexample {
             cmd.arg("--extract-counterexample")
@@ -384,7 +398,15 @@ pub fn verify_unit(
     unit: GeneratedUnit,
     timeout_seconds: Option<u64>,
 ) -> Result<CheckOutcome, VerifyError> {
-    verify_unit_with_options(dafny_bin, unit, timeout_seconds, false)
+    verify_unit_with_run_options(
+        dafny_bin,
+        unit,
+        RunDafnyOptions {
+            timeout_seconds,
+            extract_counterexamples: false,
+            analyze_proofs: false,
+        },
+    )
 }
 
 /// Run `dafny verify` on a generated unit, optionally re-running failed verifications
@@ -395,15 +417,44 @@ pub fn verify_unit_with_options(
     timeout_seconds: Option<u64>,
     extract_counterexamples: bool,
 ) -> Result<CheckOutcome, VerifyError> {
-    let (verified_path, output) = invoke_dafny(dafny_bin, &unit, timeout_seconds, false)?;
+    verify_unit_with_run_options(
+        dafny_bin,
+        unit,
+        RunDafnyOptions {
+            timeout_seconds,
+            extract_counterexamples,
+            analyze_proofs: false,
+        },
+    )
+}
+
+/// Run `dafny verify` on a generated unit with full `RunDafnyOptions`
+/// (timeout, counterexample extraction, and `--analyze-proofs`).
+pub fn verify_unit_with_run_options(
+    dafny_bin: &Path,
+    unit: GeneratedUnit,
+    opts: RunDafnyOptions,
+) -> Result<CheckOutcome, VerifyError> {
+    let (verified_path, output) = invoke_dafny(
+        dafny_bin,
+        &unit,
+        opts.timeout_seconds,
+        false,
+        opts.analyze_proofs,
+    )?;
     let raw_combined = combine_output(&output);
     let passed = output.status.success();
 
     let is_syntax_or_type_error = raw_combined.contains("parse errors detected")
         || raw_combined.contains("resolution/type errors detected");
-    let effective_raw = if !passed && extract_counterexamples && !is_syntax_or_type_error {
-        let ce_timeout = Some(timeout_seconds.unwrap_or(15).min(15));
-        match invoke_dafny(dafny_bin, &unit, ce_timeout, true) {
+    let is_warning_only = raw_combined.contains("Compilation failed because warnings were found");
+    let effective_raw = if !passed
+        && opts.extract_counterexamples
+        && !is_syntax_or_type_error
+        && !is_warning_only
+    {
+        let ce_timeout = Some(opts.timeout_seconds.unwrap_or(15).min(15));
+        match invoke_dafny(dafny_bin, &unit, ce_timeout, true, opts.analyze_proofs) {
             Ok((_, ce_out)) => {
                 let ce_raw = combine_output(&ce_out);
                 if ce_raw.contains("Related counterexample:") {
@@ -434,7 +485,8 @@ pub fn verify_unit_with_options(
     let summary = combined
         .lines()
         .rev()
-        .find(|l| !l.trim().is_empty())
+        .find(|l| l.contains("Dafny program verifier finished"))
+        .or_else(|| combined.lines().rev().find(|l| !l.trim().is_empty()))
         .unwrap_or("")
         .trim()
         .to_string();

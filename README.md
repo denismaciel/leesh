@@ -64,6 +64,8 @@ leesh explain LIT101          # print a rule's documentation
 leesh rules                   # list all rules
 leesh verify inspect src      # check formal-verification readiness (experimental)
 leesh verify summary          # show verified callables, sidecars, and trusted axioms
+leesh verify lint             # meta-lint sidecars and specs for proof escapes/drift
+leesh verify stub src/mod.py  # print lowered Dafny interface for .verify.dfy authoring
 leesh verify check            # formally verify # @ / #@ specs with Dafny (experimental)
 ```
 

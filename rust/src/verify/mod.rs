@@ -4,6 +4,7 @@ pub mod counterexample;
 pub mod emit_dafny;
 pub mod ir;
 pub mod ir_ops;
+pub mod lint;
 pub mod lower;
 pub mod runner;
 pub mod setup;
@@ -32,6 +33,21 @@ pub struct VerifyOptions {
     /// `None` = follow `[verify].counterexamples` (default `true`); `Some(false)` disables.
     pub counterexamples: Option<bool>,
     pub summary: bool,
+    pub analyze_proofs: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LintOptions {
+    pub paths: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub changed: Option<Option<String>>,
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StubOptions {
+    pub paths: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -439,6 +455,19 @@ pub fn run_gen(opts: &VerifyOptions) -> Result<u8, String> {
     Ok(0)
 }
 
+fn print_lint_findings(findings: &[lint::VerifyLintFinding]) {
+    for f in findings {
+        match f.severity {
+            lint::LintSeverity::Error => {
+                eprintln!("error[{}] {}:{}: {}", f.code, f.path, f.line, f.message);
+            }
+            lint::LintSeverity::Warning => {
+                eprintln!("warning[{}] {}:{}: {}", f.code, f.path, f.line, f.message);
+            }
+        }
+    }
+}
+
 /// Generate `.dfy.gen` files and formally verify each target with `dafny verify` in parallel.
 /// Returns exit code: `0` if all verified, `1` if verification failed, `Err` (-> exit 2) on tool/parse error.
 pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
@@ -447,6 +476,24 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
     let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
     let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+
+    // Run meta-linter before invoking Dafny so VER001/VER002 fail fast without wasting solver cycles.
+    let lint_findings = lint::lint_workspace_or_targets(
+        &resolved_root,
+        &py_files,
+        &opts.paths,
+        opts.changed.is_some(),
+    );
+    if !lint_findings.is_empty() {
+        print_lint_findings(&lint_findings);
+        if lint_findings
+            .iter()
+            .any(|f| f.severity == lint::LintSeverity::Error)
+        {
+            return Ok(1);
+        }
+    }
+
     if py_files.is_empty() {
         if opts.changed.is_some() {
             println!("No changed files with #@ verify annotations found.");
@@ -483,6 +530,11 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         .counterexamples
         .or(verify_cfg.counterexamples)
         .unwrap_or(true);
+    let run_opts = runner::RunDafnyOptions {
+        timeout_seconds,
+        extract_counterexamples,
+        analyze_proofs: opts.analyze_proofs,
+    };
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs)
@@ -501,12 +553,7 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
                         &out_dir,
                         fallback_companion_root.as_deref(),
                     )?;
-                    let outcome = runner::verify_unit_with_options(
-                        &dafny_bin,
-                        unit,
-                        timeout_seconds,
-                        extract_counterexamples,
-                    )?;
+                    let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
                     Ok((outcome, report))
                 })
                 .collect()
@@ -788,6 +835,77 @@ pub fn run_inspect(opts: &InspectOptions) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Lint verification specs and `.verify.dfy` sidecars for orphan/stale files, forbidden proof escapes,
+/// and unused ghost helpers without invoking Dafny.
+pub fn run_lint(opts: &LintOptions) -> Result<u8, String> {
+    let resolved_root =
+        resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
+    let mut py_files =
+        collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    py_files.retain(|p| p.extension().is_some_and(|ext| ext == "py"));
+    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+
+    let findings = lint::lint_workspace_or_targets(
+        &resolved_root,
+        &py_files,
+        &opts.paths,
+        opts.changed.is_some(),
+    );
+    if findings.is_empty() {
+        println!("No verification lint findings.");
+        return Ok(0);
+    }
+
+    print_lint_findings(&findings);
+    let has_error = findings
+        .iter()
+        .any(|f| f.severity == lint::LintSeverity::Error);
+    let has_warning = findings
+        .iter()
+        .any(|f| f.severity == lint::LintSeverity::Warning);
+    if has_error || (opts.strict && has_warning) {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Emit typed Dafny sidecar stubs (`.verify.dfy`) for target Python modules without invoking Dafny.
+pub fn run_stub(opts: &StubOptions) -> Result<u8, String> {
+    let resolved_root =
+        resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
+    let src_roots = discover_src_roots(&resolved_root);
+    let py_files = collect_inspect_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    if py_files.is_empty() {
+        if opts.paths.is_empty() {
+            println!(
+                "No files with #@ verify annotations found. Pass Python files or directories: `leesh verify stub <path>...`"
+            );
+            return Ok(0);
+        }
+        return Err("no Python files found in the specified paths".into());
+    }
+
+    for (idx, py_path) in py_files.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let (rel_module_no_ext, source_rel_path) =
+            compute_module_paths(py_path, &resolved_root, &src_roots);
+        let report = lower::lower_file_with_report(
+            py_path,
+            &rel_module_no_ext,
+            &source_rel_path,
+            src_roots.clone(),
+            Some(&resolved_root),
+        )
+        .map_err(|e| e.message)?;
+        print!("{}", lint::format_module_stub(&report));
+    }
+
+    Ok(0)
+}
+
 /// Download and install pinned Dafny 4.11.0 into the managed cache.
 pub fn run_setup(force: bool) -> Result<u8, String> {
     setup::run_setup(force)
@@ -988,7 +1106,7 @@ pub fn discover_verify_roots(root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn should_skip_dir(entry: &walkdir::DirEntry) -> bool {
+pub(crate) fn should_skip_dir(entry: &walkdir::DirEntry) -> bool {
     if !entry.file_type().is_dir() {
         return false;
     }
@@ -1015,7 +1133,7 @@ fn walk_py_files(dir: &Path, require_verify_marker: bool) -> Vec<PathBuf> {
     candidates
 }
 
-fn resolve_input_path(raw: &Path, root: &Path) -> Result<PathBuf, VerifyError> {
+pub(crate) fn resolve_input_path(raw: &Path, root: &Path) -> Result<PathBuf, VerifyError> {
     let abs = absolute(raw);
     let candidate = if abs.exists() {
         abs
@@ -3884,6 +4002,235 @@ def clamp(x: int) -> int:
             })
             .unwrap(),
             0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_check_fails_fast_on_ver002_and_run_lint_enforces_strict() {
+        let dir = write_temp_pkg(
+            "leesh_ver002_fastfail",
+            &[
+                (
+                    "src/pkg/sneaky.py",
+                    r#"
+# @ verify
+# @ ensures result == x + 1
+def inc(x: int) -> int:
+    return x + 1
+"#,
+                ),
+                (
+                    "src/pkg/sneaky.verify.dfy",
+                    r#"lemma Sneaky(x: int)
+  ensures false
+{
+  assume false;
+}
+"#,
+                ),
+            ],
+        );
+
+        // Pass a nonexistent Dafny binary path to prove `run_check` fails fast on VER002
+        // BEFORE ever attempting to invoke Dafny!
+        let exit = run_check(&VerifyOptions {
+            root: Some(dir.clone()),
+            dafny: Some(PathBuf::from("/nonexistent/dafny-should-not-run")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(exit, 1, "run_check must fail fast with exit 1 on VER002");
+
+        // `run_lint` also returns 1 on VER002.
+        assert_eq!(
+            run_lint(&LintOptions {
+                root: Some(dir.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+            1
+        );
+
+        // Replace VER002 with a VER003 warning (unused ghost predicate):
+        // non-strict lint passes (0), strict lint fails (1).
+        std::fs::write(
+            dir.join("src/pkg/sneaky.verify.dfy"),
+            "predicate UnusedHelper(n: int) { n >= 0 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_lint(&LintOptions {
+                root: Some(dir.clone()),
+                strict: false,
+                ..Default::default()
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_lint(&LintOptions {
+                root: Some(dir.clone()),
+                strict: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_generator_emits_datatypes_constants_and_callables() {
+        let dir = write_temp_pkg(
+            "leesh_stub_gen",
+            &[(
+                "src/pkg/pricing.py",
+                r#"
+from dataclasses import dataclass
+from enum import StrEnum
+
+MAX_DISCOUNT = 50
+
+class Tier(StrEnum):
+    FREE = "free"
+    PRO = "pro"
+
+@dataclass(frozen=True)
+class Quote:
+    amount: int
+    tier: Tier
+
+    # @ verify
+    # @ ensures result >= 0
+    def net(self) -> int:
+        return self.amount if self.amount >= 0 else 0
+
+# @ verify
+# @ requires amount >= 0
+# @ ensures result >= 0
+def apply_cap(amount: int) -> int:
+    if amount > MAX_DISCOUNT:
+        return MAX_DISCOUNT
+    return amount
+
+# @ verify
+# @ requires raw >= 0
+def parse_positive(raw: int) -> int:
+    if raw == 0:
+        raise ValueError("zero")
+    return raw
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/pkg/pricing.py");
+        let src_roots = discover_src_roots(&dir);
+        let (rel_mod, src_rel) = compute_module_paths(&py_path, &dir, &src_roots);
+        let report =
+            lower::lower_file_with_report(&py_path, &rel_mod, &src_rel, src_roots, Some(&dir))
+                .unwrap();
+
+        let stub = lint::format_module_stub(&report);
+        assert!(
+            stub.contains("// Sidecar stub for src/pkg/pricing.py -> pricing.verify.dfy"),
+            "missing stub header:\n{stub}"
+        );
+        assert!(
+            stub.contains("// Module: Pkg_Pricing | Time unit: seconds"),
+            "missing module/time unit:\n{stub}"
+        );
+        assert!(
+            stub.contains("//   datatype Tier = FREE | PRO"),
+            "missing enum datatype:\n{stub}"
+        );
+        assert!(
+            stub.contains("//   datatype Quote = Quote(amount: int, tier: Tier)"),
+            "missing dataclass datatype:\n{stub}"
+        );
+        assert!(
+            stub.contains("//   const MAX_DISCOUNT: int := 50"),
+            "missing constant:\n{stub}"
+        );
+        assert!(
+            stub.contains("//   function apply_cap(amount: int): (result: int)"),
+            "missing function signature:\n{stub}"
+        );
+        assert!(
+            stub.contains(
+                "//   method parse_positive(raw: int) returns (result: Result<int, ValueError>)"
+            ) || stub.contains(
+                "//   function parse_positive(raw: int): (result: Result<int, ValueError>)"
+            ),
+            "missing Result callable signature:\n{stub}"
+        );
+        assert!(
+            stub.contains("//   function Quote.net(): (result: int)"),
+            "missing dataclass member signature:\n{stub}"
+        );
+
+        // CLI entry point `run_stub` succeeds without Dafny.
+        assert_eq!(
+            run_stub(&StubOptions {
+                paths: vec![py_path],
+                root: Some(dir.clone()),
+            })
+            .unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_proofs_surfaces_vacuous_contradictory_warning_with_dafny() {
+        let Ok(dafny_bin) = runner::resolve_dafny_bin(None, None) else {
+            return;
+        };
+        let dir = write_temp_pkg(
+            "leesh_analyze_proofs",
+            &[(
+                "src/pkg/vacuous.py",
+                r#"
+# @ verify
+# @ requires x > 0 and x < 0
+# @ ensures result == 42
+def impossible(x: int) -> int:
+    # @ assert x == 42
+    return x
+"#,
+            )],
+        );
+
+        let src_roots = discover_src_roots(&dir);
+        let out_dir = dir.join(".leesh-cache/verify");
+        let (unit, _report) = lower_and_emit_unit(
+            &dir.join("src/pkg/vacuous.py"),
+            &dir,
+            &src_roots,
+            &out_dir,
+            None,
+        )
+        .unwrap();
+
+        let outcome = runner::verify_unit_with_run_options(
+            &dafny_bin,
+            unit,
+            runner::RunDafnyOptions {
+                timeout_seconds: Some(20),
+                extract_counterexamples: false,
+                analyze_proofs: true,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            outcome.output.contains("Warning:")
+                && outcome.output.contains("contradictory assumptions"),
+            "expected Dafny --analyze-proofs contradictory assumptions warning, got:\n{}",
+            outcome.output
         );
 
         let _ = std::fs::remove_dir_all(&dir);

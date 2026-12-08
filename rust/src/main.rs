@@ -156,6 +156,9 @@ enum VerifyCommand {
         /// Print a per-module trust summary (verified callables, skipped, trusted axioms).
         #[arg(long)]
         summary: bool,
+        /// Run Dafny proof analysis (`--analyze-proofs`) to warn on vacuous proofs and redundant preconditions.
+        #[arg(long)]
+        analyze_proofs: bool,
     },
     /// Inspect every top-level function and class method independently (READY vs BLOCKED).
     Inspect {
@@ -173,6 +176,24 @@ enum VerifyCommand {
         /// Only summarize files changed in git (optionally relative to BASE ref).
         #[arg(long, num_args = 0..=1, value_name = "BASE")]
         changed: Option<Option<String>>,
+    },
+    /// Lint verification specs and `.verify.dfy` sidecars for orphan/stale files, proof escapes, and unused helpers.
+    Lint {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Only lint files changed in git (optionally relative to BASE ref).
+        #[arg(long, num_args = 0..=1, value_name = "BASE")]
+        changed: Option<Option<String>>,
+        /// Treat warnings (such as unused sidecar helpers) as errors.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Print a typed Dafny sidecar stub (`.verify.dfy`) for Python modules without running Dafny.
+    Stub {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// Download and install pinned Dafny 4.11.0 into the managed cache (SHA-256 verified).
     Setup {
@@ -499,6 +520,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 auto_setup: false,
                 counterexamples: None,
                 summary: false,
+                analyze_proofs: false,
             }),
             VerifyCommand::Check {
                 paths,
@@ -512,6 +534,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 auto_setup,
                 no_counterexamples,
                 summary,
+                analyze_proofs,
             } => verify::run_check(&verify::VerifyOptions {
                 paths,
                 root,
@@ -528,6 +551,7 @@ fn execute(command: Command) -> Result<u8, String> {
                     None
                 },
                 summary,
+                analyze_proofs,
             }),
             VerifyCommand::Inspect { paths, root } => {
                 verify::run_inspect(&verify::InspectOptions { paths, root })
@@ -543,6 +567,20 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs: jobs.map(usize::from),
                 changed,
             }),
+            VerifyCommand::Lint {
+                paths,
+                root,
+                changed,
+                strict,
+            } => verify::run_lint(&verify::LintOptions {
+                paths,
+                root,
+                changed,
+                strict,
+            }),
+            VerifyCommand::Stub { paths, root } => {
+                verify::run_stub(&verify::StubOptions { paths, root })
+            }
             VerifyCommand::Setup { force } => verify::run_setup(force),
         },
     }

@@ -67,8 +67,10 @@ With no path arguments, `leesh verify check` auto-discovers every `.py` file und
 | --- | --- | --- |
 | `leesh verify inspect [paths...]` | Report per-callable `READY` / `BLOCKED` / `ASSUME_PURE` status, Dafny signatures, constants, properties, and auto-axioms | No |
 | `leesh verify summary [paths...] [--changed [BASE]]` | Print per-module trust table: verified callables, skipped callables, sidecar `.verify.dfy`, and exact trusted `{:axiom}` list | No |
+| `leesh verify lint [paths...] [--changed [BASE]] [--strict]` | Meta-lint sidecars and specs (`VER001` orphan/stale `.verify.dfy`, `VER002` proof escapes `assume`/`{:verify false}`/manual `{:axiom}`/`requires false`/`ensures true`, `VER003` unused ghost helpers) | No |
+| `leesh verify stub <paths...>` | Print exact lowered Dafny datatypes, constants, and callable signatures for authoring `<stem>.verify.dfy` | No |
 | `leesh verify gen [paths...] [--out DIR] [--changed [BASE]]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
-| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--dafny PATH]` | Generate `.dfy.gen` and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
 | `leesh verify setup [--force]` | Download, SHA-256 verify, and cache pinned self-contained Dafny `4.11.0` | No |
 
 ### Dafny binary resolution order
@@ -116,6 +118,26 @@ Legacy companion files at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_
 ### Counterexamples on failure
 
 When verification fails, `leesh verify check` automatically re-runs Dafny with `--extract-counterexample` and prints a concise Pythonic `Counterexample (best-effort):` block showing failing inputs and changed variables at mapped `file:line` steps. Disable with `--no-counterexamples` or `[verify].counterexamples = false`.
+
+### Verification meta-linter & sidecar stubs
+
+`leesh verify check` automatically enforces proof-hygiene rules before invoking Dafny (also runnable standalone without Dafny via `leesh verify lint`):
+
+- **`VER001` (error):** Orphan `.verify.dfy` sidecars without a paired `.py` file, or stale sidecars whose `.py` file has no `# @ verify` markers.
+- **`VER002` (error):** Proof-bypassing escapes in `.verify.dfy` or `# @` specs (`assume`, `{:verify false}`, manual `{:axiom}`, `requires false`, `ensures true`). Suppress an intentional escape with `// leesh:allow-proof-escape: <reason>` on the same or preceding line.
+- **`VER003` (warning, error with `leesh verify lint --strict`):** Unused ghost predicates/functions in `.verify.dfy` not referenced by specs or lemmas.
+- **`--analyze-proofs`:** Optional flag on `leesh verify check` forwarding Dafny's contradictory-assumption (vacuity) and redundant-`requires` analysis.
+- **`leesh verify stub <file.py>`:** Prints the exact lowered Dafny datatypes, constants, and callable signatures for copy-pasteable `.verify.dfy` authoring.
+
+### Pytest runtime contract bridge (`--leesh-verify`)
+
+Dafny proves *"if callers satisfy `# @ requires`, then `# @ ensures` holds."* To verify that real Python callers uphold `# @ requires` and that runtime Python behavior matches the Dafny model, pass `--leesh-verify` to `pytest` (opt-in; zero overhead when omitted, zero production dependency):
+
+```bash
+pytest --leesh-verify
+```
+
+During the test run, `leesh.pytest_verify` wraps `# @ verify` callables (functions, frozen/slotted dataclass methods, `@classmethod`, `@staticmethod`, `@property`) and evaluates runtime-evaluable `# @ requires` and `# @ ensures` clauses dynamically against real calls and exceptions (`Result.Ok?` / `Result.Err?`), gracefully skipping Dafny-only ghost predicates. Mark intentionally out-of-contract negative tests with `@pytest.mark.leesh_allow_requires_violation`.
 
 ## Supported Python subset & prelude
 

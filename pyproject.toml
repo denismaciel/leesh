@@ -1,6 +1,6 @@
 [project]
 name = "leesh"
-version = "0.25.0"
+version = "0.26.0"
 description = "Strict architecture linting for Python functional cores and imperative shells"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,6 +26,9 @@ Changelog = "https://github.com/denismaciel/leesh/blob/main/CHANGELOG.md"
 
 [project.scripts]
 leesh = "leesh._native:main"
+
+[project.entry-points.pytest11]
+leesh_verify = "leesh.pytest_verify"
 
 [build-system]
 requires = ["uv_build==0.12.4"]

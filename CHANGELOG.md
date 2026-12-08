@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.26.0
+
+### Verification Meta-Linter, Sidecar Stub Generator & Pytest Runtime Contract Bridge
+
+Closes the Python ↔ Dafny drift gap both statically (meta-linter + typed stub generator) and dynamically during test runs (zero-prod-dep pytest runtime contract bridge).
+
+- **Verification Meta-Linter (`leesh verify lint`, also enforced automatically in `leesh verify check`):**
+  - `VER001` (error): flags orphan `*.verify.dfy` sidecars without a paired `.py` file and stale sidecars whose paired `.py` has no `# @ verify` markers.
+  - `VER002` (error): rejects proof-bypassing escapes in `.verify.dfy` and `# @` specs (`assume`, `{:verify false}`, manual `{:axiom}`, trivially vacuous `requires false` / `ensures true`), with an explicit `// leesh:allow-proof-escape: <reason>` escape hatch.
+  - `VER003` (warning, error under `leesh verify lint --strict`): flags unused ghost predicates/functions in `.verify.dfy` sidecars not referenced by specs or lemmas.
+  - `--analyze-proofs` on `leesh verify check`: forwards Dafny's proof-analysis vacuity and redundant-`requires` checks, source-mapped back to Python `file:line`.
+- **Typed Sidecar Stub Generator (`leesh verify stub <paths...>`):**
+  - Prints the exact Dafny datatypes, enums, unions, constants, and lowered callable signatures exported by a Python module so authoring `<stem>.verify.dfy` requires zero guesswork.
+- **Pytest Runtime Contract Bridge (`leesh.pytest_verify`, opt-in via `pytest --leesh-verify`):**
+  - Zero external runtime dependencies (Python stdlib only; zero overhead unless `--leesh-verify` is passed).
+  - Evaluates `# @ requires` and `# @ ensures` dynamically against live Python calls during `pytest`, catching caller precondition violations and Dafny-model vs Python-runtime mismatches (including `Result.Ok?` / `Result.Err?` exception contracts, frozen slotted `@dataclass` methods/properties, keyword-only args, 0-field dataclasses, wrapped unions, and `.Keys` maps) while gracefully skipping Dafny-only ghost predicates.
+  - Supports `--leesh-verify-root`, `--leesh-verify-strict-requires`, `@pytest.mark.leesh_allow_requires_violation`, and prints a concise per-run summary.
+
 ## 0.25.0
 
 ### Formal Verification Ergonomics (`leesh verify`)

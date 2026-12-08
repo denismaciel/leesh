@@ -45,6 +45,20 @@ pub fn format_expr_for_spec(expr: &Expr) -> String {
     emitter.fmt_expr(expr, 0)
 }
 
+/// Emit a typed Dafny sidecar stub (`.verify.dfy`) summarizing available types, constants,
+/// and lowered callables for `ir`, ready to paste into `<stem>.verify.dfy`.
+pub fn emit_interface_stub(ir: &ModuleIr) -> String {
+    let mut emitter = Emitter {
+        out: String::with_capacity(1024),
+        source_map: Vec::new(),
+        current_loc: None,
+        time_unit_us: ir.prelude.time_unit_us,
+        fresh_idx: 0,
+    };
+    emitter.emit_interface_stub_inner(ir);
+    emitter.out
+}
+
 struct Emitter {
     out: String,
     source_map: Vec<Option<SourceLoc>>,
@@ -192,6 +206,181 @@ impl Emitter {
 
         self.current_loc = None;
         self.emit_line("}");
+    }
+
+    fn fmt_callable_signature(&mut self, owner: Option<&str>, f: &FunctionDecl) -> String {
+        let static_kw = if f.is_static { "static " } else { "" };
+        let kw = if f.is_method { "method" } else { "function" };
+        let axiom = if f.assume_pure { " {:axiom}" } else { "" };
+        let params: Vec<String> = f.params.iter().map(|p| self.fmt_param(p)).collect();
+        let qualified = match owner {
+            Some(o) => format!("{o}.{}", f.name),
+            None => f.name.clone(),
+        };
+        let ret_sig = if f.is_method {
+            format!(" returns (result: {})", f.ret_ty.dafny_name())
+        } else {
+            format!(": (result: {})", f.ret_ty.dafny_name())
+        };
+        format!(
+            "{static_kw}{kw}{axiom} {qualified}({}){ret_sig}",
+            params.join(", ")
+        )
+    }
+
+    fn emit_interface_stub_inner(&mut self, ir: &ModuleIr) {
+        let sidecar_name = std::path::Path::new(&ir.source_rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|stem| format!("{stem}.verify.dfy"))
+            .unwrap_or_else(|| "<stem>.verify.dfy".to_string());
+        let time_unit = if ir.prelude.time_unit_us {
+            "microseconds"
+        } else {
+            "seconds"
+        };
+
+        self.emit_line(format!(
+            "// Sidecar stub for {} -> {sidecar_name}",
+            ir.source_rel_path
+        ));
+        self.emit_line(format!(
+            "// Module: {} | Time unit: {time_unit}",
+            ir.module_name
+        ));
+        self.emit_line("//");
+        self.emit_line("// Available types & constants (auto-generated from Python):");
+
+        let mut any_type_or_const = false;
+        for opaque in &ir.prelude.opaque_types {
+            any_type_or_const = true;
+            self.emit_line(format!("//   type {opaque}(==, !new)"));
+        }
+        for e in &ir.enums {
+            any_type_or_const = true;
+            let members: Vec<&str> = e.members.iter().map(|(m, _)| m.as_str()).collect();
+            self.emit_line(format!(
+                "//   datatype {} = {}",
+                e.name,
+                members.join(" | ")
+            ));
+        }
+        for dc in &ir.dataclasses {
+            any_type_or_const = true;
+            if dc.fields.is_empty() {
+                self.emit_line(format!("//   datatype {} = {}", dc.name, dc.name));
+            } else {
+                let fields: Vec<String> = dc
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        if let Some(def) = &field.default {
+                            format!(
+                                "{}: {} := {}",
+                                field.name,
+                                field.ty.dafny_name(),
+                                self.fmt_expr(def, 0)
+                            )
+                        } else {
+                            format!("{}: {}", field.name, field.ty.dafny_name())
+                        }
+                    })
+                    .collect();
+                self.emit_line(format!(
+                    "//   datatype {} = {}({})",
+                    dc.name,
+                    dc.name,
+                    fields.join(", ")
+                ));
+            }
+        }
+        for u in &ir.unions {
+            any_type_or_const = true;
+            let variants: Vec<String> = u
+                .variants
+                .iter()
+                .map(|v| {
+                    if v.fields.is_empty() {
+                        v.ctor_name.clone()
+                    } else {
+                        let fields: Vec<String> = v
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                if let Some(def) = &field.default {
+                                    format!(
+                                        "{}: {} := {}",
+                                        field.name,
+                                        field.ty.dafny_name(),
+                                        self.fmt_expr(def, 0)
+                                    )
+                                } else {
+                                    format!("{}: {}", field.name, field.ty.dafny_name())
+                                }
+                            })
+                            .collect();
+                        format!("{}({})", v.ctor_name, fields.join(", "))
+                    }
+                })
+                .collect();
+            self.emit_line(format!(
+                "//   datatype {} = {}",
+                u.name,
+                variants.join(" | ")
+            ));
+        }
+        for c in &ir.constants {
+            any_type_or_const = true;
+            let val = self.fmt_expr(&c.value, 0);
+            self.emit_line(format!(
+                "//   const {}: {} := {val}",
+                c.name,
+                c.ty.dafny_name()
+            ));
+        }
+        if !any_type_or_const {
+            self.emit_line("//   (none)");
+        }
+
+        self.emit_line("//");
+        self.emit_line("// Lowered callables:");
+        let mut any_callable = false;
+        for f in &ir.functions {
+            any_callable = true;
+            let sig = self.fmt_callable_signature(None, f);
+            self.emit_line(format!("//   {sig}"));
+        }
+        for e in &ir.enums {
+            for m in &e.methods {
+                any_callable = true;
+                let sig = self.fmt_callable_signature(Some(&e.name), m);
+                self.emit_line(format!("//   {sig}"));
+            }
+        }
+        for dc in &ir.dataclasses {
+            for m in &dc.methods {
+                any_callable = true;
+                let sig = self.fmt_callable_signature(Some(&dc.name), m);
+                self.emit_line(format!("//   {sig}"));
+            }
+        }
+        for u in &ir.unions {
+            for m in &u.methods {
+                any_callable = true;
+                let sig = self.fmt_callable_signature(Some(&u.name), m);
+                self.emit_line(format!("//   {sig}"));
+            }
+        }
+        if !any_callable {
+            self.emit_line("//   (none)");
+        }
+
+        self.emit_line("//");
+        self.emit_line(
+            "// Add ghost predicates and lemmas below (no `module { ... }` wrapper needed):",
+        );
+        self.emit_line("// predicate ValidInput(...) { ... }");
+        self.emit_line("// lemma FooProperty(...) ensures ... {}");
     }
 
     fn has_prelude(&self, p: &PreludeNeeds) -> bool {
