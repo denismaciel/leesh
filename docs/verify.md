@@ -66,11 +66,13 @@ With no path arguments, `leesh verify check` auto-discovers every `.py` file und
 | Command | Description | Requires Dafny? |
 | --- | --- | --- |
 | `leesh verify inspect [paths...]` | Report per-callable `READY` / `BLOCKED` / `ASSUME_PURE` status, Dafny signatures, constants, properties, and auto-axioms | No |
-| `leesh verify summary [paths...] [--changed [BASE]]` | Print per-module trust table: verified callables, skipped callables, sidecar `.verify.dfy`, and exact trusted `{:axiom}` list | No |
-| `leesh verify lint [paths...] [--changed [BASE]] [--strict]` | Meta-lint sidecars and specs (`VER001` orphan/stale `.verify.dfy`, `VER002` proof escapes `assume`/`{:verify false}`/manual `{:axiom}`/`requires false`/`ensures true`, `VER003` unused ghost helpers) | No |
+| `leesh verify summary [paths...] [--changed [BASE]]` | Print per-module trust table: verified callables, skipped callables, sidecar `.verify.dfy`, and 3-category trusted axioms (`auto_axioms`, `# @ assume_pure`, generated axioms) | No |
+| `leesh verify trust [paths...] [--write \| --check]` | Generate or verify `verify-trust.lock` to audit and lock all trusted axioms across the workspace | No |
+| `leesh verify lint [paths...] [--changed [BASE]] [--strict]` | Meta-lint sidecars and specs (`VER001` orphan/stale `.verify.dfy`, `VER002` proof escapes including multiline & parenthesized vacuous contracts, `VER003` BFS-unreachable ghost helpers) | No |
 | `leesh verify stub <paths...>` | Print exact lowered Dafny datatypes, constants, and callable signatures for authoring `<stem>.verify.dfy` | No |
 | `leesh verify gen [paths...] [--out DIR] [--changed [BASE]]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
-| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--forbid-all-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify mutate [paths...] [--max-mutants N] [--fail-on-survivor]` | Run IR-level spec mutation testing to catch weak or under-constrained contracts | Yes |
 | `leesh verify setup [--force]` | Download, SHA-256 verify, and cache pinned self-contained Dafny `4.11.0` | No |
 
 ### Dafny binary resolution order
@@ -106,14 +108,14 @@ Inside `requires`, `ensures`, `invariant`, `decreases`, and `assert` (before any
 
 - Boolean & logic: `and`, `or`, `not`, `not in`, `True`, `False`, `=>` (implication), `<=>` (iff), `implies(a, b)`
 - Options with flow-sensitive unwrapping: `x is None`, `x is not None`, and after `x is not None` on the left of `and` / `=>`, bare `x` or `x.field` automatically unwraps to `x.value` / `x.value.field`
-- Collections & numeric casts: `len(xs)` → `|xs|`, `float(n)` / `Decimal(n)` → `((n) as real)`, tuple indexing `result[0]` → `result.0`
+- Collections & numeric casts: `len(xs)` → `|xs|`, `//` → `PyFloorDiv`, `float(n)` / `Decimal(n)` → `((n) as real)`, tuple indexing `result[0]` → `result.0`
 - Quantifiers: `all(x > 0 for x in xs)`, `any(i == k for i in range(n))`
 
 ### Sidecar `<stem>.verify.dfy` proof files
 
-Keep inline Python annotations short (just `requires` / `ensures`) and put ghost predicates, helper lemmas, or multi-line proof scripts in a sibling `<stem>.verify.dfy` file next to `<stem>.py` (e.g., `rate_limiting.verify.dfy` beside `rate_limiting.py`). `leesh verify` automatically discovers and merges `<stem>.verify.dfy` directly into the generated module, maps any diagnostics back to `<stem>.verify.dfy:<line>`, and includes the paired `.py` module when `--changed` sees edits to `<stem>.verify.dfy`.
+Keep inline Python annotations short (just `requires` / `ensures`) and put ghost predicates, helper lemmas, or multi-line proof scripts in a sibling `<stem>.verify.dfy` file next to `<stem>.py` (e.g., `rate_limiting.verify.dfy` beside `rate_limiting.py`). `leesh verify` automatically discovers and merges `<stem>.verify.dfy` directly into the generated module, maps any diagnostics back to `<stem>.verify.dfy:<line>`, and `--changed` transitively re-verifies any dependent verified `.py` module when either a sibling `.verify.dfy` or an imported workspace `.py` module changes.
 
-Legacy companion files at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_rel_path>.dfy` in cache mode) that `include "<name>.dfy.gen"` remain supported as well.
+Legacy companion files at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_rel_path>.dfy` in cache mode) that `include "<name>.dfy.gen"` remain supported (and are verified with `--verify-included-files`).
 
 ### Counterexamples on failure
 
@@ -125,9 +127,12 @@ When verification fails, `leesh verify check` automatically re-runs Dafny with `
 
 - **`VER001` (error):** Orphan `.verify.dfy` sidecars without a paired `.py` file, or stale sidecars whose `.py` file has no `# @ verify` markers.
 - **`VER002` (error):** Proof-bypassing escapes in `.verify.dfy` or `# @` specs (`assume`, `{:verify false}`, manual `{:axiom}`, `requires false`, `ensures true`). Suppress an intentional escape with `// leesh:allow-proof-escape: <reason>` on the same or preceding line.
-- **`VER003` (warning, error with `leesh verify lint --strict`):** Unused ghost predicates/functions in `.verify.dfy` not referenced by specs or lemmas.
-- **`--analyze-proofs`:** Optional flag on `leesh verify check` forwarding Dafny's contradictory-assumption (vacuity) and redundant-`requires` analysis.
+- **`VER003` (warning, error with `leesh verify lint --strict`):** Ghost predicates/functions in `.verify.dfy` not reachable (via BFS) from specs or lemmas.
+- **`--analyze-proofs`:** Optional flag on `leesh verify check` forwarding Dafny's contradictory-assumption (vacuity), redundant-`requires`, and dead-branch analysis.
 - **`leesh verify stub <file.py>`:** Prints the exact lowered Dafny datatypes, constants, and callable signatures for copy-pasteable `.verify.dfy` authoring.
+- **Trust ledger (`leesh verify trust --write / --check`):** Records every trusted axiom across three categories (`auto_axioms`, explicit `# @ assume_pure`, generated axioms) into `verify-trust.lock` and fails CI if new axioms appear without review (or pass `--forbid-all-axioms` to disallow all axioms).
+- **Spec mutation testing (`leesh verify mutate`):** Mutates lowered IR expressions/conditions (`--max-mutants`, `--fail-on-survivor`) to verify that contracts actually reject buggy implementations.
+- **Differential execution fuzzer (`python -m leesh.verify_diff`):** Compiles generated Dafny via `dafny translate py` and fuzzes it against real Python implementations to catch semantic modeling drift.
 
 ### Pytest runtime contract bridge (`--leesh-verify`)
 
@@ -137,7 +142,7 @@ Dafny proves *"if callers satisfy `# @ requires`, then `# @ ensures` holds."* To
 pytest --leesh-verify
 ```
 
-During the test run, `leesh.pytest_verify` wraps `# @ verify` callables (functions, frozen/slotted dataclass methods, `@classmethod`, `@staticmethod`, `@property`) and evaluates runtime-evaluable `# @ requires` and `# @ ensures` clauses dynamically against real calls and exceptions (`Result.Ok?` / `Result.Err?`), gracefully skipping Dafny-only ghost predicates. Mark intentionally out-of-contract negative tests with `@pytest.mark.leesh_allow_requires_violation`.
+During the test run, `leesh.pytest_verify` wraps `# @ verify` callables (functions, frozen/slotted dataclass methods, `@classmethod`, `@staticmethod`, `@property`, `@x.setter`) and evaluates runtime-evaluable `# @ requires` and `# @ ensures` clauses dynamically against real calls and exceptions (`Result.Ok?` / `Result.Err?`), gracefully skipping Dafny-only ghost predicates. Supports pre-call mutable argument snapshots, Dafny-renamed parameter bindings (`result_`, `py_*`), `//` floor division, module-consistent `timedelta` units, non-swallowable violation session failure, `pytest-xdist` stats aggregation, `--leesh-verify-assume-pure`, `--leesh-verify-report-skips`, `--leesh-verify-min-coverage`, and `@pytest.mark.leesh_allow_requires_violation`.
 
 ## Supported Python subset & prelude
 

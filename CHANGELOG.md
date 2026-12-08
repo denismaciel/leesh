@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.28.0
+
+### Soundness Hardening, Trust Ledger, Spec Mutation Testing, Transitive `--changed`, & Differential Fuzzer
+
+Closes a broad audit of Python ↔ Dafny semantic edge cases and adds four defense-in-depth verification tools to keep specs sound, audited, and non-vacuous.
+
+- **P0/P1 Soundness Fixes:**
+  - `sorted()` uses fresh non-colliding key quantifier binders and supports dynamic `reverse=` expressions.
+  - Floor division `//` is preserved as `PyFloorDiv` in `# @` specs instead of being truncated as a Dafny line comment.
+  - Negative string slices lower cleanly via `SlicePrefix`/`SliceSuffix`/`SliceRange`; `Option[non-str] or default` preserves Python falsy semantics; non-literal `Enum` members (e.g. `auto()`) fail closed.
+  - `Date` / `DateTime` / `TimeDelta` fixes: Unix-epoch `Weekday` & `DATE_MAX` alignment, scaled `Date +/- TimeDelta`, `dt += timedelta`, and checked overflow.
+  - Added preconditions & semantic guards: `PowInt` requires `exp >= 0`, `SplitFirst`/`RsplitFirst`/`Rpartition` require `|sep| > 0`, `isinstance(bool, int)` returns `True`, eager `dict.get` default evaluation, preserved `_ = expr` side/error checks, fail-closed `try...finally`, and `zip(..., strict=True)` equal-length checks.
+  - Pipeline & linter hardening: `--verify-included-files` for legacy `.dfy` companions, multiline `VER002` and parenthesized vacuous-contract detection, BFS reachability for `VER003`, `VER001` coverage in `leesh verify lint --changed`, propagation of unattached directive errors, and package-collision-safe `.dfy.gen` cache paths.
+- **New Verification Capabilities:**
+  - **Trust ledger (`leesh verify trust --write / --check`):** 3-category trust reporting (`auto_axioms`, explicit `# @ assume_pure`, and generated axioms), lockfile enforcement via `verify-trust.lock`, and `--forbid-all-axioms`.
+  - **Spec mutation testing (`leesh verify mutate`):** IR-level mutation testing (`--max-mutants`, `--fail-on-survivor`) to detect weak or under-constrained specs.
+  - **Transitive `--changed` & dead-branch `--analyze-proofs`:** `--changed` walks the reverse workspace Python import graph so edits to imported modules automatically re-verify dependent verified modules; `--analyze-proofs` additionally flags dead branches.
+  - **Differential execution fuzzer (`python -m leesh.verify_diff`):** translates generated Dafny modules via `dafny translate py` and fuzzes them against real Python to catch modeling drift.
+- **`pytest --leesh-verify` Hardening:**
+  - Fixes Dafny-renamed parameter binding (`result_`, `py_*`), `//` floor division, module-consistent `timedelta` units, pre-call mutable argument snapshots, `@x.setter` wrapping, and non-swallowable violation session failure.
+  - Adds `--leesh-verify-assume-pure`, `pytest-xdist` worker stats aggregation, `--leesh-verify-report-skips`, and `--leesh-verify-min-coverage`.
+
 ## 0.27.1
 
 ### Z3 4.12.1 Prelude Portability (`leesh verify`)
