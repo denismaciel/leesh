@@ -471,7 +471,11 @@ impl Emitter {
         }
         if p.uuid {
             sep(self);
-            self.emit_line("  type UUID(==, !new, 0)");
+            if p.uuid_ns_url || p.uuid_ns_dns || p.uuid_ns_oid || p.uuid_ns_x500 {
+                self.emit_line("  type UUID(==, !new, 0)");
+            } else {
+                self.emit_line("  type UUID(==, !new)");
+            }
         }
         if p.bytes {
             sep(self);
@@ -687,7 +691,9 @@ impl Emitter {
             self.emit_line("    }");
             self.emit_line("  }");
             self.emit_blank();
-            self.emit_line("  lemma ContainsStrDropLast(s: string, sub: string)");
+            self.emit_line(
+                "  lemma {:isolate_assertions} ContainsStrDropLast(s: string, sub: string)",
+            );
             self.emit_line(
                 "    requires |sub| > 0 && |s| >= |sub| && s[|s| - |sub|..] != sub && ContainsStr(s, sub)",
             );
@@ -702,7 +708,9 @@ impl Emitter {
             self.emit_line("        assert p[..|sub|] == s[..|sub|];");
             self.emit_line("      } else {");
             self.emit_line("        var t := s[1..];");
+            self.emit_line("        assert |t| >= |sub|;");
             self.emit_line("        assert t[|t| - |sub|..] == s[|s| - |sub|..];");
+            self.emit_line("        assert ContainsStr(t, sub);");
             self.emit_line("        ContainsStrDropLast(t, sub);");
             self.emit_line("        assert t[..|t| - 1] == p[1..];");
             self.emit_line("        assert ContainsStr(p[1..], sub);");
@@ -1054,7 +1062,8 @@ impl Emitter {
         }
         if p.seq_to_set {
             sep(self);
-            self.emit_line("  function SeqToSet<T(==)>(s: seq<T>): set<T>");
+            self.emit_line("  function SeqToSet<T(==, !new)>(s: seq<T>): (r: set<T>)");
+            self.emit_line("    ensures forall x :: x in r <==> x in s");
             self.emit_line("  {");
             self.emit_line("    set x | x in s");
             self.emit_line("  }");

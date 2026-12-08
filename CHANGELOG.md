@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.27.1
+
+### Z3 4.12.1 Prelude Portability (`leesh verify`)
+
+- Emit `type UUID(==, !new, 0)` only when `UUID_NAMESPACE_*` constants are used, keeping `type UUID(==, !new)` everywhere else to avoid Z3 4.12.1 e-matching regressions.
+- Add `{:isolate_assertions}` and explicit slice hints to `ContainsStrDropLast` so it discharges cleanly under Z3 4.12.1 without timeouts.
+- Upgrade `SeqToSet<T(==, !new)>(s: seq<T>): (r: set<T>)` with `ensures forall x :: x in r <==> x in s`.
+
 ## 0.27.0
 
 ### Formal Verification Wave 2 Extensions (`leesh verify` & `leesh.pytest_verify`)
