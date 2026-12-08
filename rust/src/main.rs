@@ -125,6 +125,9 @@ enum VerifyCommand {
         out: Option<PathBuf>,
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: Option<u16>,
+        /// Only generate for files changed in git (optionally relative to BASE ref).
+        #[arg(long, num_args = 0..=1, value_name = "BASE")]
+        changed: Option<Option<String>>,
     },
     /// Generate `.dfy.gen` files and verify them with `dafny verify` (source-mapped diagnostics).
     Check {
@@ -141,12 +144,35 @@ enum VerifyCommand {
         timeout: Option<u64>,
         #[arg(long)]
         forbid_auto_axioms: bool,
+        /// Only verify files changed in git (optionally relative to BASE ref).
+        #[arg(long, num_args = 0..=1, value_name = "BASE")]
+        changed: Option<Option<String>>,
+        /// Automatically install pinned Dafny via `leesh verify setup` if missing.
+        #[arg(long)]
+        auto_setup: bool,
+        /// Disable counterexample extraction on verification failure.
+        #[arg(long)]
+        no_counterexamples: bool,
+        /// Print a per-module trust summary (verified callables, skipped, trusted axioms).
+        #[arg(long)]
+        summary: bool,
     },
     /// Inspect every top-level function and class method independently (READY vs BLOCKED).
     Inspect {
         paths: Vec<PathBuf>,
         #[arg(long)]
         root: Option<PathBuf>,
+    },
+    /// Print a fast per-module trust summary (verified callables, sidecars, trusted axioms) without running Dafny.
+    Summary {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+        /// Only summarize files changed in git (optionally relative to BASE ref).
+        #[arg(long, num_args = 0..=1, value_name = "BASE")]
+        changed: Option<Option<String>>,
     },
     /// Download and install pinned Dafny 4.11.0 into the managed cache (SHA-256 verified).
     Setup {
@@ -460,6 +486,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 root,
                 out,
                 jobs,
+                changed,
             } => verify::run_gen(&verify::VerifyOptions {
                 paths,
                 root,
@@ -468,6 +495,10 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs: jobs.map(usize::from),
                 timeout_seconds: None,
                 forbid_auto_axioms: false,
+                changed,
+                auto_setup: false,
+                counterexamples: None,
+                summary: false,
             }),
             VerifyCommand::Check {
                 paths,
@@ -477,6 +508,10 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs,
                 timeout,
                 forbid_auto_axioms,
+                changed,
+                auto_setup,
+                no_counterexamples,
+                summary,
             } => verify::run_check(&verify::VerifyOptions {
                 paths,
                 root,
@@ -485,10 +520,29 @@ fn execute(command: Command) -> Result<u8, String> {
                 jobs: jobs.map(usize::from),
                 timeout_seconds: timeout,
                 forbid_auto_axioms,
+                changed,
+                auto_setup,
+                counterexamples: if no_counterexamples {
+                    Some(false)
+                } else {
+                    None
+                },
+                summary,
             }),
             VerifyCommand::Inspect { paths, root } => {
                 verify::run_inspect(&verify::InspectOptions { paths, root })
             }
+            VerifyCommand::Summary {
+                paths,
+                root,
+                jobs,
+                changed,
+            } => verify::run_summary(&verify::SummaryOptions {
+                paths,
+                root,
+                jobs: jobs.map(usize::from),
+                changed,
+            }),
             VerifyCommand::Setup { force } => verify::run_setup(force),
         },
     }

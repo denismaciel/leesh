@@ -1,6 +1,6 @@
 [project]
 name = "leesh"
-version = "0.24.0"
+version = "0.25.0"
 description = "Strict architecture linting for Python functional cores and imperative shells"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -57,6 +57,3 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["leesh"]
-
-[tool.ruff.format]
-exclude = ["docs/verify.md"]

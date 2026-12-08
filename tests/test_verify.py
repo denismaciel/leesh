@@ -65,7 +65,13 @@ def test_verify_check_empty_workspace_auto_discovery(project: Project) -> None:
 
 def test_verify_config_section_is_validated_by_check(project: Project) -> None:
     project.manifest(
-        '[verify]\nout_dir = "verify"\njobs = 2\ntimeout_seconds = 15\nforbid_auto_axioms = true\n'
+        "[verify]\n"
+        'out_dir = "verify"\n'
+        "jobs = 2\n"
+        "timeout_seconds = 15\n"
+        "forbid_auto_axioms = true\n"
+        "auto_setup = false\n"
+        "counterexamples = true\n"
     )
     project.write({CORE: "VALUE = 1\n"})
 
@@ -75,6 +81,66 @@ def test_verify_config_section_is_validated_by_check(project: Project) -> None:
     bad = project.run("check")
     assert bad.returncode == 2
     assert "LIT003" in bad.stderr
+
+
+def test_verify_ruff_spaced_pythonic_dsl_sidecar_and_summary(project: Project) -> None:
+    project.write(
+        {
+            CORE: (
+                "# @ verify\n"
+                "# @ ensures result >= 0 and IsBounded(result, limit)\n"
+                "# @ ensures fallback is not None and value < 0 => result >= 0\n"
+                "def clamp_to_limit(value: int, limit: int, fallback: int | None) -> int:\n"
+                "    if limit <= 0:\n"
+                "        return 0\n"
+                "    if value < 0:\n"
+                "        return 0\n"
+                "    return limit if value > limit else value\n"
+            ),
+            "src/example/domains/orders/core.verify.dfy": (
+                "predicate IsBounded(v: int, limit: int) {\n  limit <= 0 ==> v == 0\n}\n"
+            ),
+        }
+    )
+
+    summary = project.run("verify", "summary")
+    assert summary.returncode == 0, summary.stdout + summary.stderr
+    assert "Trust summary:" in summary.stdout
+    assert "1 verified" in summary.stdout
+    assert "+sidecar" in summary.stdout
+
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        return
+
+    checked = project.run("verify", "check", "--dafny", dafny, "--summary")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert "PASS" in checked.stdout
+    assert "Trust summary:" in checked.stdout
+
+
+def test_verify_check_emits_pythonic_counterexample_on_failure(project: Project) -> None:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("dafny not installed in test environment")
+
+    project.write(
+        {
+            CORE: (
+                "# @ verify\n"
+                "# @ requires limit > 0\n"
+                "# @ ensures result => price <= limit\n"
+                "def within_limit(price: int, limit: int) -> bool:\n"
+                "    return price >= 0\n"
+            )
+        }
+    )
+
+    failed = project.run("verify", "check", "--dafny", dafny)
+    assert failed.returncode == 1
+    assert "FAIL" in failed.stderr
+    assert "Counterexample (best-effort):" in failed.stderr
+    assert "price" in failed.stderr and "limit" in failed.stderr
 
 
 def test_verify_check_runs_dafny_when_available(project: Project) -> None:

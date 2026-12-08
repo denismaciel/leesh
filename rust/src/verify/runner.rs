@@ -199,6 +199,25 @@ pub fn resolve_dafny_bin(
     )
 }
 
+/// Resolve the `dafny` executable, optionally running `leesh verify setup` when missing.
+pub fn resolve_dafny_bin_or_setup(
+    explicit: Option<&Path>,
+    config_dafny: Option<&Path>,
+    auto_setup: bool,
+) -> Result<PathBuf, VerifyError> {
+    match resolve_dafny_bin(explicit, config_dafny) {
+        Ok(path) => Ok(path),
+        Err(_err) if auto_setup && explicit.is_none() && config_dafny.is_none() => {
+            eprintln!(
+                "note: dafny not found; installing pinned Dafny {} into managed cache...",
+                setup::DAFNY_VERSION
+            );
+            setup::install_dafny(false).map_err(VerifyError::new)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Rewrite Dafny diagnostic locations (`<stdin>(L,C)` or `<gen_path>(L,C)`) to
 /// `<py_path>:<py_line> [<dfy_gen_path>:<L>,<C>]` when source-mapped, or
 /// `[<dfy_gen_path>:<L>,<C>]` otherwise.
@@ -277,17 +296,21 @@ fn rewrite_diagnostic_line(
     }
 }
 
-/// Run `dafny verify` on the companion `.dfy` (if present) or `.dfy.gen` directly.
-pub fn verify_unit(
+fn invoke_dafny(
     dafny_bin: &Path,
-    unit: GeneratedUnit,
+    unit: &GeneratedUnit,
     timeout_seconds: Option<u64>,
-) -> Result<CheckOutcome, VerifyError> {
-    let (verified_path, output) = if let Some(companion) = unit.companion_path.clone() {
+    extract_counterexample: bool,
+) -> Result<(PathBuf, std::process::Output), VerifyError> {
+    if let Some(companion) = unit.companion_path.clone() {
         let mut cmd = Command::new(dafny_bin);
         cmd.arg("verify");
         if let Some(secs) = timeout_seconds {
             cmd.arg("--verification-time-limit").arg(secs.to_string());
+        }
+        if extract_counterexample {
+            cmd.arg("--extract-counterexample")
+                .arg("--show-snippets:false");
         }
         cmd.arg(&companion);
         let out = cmd.output().map_err(|e| {
@@ -300,7 +323,7 @@ pub fn verify_unit(
             .companion_display_path
             .clone()
             .unwrap_or_else(|| companion.clone());
-        (display_path, out)
+        Ok((display_path, out))
     } else {
         // Dafny 4.11 rejects CLI filenames without a `.dfy` extension, so pipe
         // self-contained `.dfy.gen` files via `--stdin` (while companion `.dfy`
@@ -312,6 +335,10 @@ pub fn verify_unit(
         cmd.arg("verify");
         if let Some(secs) = timeout_seconds {
             cmd.arg("--verification-time-limit").arg(secs.to_string());
+        }
+        if extract_counterexample {
+            cmd.arg("--extract-counterexample")
+                .arg("--show-snippets:false");
         }
         let mut child = cmd
             .arg("--stdin")
@@ -336,18 +363,65 @@ pub fn verify_unit(
         let out = child
             .wait_with_output()
             .map_err(|e| VerifyError::new(format!("failed waiting for dafny: {e}")))?;
-        (unit.gen_path.clone(), out)
-    };
+        Ok((unit.gen_path.clone(), out))
+    }
+}
 
+fn combine_output(output: &std::process::Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw_combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
         (false, false) => format!("{stdout}\n{stderr}"),
         (false, true) => stdout.to_string(),
         (true, false) => stderr.to_string(),
         (true, true) => String::new(),
+    }
+}
+
+/// Run `dafny verify` on the companion `.dfy` (if present) or `.dfy.gen` directly.
+pub fn verify_unit(
+    dafny_bin: &Path,
+    unit: GeneratedUnit,
+    timeout_seconds: Option<u64>,
+) -> Result<CheckOutcome, VerifyError> {
+    verify_unit_with_options(dafny_bin, unit, timeout_seconds, false)
+}
+
+/// Run `dafny verify` on a generated unit, optionally re-running failed verifications
+/// with `--extract-counterexample` to render Pythonic counterexamples.
+pub fn verify_unit_with_options(
+    dafny_bin: &Path,
+    unit: GeneratedUnit,
+    timeout_seconds: Option<u64>,
+    extract_counterexamples: bool,
+) -> Result<CheckOutcome, VerifyError> {
+    let (verified_path, output) = invoke_dafny(dafny_bin, &unit, timeout_seconds, false)?;
+    let raw_combined = combine_output(&output);
+    let passed = output.status.success();
+
+    let is_syntax_or_type_error = raw_combined.contains("parse errors detected")
+        || raw_combined.contains("resolution/type errors detected");
+    let effective_raw = if !passed && extract_counterexamples && !is_syntax_or_type_error {
+        let ce_timeout = Some(timeout_seconds.unwrap_or(15).min(15));
+        match invoke_dafny(dafny_bin, &unit, ce_timeout, true) {
+            Ok((_, ce_out)) => {
+                let ce_raw = combine_output(&ce_out);
+                if ce_raw.contains("Related counterexample:") {
+                    crate::verify::counterexample::format_counterexamples_in_output(
+                        &ce_raw,
+                        &unit.source_map,
+                    )
+                } else {
+                    raw_combined
+                }
+            }
+            Err(_) => raw_combined,
+        }
+    } else {
+        raw_combined
     };
-    let mut combined = rewrite_dafny_diagnostics(&raw_combined, &unit.gen_path, &unit.source_map);
+
+    let mut combined = rewrite_dafny_diagnostics(&effective_raw, &unit.gen_path, &unit.source_map);
     if let (Some(staged), Some(display)) = (&unit.companion_path, &unit.companion_display_path)
         && staged != display
     {
@@ -368,7 +442,7 @@ pub fn verify_unit(
     Ok(CheckOutcome {
         unit,
         verified_path,
-        passed: output.status.success(),
+        passed,
         summary,
         output: combined,
     })

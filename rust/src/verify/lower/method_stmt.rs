@@ -39,11 +39,12 @@ impl Lowerer {
                 .line_of(stmt.range().end().to_usize());
 
             // Emit any leading `#@ assert` between `prev_line` and `stmt_line`.
+            let assert_ctx = self.build_spec_ctx_from_env(env, ret_ty);
             for sp in inline_specs {
                 if sp.kind == InlineSpecKind::Assert && sp.line > prev_line && sp.line < stmt_line {
                     out.push(Stmt::Located(
                         self.loc_at(module, sp.line),
-                        Box::new(Stmt::Assert(sp.text.clone())),
+                        Box::new(Stmt::Assert(desugar_contract(&sp.text, &assert_ctx))),
                     ));
                 }
             }
@@ -698,12 +699,13 @@ impl Lowerer {
         }
 
         // Emit any trailing `#@ assert` inside this block after the last statement.
+        let trailing_ctx = self.build_spec_ctx_from_env(env, ret_ty);
         for sp in inline_specs {
             if sp.kind == InlineSpecKind::Assert && sp.line > prev_line && sp.line <= block_end_line
             {
                 out.push(Stmt::Located(
                     self.loc_at(module, sp.line),
-                    Box::new(Stmt::Assert(sp.text.clone())),
+                    Box::new(Stmt::Assert(desugar_contract(&sp.text, &trailing_ctx))),
                 ));
             }
         }
@@ -1201,6 +1203,7 @@ impl Lowerer {
         let mut user_inv_locs = Vec::new();
         let mut user_decreases = Vec::new();
         let mut user_dec_locs = Vec::new();
+        let loop_spec_ctx = self.build_spec_ctx_from_env(env, ret_ty);
         for sp in inline_specs {
             let in_header = (sp.line > prev_line && sp.line < stmt_line)
                 || (sp.line > stmt_line && sp.line < first_body_line);
@@ -1209,11 +1212,11 @@ impl Lowerer {
             }
             match sp.kind {
                 InlineSpecKind::Invariant => {
-                    user_invariants.push(sp.text.clone());
+                    user_invariants.push(desugar_contract(&sp.text, &loop_spec_ctx));
                     user_inv_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Decreases => {
-                    user_decreases.push(sp.text.clone());
+                    user_decreases.push(desugar_contract(&sp.text, &loop_spec_ctx));
                     user_dec_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Assert => {}
@@ -2230,6 +2233,7 @@ impl Lowerer {
         let mut invariant_locs = Vec::new();
         let mut decreases = Vec::new();
         let mut decreases_locs = Vec::new();
+        let loop_spec_ctx = self.build_spec_ctx_from_env(env, ret_ty);
         for sp in inline_specs {
             let in_header = (sp.line > prev_line && sp.line < stmt_line)
                 || (sp.line > stmt_line && sp.line < first_body_line);
@@ -2238,11 +2242,11 @@ impl Lowerer {
             }
             match sp.kind {
                 InlineSpecKind::Invariant => {
-                    invariants.push(sp.text.clone());
+                    invariants.push(desugar_contract(&sp.text, &loop_spec_ctx));
                     invariant_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Decreases => {
-                    decreases.push(sp.text.clone());
+                    decreases.push(desugar_contract(&sp.text, &loop_spec_ctx));
                     decreases_locs.push(Some(self.loc_at(module, sp.line)));
                 }
                 InlineSpecKind::Assert => {}

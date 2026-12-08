@@ -508,6 +508,13 @@ impl Lowerer {
             raw_ret_ty
         };
 
+        let spec_ctx = self.build_spec_ctx(
+            &param_metas,
+            &ret_ty,
+            (!method_meta.is_classmethod).then_some(&owner_ty),
+        );
+        self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
+
         let dafny_method_name = sanitize_ident(method_py);
 
         // Register early to guard against recursive calls.

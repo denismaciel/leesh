@@ -1,10 +1,10 @@
 # Formal Verification (`leesh verify`) — Experimental
 
-`leesh verify` translates pure, strictly typed Python modules annotated with zero-runtime `#@` specification comments into **Dafny 4.11** and discharges their contracts with Z3.
+`leesh verify` translates pure, strictly typed Python modules annotated with zero-runtime `# @` (or `#@`) specification comments into **Dafny 4.11** and discharges their contracts with Z3.
 
 Because `leesh check` already keeps `core` modules pure, typed, frozen, and acyclic, `leesh verify` operates directly on normal Python source files — no custom dialect, no runtime dependencies, and no changes to executable code.
 
-> **Experimental:** `leesh verify` is opt-in and does not affect `leesh check`. The `#@` specification DSL and supported Python subset may evolve across minor releases.
+> **Experimental:** `leesh verify` is opt-in and does not affect `leesh check`. The specification DSL and supported Python subset may evolve across minor releases.
 
 ## Quick start
 
@@ -22,9 +22,9 @@ leesh verify inspect src/app/domains/orders/core.py
 leesh verify setup
 ```
 
-`setup` downloads the pinned self-contained Dafny `4.11.0` release (bundling both the .NET runtime and Z3 — no separate `.NET` or `z3` install needed), verifies its SHA-256 checksum, and caches it under `~/.cache/leesh/dafny/4.11.0/`. Alternatively, install Dafny via Nix (`pkgs.dafny`), Homebrew (`brew install dafny`), or CI (`dafny-lang/setup-dafny`).
+`setup` downloads the pinned self-contained Dafny `4.11.0` release (bundling both the .NET runtime and Z3 — no separate `.NET` or `z3` install needed), verifies its SHA-256 checksum, and caches it under `~/.cache/leesh/dafny/4.11.0/`. Alternatively, pass `--auto-setup` (or set `[verify].auto_setup = true`), or install Dafny via Nix (`pkgs.dafny`), Homebrew (`brew install dafny`), or CI (`dafny-lang/setup-dafny`).
 
-3. **Annotate pure functions with `#@` specs:**
+3. **Annotate pure functions with Ruff-friendly `# @` specs:**
 
 ```python
 from dataclasses import dataclass
@@ -38,32 +38,37 @@ class CloseRejection(StrEnum):
 @dataclass(frozen=True)
 class Task:
     closed: bool
+    owner: str | None = None
 
 
-#@ verify
-#@ ensures task.closed ==> result.CloseRejection?
-#@ ensures !task.closed ==> result.Task? && result.task.closed
+# @ verify
+# @ ensures task.closed => result.CloseRejection?
+# @ ensures not task.closed => result.Task? and result.task.closed
+# @ ensures not task.closed and task.owner is not None => len(task.owner) >= 0
 def close_task(task: Task) -> Task | CloseRejection:
     if task.closed:
         return CloseRejection.ALREADY_CLOSED
-    return Task(closed=True)
+    return Task(closed=True, owner=task.owner)
 ```
 
 4. **Verify:**
 
 ```bash
-leesh verify check
+leesh verify check            # all #@ / # @ verify modules in workspace
+leesh verify check --changed  # only git-modified modules (and modified .verify.dfy sidecars)
+leesh verify summary          # fast trust summary (verified vs skipped vs trusted axioms)
 ```
 
-With no path arguments, `leesh verify check` auto-discovers every `.py` file under workspace `src/` roots (including `[[packages]]` subpackages) that contains `#@ verify`, emits `.dfy.gen` files into `.leesh-cache/verify/` by default, runs Dafny in parallel, and maps any verification errors back to Python `file:line` locations.
+With no path arguments, `leesh verify check` auto-discovers every `.py` file under workspace `src/` roots (including `[[packages]]` subpackages) that contains `# @ verify` or `#@ verify`, emits `.dfy.gen` files into `.leesh-cache/verify/` by default, runs Dafny in parallel, maps verification errors back to Python `file:line` locations, and prints Pythonic counterexamples on failure.
 
 ## Commands
 
 | Command | Description | Requires Dafny? |
 | --- | --- | --- |
 | `leesh verify inspect [paths...]` | Report per-callable `READY` / `BLOCKED` / `ASSUME_PURE` status, Dafny signatures, constants, properties, and auto-axioms | No |
-| `leesh verify gen [paths...] [--out DIR]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
-| `leesh verify check [paths...] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--dafny PATH]` | Generate `.dfy.gen` and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify summary [paths...] [--changed [BASE]]` | Print per-module trust table: verified callables, skipped callables, sidecar `.verify.dfy`, and exact trusted `{:axiom}` list | No |
+| `leesh verify gen [paths...] [--out DIR] [--changed [BASE]]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
+| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--dafny PATH]` | Generate `.dfy.gen` and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
 | `leesh verify setup [--force]` | Download, SHA-256 verify, and cache pinned self-contained Dafny `4.11.0` | No |
 
 ### Dafny binary resolution order
@@ -75,26 +80,42 @@ With no path arguments, `leesh verify check` auto-discovers every `.py` file und
 3. `[verify].dafny` in `leesh.toml`
 4. `dafny` on `PATH`
 5. Managed cache from `leesh verify setup` (`~/.cache/leesh/dafny/4.11.0/`)
+6. When `--auto-setup` or `[verify].auto_setup = true` is set, automatically runs `leesh verify setup` and uses the cached binary.
 
-## `#@` Specification DSL
+## `# @` Specification DSL
 
-All annotations live in standard Python comments prefixed with `#@`. Multi-line continuations indent 2+ spaces after `#@` (or span balanced `{ ... }` braces for `#@ assert ... by { ... }` and `#@ spec` blocks).
+All annotations live in standard Python comments prefixed with `# @` (Ruff-format-safe) or `#@`. Multi-line continuations indent 2+ spaces after `@` (or span balanced `{ ... }` braces for `assert ... by { ... }` and `spec` blocks).
 
 | Directive | Placement | Purpose |
 | --- | --- | --- |
-| `#@ verify` | Above `def` / `@property` / `@classmethod` or top of body | Marks a callable for verification. If any `#@ verify` exists in a file, only marked callables (and their callees) are lowered; otherwise all top-level functions are lowered. |
-| `#@ requires <expr>` | On a callable | Precondition in Dafny expression syntax. |
-| `#@ ensures <expr>` | On a callable | Postcondition; `result` binds to the return value (`result.0`, `result.1` for tuples). On class methods and `@property`s, `self.` is rewritten to `this.`. |
-| `#@ invariant <expr>` | Above or at top of `for`/`while` body | Loop invariant. |
-| `#@ decreases <expr>` | On a loop or recursive function | Termination measure. |
-| `#@ assert <expr>` | Inside a function/method body | Inline proof assertion (supports `assert P by { Lemma(...); }`). |
-| `#@ assume_pure` | On a helper callable | Models the callable as an uninterpreted pure `{:axiom}` function (useful for leaf regex/hash/external helpers). |
-| `#@ spec <decl>` | Module level | Emits a Dafny ghost helper, predicate, or lemma into the module (`predicate`/`function` automatically receive `ghost`). |
-| `#@ // <text>` | Inside `#@` blocks | Spec comment. |
+| `# @ verify` | Above `def` / `@property` / `@classmethod` or top of body | Marks a callable for verification. If any `verify` marker exists in a file, only marked callables (and their callees) are lowered; otherwise all top-level functions are lowered. |
+| `# @ requires <expr>` | On a callable | Precondition (Pythonic DSL or raw Dafny). |
+| `# @ ensures <expr>` | On a callable | Postcondition; `result` binds to the return value (`result[0]`/`result.0` for tuples). On class methods and `@property`s, `self.` is rewritten to `this.`. |
+| `# @ invariant <expr>` | Above or at top of `for`/`while` body | Loop invariant. |
+| `# @ decreases <expr>` | On a loop or recursive function | Termination measure. |
+| `# @ assert <expr>` | Inside a function/method body | Inline proof assertion (supports `assert P by { Lemma(...); }`). |
+| `# @ assume_pure` | On a helper callable | Models the callable as an uninterpreted pure `{:axiom}` function (useful for leaf regex/hash/external helpers). |
+| `# @ spec <decl>` | Module level | Emits a raw Dafny ghost helper, predicate, or lemma into the module (`predicate`/`function` automatically receive `ghost`). |
+| `# @ // <text>` | Inside spec blocks | Spec comment. |
 
-### Companion `.dfy` proof files
+### Pythonic contract syntax
 
-Most modules verify cleanly from inline `#@` comments alone with zero committed `.dfy` files. When a module needs extensive manual proofs, place a companion `.dfy` file at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_rel_path>.dfy` in default cache mode) that `include`s the generated `<name>.dfy.gen`. `leesh verify check` detects the companion file automatically and verifies it instead of overwriting manual proofs.
+Inside `requires`, `ensures`, `invariant`, `decreases`, and `assert` (before any `by { ... }` proof block), you may write either Pythonic expressions or raw Dafny — both can be mixed freely:
+
+- Boolean & logic: `and`, `or`, `not`, `not in`, `True`, `False`, `=>` (implication), `<=>` (iff), `implies(a, b)`
+- Options with flow-sensitive unwrapping: `x is None`, `x is not None`, and after `x is not None` on the left of `and` / `=>`, bare `x` or `x.field` automatically unwraps to `x.value` / `x.value.field`
+- Collections & numeric casts: `len(xs)` → `|xs|`, `float(n)` / `Decimal(n)` → `((n) as real)`, tuple indexing `result[0]` → `result.0`
+- Quantifiers: `all(x > 0 for x in xs)`, `any(i == k for i in range(n))`
+
+### Sidecar `<stem>.verify.dfy` proof files
+
+Keep inline Python annotations short (just `requires` / `ensures`) and put ghost predicates, helper lemmas, or multi-line proof scripts in a sibling `<stem>.verify.dfy` file next to `<stem>.py` (e.g., `rate_limiting.verify.dfy` beside `rate_limiting.py`). `leesh verify` automatically discovers and merges `<stem>.verify.dfy` directly into the generated module, maps any diagnostics back to `<stem>.verify.dfy:<line>`, and includes the paired `.py` module when `--changed` sees edits to `<stem>.verify.dfy`.
+
+Legacy companion files at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_rel_path>.dfy` in cache mode) that `include "<name>.dfy.gen"` remain supported as well.
+
+### Counterexamples on failure
+
+When verification fails, `leesh verify check` automatically re-runs Dafny with `--extract-counterexample` and prints a concise Pythonic `Counterexample (best-effort):` block showing failing inputs and changed variables at mapped `file:line` steps. Disable with `--no-counterexamples` or `[verify].counterexamples = false`.
 
 ## Supported Python subset & prelude
 
@@ -102,7 +123,8 @@ Most modules verify cleanly from inline `#@` comments alone with zero committed 
 
 - **Types:** `int`, `bool`, `str`, `float` / `Decimal` (modeled as mathematical `real`), `None`, `T | None` (`Option<T>`), `bytes` (`Bytes`), `uuid.UUID` (`UUID`), `datetime.date` (`Date`), `datetime.datetime` (`DateTime`), `datetime.timedelta` (`TimeDelta`, auto-scaled to seconds or microseconds), `datetime.time` (`Time`), `StrEnum` / `Enum` (including methods, `@classmethod`, `.value`), `@dataclass(frozen=True)` (with defaults, methods, `@property`, `@classmethod`, `ClassVar`, `dataclasses.replace`), PEP 695 `type` aliases, tagged unions (`A | B`), `tuple`, `Sequence`, `Collection`, `frozenset`/`set`, `Mapping`/`dict`/`frozendict`.
 - **Control flow & expressions:** `if`/`elif`/`else`, `match`/`case` (enums, `Option<Enum>`, class patterns with guards, OR-patterns with shared bindings, `assert_never`), `isinstance` & `None` narrowing, sub-union return widening, `for` / `while` / `enumerate` / `zip`, `raise` → `Result<T, E>` monadic lowering, list/set/dict comprehensions, `any`/`all`/`sum`/`min`/`max`/`sorted`/`abs`, `dict.setdefault`/`fromkeys`/`|`/`**d`/`.items()`, `(*a, *b)` unpacking, string operations (`Lower`/`Upper`/`Casefold`, `StartsWith`/`EndsWith`/`ContainsStr`, `Strip`/`Rstrip`/`Lstrip`, `SplitFirst`).
-- **Soundness guardrails:** `#@ verify` targets and callables with `#@ ensures`/`#@ requires` are **never** silently downgraded to `{:axiom}` if lowering fails. Opaque/JSON truthiness uses `PyTruthy<T>` rather than `.Some?`. Use `--forbid-auto-axioms` (or `[verify].forbid_auto_axioms = true`) to reject any auto-stubbed leaf helpers in CI.
+- **Built-in arithmetic lemmas:** `PyIntFromRealOfInt`, `PyIntFromRealLeInt`, `RealMulBounds`, `IntMulMono`, and `RealDivMono` are emitted automatically for real-arithmetic modules (Z3 `4.12.1` and `4.16.0` portable; skipped if overridden in user specs).
+- **Soundness guardrails:** `verify` targets and callables with `requires`/`ensures` are **never** silently downgraded to `{:axiom}` if lowering fails. Opaque/JSON truthiness uses `PyTruthy<T>` rather than `.Some?`. Use `--forbid-auto-axioms` (or `[verify].forbid_auto_axioms = true`) to reject any auto-stubbed leaf helpers in CI.
 
 ### Known modeling caveats
 

@@ -220,6 +220,14 @@ pub fn run_setup(force: bool) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Install pinned Dafny if needed and return the resolved managed executable path.
+pub fn install_dafny(force: bool) -> Result<PathBuf, String> {
+    let _ = run_setup(force)?;
+    managed_dafny_path()
+        .filter(|p| p.is_file())
+        .ok_or_else(|| format!("Dafny {DAFNY_VERSION} setup completed but binary was not found"))
+}
+
 fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {

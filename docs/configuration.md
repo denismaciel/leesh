@@ -306,6 +306,8 @@ out_dir = "verify"           # optional; check defaults to .leesh-cache/verify/ 
 jobs = 4                     # parallel Dafny workers for `leesh verify check`
 timeout_seconds = 30         # forwarded to Dafny as --verification-time-limit
 forbid_auto_axioms = false   # fail check if any leaf helper is auto-stubbed as {:axiom}
+auto_setup = false           # automatically run `leesh verify setup` when dafny is not found
+counterexamples = true       # extract Pythonic counterexamples on verification failure
 ```
 
 See [Formal verification guide](verify.md) for full details.

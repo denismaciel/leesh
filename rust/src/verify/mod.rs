@@ -1,5 +1,6 @@
 //! Formal verification subsystem: Python `#@` specs -> IR -> Dafny 4.11 -> `dafny verify`.
 
+pub mod counterexample;
 pub mod emit_dafny;
 pub mod ir;
 pub mod ir_ops;
@@ -7,6 +8,7 @@ pub mod lower;
 pub mod runner;
 pub mod setup;
 pub mod spec;
+pub mod spec_dsl;
 
 use crate::workspace;
 use lower::VerifyError;
@@ -23,6 +25,21 @@ pub struct VerifyOptions {
     pub jobs: Option<usize>,
     pub timeout_seconds: Option<u64>,
     pub forbid_auto_axioms: bool,
+    /// `None` = all targets; `Some(None)` = git working-tree changes vs `HEAD`;
+    /// `Some(Some(base))` = git diff `<base>...HEAD` + working-tree changes.
+    pub changed: Option<Option<String>>,
+    pub auto_setup: bool,
+    /// `None` = follow `[verify].counterexamples` (default `true`); `Some(false)` disables.
+    pub counterexamples: Option<bool>,
+    pub summary: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SummaryOptions {
+    pub paths: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub jobs: Option<usize>,
+    pub changed: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +166,11 @@ fn resolve_out_dir_for_gen(
 }
 
 fn print_transparency_notes(source_rel_path: &str, report: &lower::LowerReport) {
+    if let Some(sidecar) = &report.sidecar_path
+        && let Some(name) = sidecar.file_name().and_then(|n| n.to_str())
+    {
+        eprintln!("note: {source_rel_path}: loaded sidecar proofs from {name}");
+    }
     if !report.has_verify_markers && !report.skipped_class_methods.is_empty() {
         eprintln!(
             "note: {source_rel_path}: skipped {} class method(s) without `#@ verify` ({})",
@@ -168,6 +190,164 @@ fn print_transparency_notes(source_rel_path: &str, report: &lower::LowerReport) 
             report.auto_axioms.join(", ")
         );
     }
+}
+
+fn parse_dafny_counts(summary: &str) -> (usize, usize) {
+    // Parse "Dafny program verifier finished with N verified, M errors"
+    let verified = summary
+        .split(" verified")
+        .next()
+        .and_then(|prefix| prefix.split_whitespace().last())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    let errors = summary
+        .split(" error")
+        .next()
+        .and_then(|prefix| prefix.split_whitespace().last())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    (verified, errors)
+}
+
+fn report_skipped_count(report: &lower::LowerReport) -> usize {
+    if report.has_verify_markers {
+        report.skipped_unmarked_callables.len()
+    } else {
+        report.skipped_class_methods.len()
+    }
+}
+
+fn print_trust_table(reports: &[&lower::LowerReport]) {
+    println!("Trust summary:");
+    let mut total_verified = 0usize;
+    let mut total_skipped = 0usize;
+    let mut total_axioms = 0usize;
+    let mut axiom_modules = 0usize;
+    let mut sidecar_modules = 0usize;
+    for r in reports {
+        let verified = r.verified_callables.len();
+        let skipped = report_skipped_count(r);
+        let axioms = r.auto_axioms.len();
+        total_verified += verified;
+        total_skipped += skipped;
+        total_axioms += axioms;
+        if axioms > 0 {
+            axiom_modules += 1;
+        }
+        let sidecar = if r.sidecar_path.is_some() {
+            sidecar_modules += 1;
+            " +sidecar"
+        } else {
+            ""
+        };
+        let axiom_str = if r.auto_axioms.is_empty() {
+            "0 axioms".to_string()
+        } else {
+            format!("{axioms} axiom(s): {}", r.auto_axioms.join(", "))
+        };
+        println!(
+            "  {}: {verified} verified, {skipped} skipped, {axiom_str}{sidecar}",
+            r.ir.source_rel_path
+        );
+    }
+    println!(
+        "Total: {} module(s) ({sidecar_modules} with sidecar) | {total_verified} verified callable(s), {total_skipped} skipped, {total_axioms} trusted axiom(s) across {axiom_modules} module(s)",
+        reports.len()
+    );
+}
+
+fn run_git_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to run `git {}`: {e}", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn collect_git_changed_py_files(
+    root: &Path,
+    base: Option<&str>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let git_root_lines = run_git_lines(root, &["rev-parse", "--show-toplevel"])?;
+    let git_root = PathBuf::from(
+        git_root_lines
+            .first()
+            .ok_or_else(|| "cannot determine git repository root for --changed".to_owned())?,
+    );
+    let mut raw_paths: BTreeSet<String> = BTreeSet::new();
+    if let Some(base_ref) = base {
+        let range = format!("{base_ref}...HEAD");
+        for p in run_git_lines(
+            &git_root,
+            &["diff", "--name-only", "--diff-filter=ACMRTUXB", &range],
+        )? {
+            raw_paths.insert(p);
+        }
+    }
+    for p in run_git_lines(
+        &git_root,
+        &["diff", "--cached", "--name-only", "--diff-filter=ACMRTUXB"],
+    )? {
+        raw_paths.insert(p);
+    }
+    for p in run_git_lines(
+        &git_root,
+        &["diff", "--name-only", "--diff-filter=ACMRTUXB"],
+    )? {
+        raw_paths.insert(p);
+    }
+    for p in run_git_lines(&git_root, &["ls-files", "--others", "--exclude-standard"])? {
+        raw_paths.insert(p);
+    }
+
+    let mut changed_py: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in raw_paths {
+        let abs = git_root.join(&rel);
+        if rel.ends_with(".py") {
+            if abs.is_file() {
+                changed_py.insert(abs.canonicalize().unwrap_or(abs));
+            }
+        } else if let Some(stem_rel) = rel.strip_suffix(".verify.dfy") {
+            let paired_py = git_root.join(format!("{stem_rel}.py"));
+            if paired_py.is_file() {
+                changed_py.insert(paired_py.canonicalize().unwrap_or(paired_py));
+            }
+        }
+    }
+    Ok(changed_py)
+}
+
+fn apply_changed_filter(
+    py_files: Vec<PathBuf>,
+    resolved_root: &Path,
+    changed: &Option<Option<String>>,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(base_opt) = changed else {
+        return Ok(py_files);
+    };
+    let changed_set = collect_git_changed_py_files(resolved_root, base_opt.as_deref())?;
+    Ok(py_files
+        .into_iter()
+        .filter(|p| {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            changed_set.contains(&canon)
+        })
+        .collect())
 }
 
 fn lower_and_emit_unit(
@@ -215,8 +395,13 @@ pub fn run_gen(opts: &VerifyOptions) -> Result<u8, String> {
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
     let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
     if py_files.is_empty() {
-        println!("No files with #@ verify annotations found.");
+        if opts.changed.is_some() {
+            println!("No changed files with #@ verify annotations found.");
+        } else {
+            println!("No files with #@ verify annotations found.");
+        }
         return Ok(0);
     }
 
@@ -261,14 +446,24 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
     let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
     if py_files.is_empty() {
-        println!("No files with #@ verify annotations found.");
+        if opts.changed.is_some() {
+            println!("No changed files with #@ verify annotations found.");
+        } else {
+            println!("No files with #@ verify annotations found.");
+        }
         return Ok(0);
     }
 
     let config_dafny = resolve_config_dafny(&resolved_root, verify_cfg.dafny.as_deref());
-    let dafny_bin = runner::resolve_dafny_bin(opts.dafny.as_deref(), config_dafny.as_deref())
-        .map_err(|e| e.message)?;
+    let auto_setup = opts.auto_setup || verify_cfg.auto_setup.unwrap_or(false);
+    let dafny_bin = runner::resolve_dafny_bin_or_setup(
+        opts.dafny.as_deref(),
+        config_dafny.as_deref(),
+        auto_setup,
+    )
+    .map_err(|e| e.message)?;
 
     let src_roots = discover_src_roots(&resolved_root);
     let (out_dir, fallback_companion_root) = resolve_out_dir_for_check(
@@ -284,6 +479,10 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
     let timeout_seconds = opts.timeout_seconds.or(verify_cfg.timeout_seconds);
     let forbid_auto_axioms =
         opts.forbid_auto_axioms || verify_cfg.forbid_auto_axioms.unwrap_or(false);
+    let extract_counterexamples = opts
+        .counterexamples
+        .or(verify_cfg.counterexamples)
+        .unwrap_or(true);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs)
@@ -302,19 +501,34 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
                         &out_dir,
                         fallback_companion_root.as_deref(),
                     )?;
-                    let outcome = runner::verify_unit(&dafny_bin, unit, timeout_seconds)?;
+                    let outcome = runner::verify_unit_with_options(
+                        &dafny_bin,
+                        unit,
+                        timeout_seconds,
+                        extract_counterexamples,
+                    )?;
                     Ok((outcome, report))
                 })
                 .collect()
         });
 
     let mut all_passed = true;
+    let mut passed_modules = 0usize;
+    let mut total_verified_obligations = 0usize;
+    let mut total_errors = 0usize;
+    let mut collected_reports: Vec<lower::LowerReport> = Vec::with_capacity(results.len());
+
     for res in results {
         let (outcome, report) = res.map_err(|e| e.message)?;
         print_transparency_notes(&report.ir.source_rel_path, &report);
 
+        let (v_cnt, e_cnt) = parse_dafny_counts(&outcome.summary);
+        total_verified_obligations += v_cnt;
+        total_errors += e_cnt;
+
         let axiom_violation = forbid_auto_axioms && !report.auto_axioms.is_empty();
         if outcome.passed && !axiom_violation {
+            passed_modules += 1;
             let suffix = if outcome.summary.is_empty() {
                 String::new()
             } else {
@@ -356,9 +570,81 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
                 }
             }
         }
+        collected_reports.push(report);
+    }
+
+    let report_refs: Vec<&lower::LowerReport> = collected_reports.iter().collect();
+    if opts.summary {
+        println!();
+        print_trust_table(&report_refs);
+    } else {
+        let verified_callables: usize = collected_reports
+            .iter()
+            .map(|r| r.verified_callables.len())
+            .sum();
+        let skipped_callables: usize = collected_reports.iter().map(report_skipped_count).sum();
+        let axiom_count: usize = collected_reports.iter().map(|r| r.auto_axioms.len()).sum();
+        println!(
+            "Summary: {passed_modules}/{} module(s) passed ({total_verified_obligations} verified, {total_errors} errors) | {verified_callables} verified callable(s), {skipped_callables} skipped, {axiom_count} trusted axiom(s)",
+            collected_reports.len()
+        );
     }
 
     Ok(u8::from(!all_passed))
+}
+
+/// Print a fast per-module trust summary (verified callables, skipped callables, sidecars,
+/// and trusted `{:axiom}` stubs) without invoking Dafny.
+pub fn run_summary(opts: &SummaryOptions) -> Result<u8, String> {
+    let resolved_root =
+        resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
+    let verify_cfg = workspace::load_verify_config(&resolved_root)?;
+    let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+    if py_files.is_empty() {
+        if opts.changed.is_some() {
+            println!("No changed files with #@ verify annotations found.");
+        } else {
+            println!("No files with #@ verify annotations found.");
+        }
+        return Ok(0);
+    }
+
+    let src_roots = discover_src_roots(&resolved_root);
+    let jobs = opts
+        .jobs
+        .or(verify_cfg.jobs)
+        .unwrap_or_else(default_verify_jobs)
+        .max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|e| format!("failed to build thread pool: {e}"))?;
+
+    let results: Vec<Result<lower::LowerReport, VerifyError>> = pool.install(|| {
+        py_files
+            .par_iter()
+            .map(|py_path| {
+                let (rel_module_no_ext, source_rel_path) =
+                    compute_module_paths(py_path, &resolved_root, &src_roots);
+                lower::lower_file_with_report(
+                    py_path,
+                    &rel_module_no_ext,
+                    &source_rel_path,
+                    src_roots.clone(),
+                    Some(&resolved_root),
+                )
+            })
+            .collect()
+    });
+
+    let mut reports = Vec::with_capacity(results.len());
+    for res in results {
+        reports.push(res.map_err(|e| e.message)?);
+    }
+    let refs: Vec<&lower::LowerReport> = reports.iter().collect();
+    print_trust_table(&refs);
+    Ok(0)
 }
 
 /// Inspect every top-level function and class method in target files independently,
@@ -3409,6 +3695,7 @@ module AlphaExtra {
             jobs: Some(2),
             timeout_seconds: Some(30),
             forbid_auto_axioms: false,
+            ..Default::default()
         };
         assert_eq!(run_check(&opts).unwrap(), 0);
         assert!(dir.join(".leesh-cache/verify/pkg/alpha.dfy.gen").is_file());
@@ -3474,6 +3761,129 @@ def normalize(s: str) -> str:
             })
             .unwrap(),
             1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failing_verification_emits_pythonic_counterexample() {
+        let Ok(dafny_bin) = runner::resolve_dafny_bin(None, None) else {
+            return;
+        };
+        let dir = write_temp_pkg(
+            "leesh_ce_e2e",
+            &[(
+                "src/pkg/bad.py",
+                r#"
+# @ verify
+# @ requires limit > 0
+# @ ensures result => price <= limit
+def within_limit(price: int, limit: int) -> bool:
+    return price >= 0
+"#,
+            )],
+        );
+        let src_roots = discover_src_roots(&dir);
+        let out_dir = dir.join(".leesh-cache/verify");
+        let (unit, _report) = lower_and_emit_unit(
+            &dir.join("src/pkg/bad.py"),
+            &dir,
+            &src_roots,
+            &out_dir,
+            None,
+        )
+        .unwrap();
+        let outcome = runner::verify_unit_with_options(&dafny_bin, unit, Some(20), true).unwrap();
+        assert!(!outcome.passed, "buggy function must fail verification");
+        assert!(
+            outcome.output.contains("Counterexample (best-effort):"),
+            "expected formatted counterexample in output:\n{}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("price") && outcome.output.contains("limit"),
+            "expected counterexample bindings for price/limit:\n{}",
+            outcome.output
+        );
+        assert!(
+            !outcome
+                .output
+                .contains("WARNING: the following counterexample"),
+            "raw Dafny warning noise should be stripped:\n{}",
+            outcome.output
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_filter_maps_sidecar_verify_dfy_and_summary_runs() {
+        let dir = write_temp_pkg(
+            "leesh_changed_sidecar",
+            &[
+                (
+                    "src/pkg/alpha.py",
+                    r#"
+# @ verify
+# @ ensures result == x + 1
+def inc(x: int) -> int:
+    return x + 1
+"#,
+                ),
+                (
+                    "src/pkg/beta.py",
+                    r#"
+# @ verify
+# @ ensures IsNonNeg(result)
+def clamp(x: int) -> int:
+    return x if x >= 0 else 0
+"#,
+                ),
+                (
+                    "src/pkg/beta.verify.dfy",
+                    "predicate IsNonNeg(n: int) { n >= 0 }\n",
+                ),
+            ],
+        );
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // Clean tree -> zero changed targets
+        let all = collect_verify_targets(&[], &dir).unwrap();
+        assert_eq!(all.len(), 2);
+        let none_changed = apply_changed_filter(all.clone(), &dir, &Some(None)).unwrap();
+        assert!(none_changed.is_empty());
+
+        // Modify ONLY beta.verify.dfy -> beta.py must be selected!
+        std::fs::write(
+            dir.join("src/pkg/beta.verify.dfy"),
+            "predicate IsNonNeg(n: int) { n >= 0 }\n// edited\n",
+        )
+        .unwrap();
+        let changed = apply_changed_filter(all, &dir, &Some(None)).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].ends_with("src/pkg/beta.py"));
+
+        // `run_summary` should succeed both for full workspace and `--changed`.
+        assert_eq!(
+            run_summary(&SummaryOptions {
+                root: Some(dir.clone()),
+                changed: Some(None),
+                ..Default::default()
+            })
+            .unwrap(),
+            0
         );
 
         let _ = std::fs::remove_dir_all(&dir);

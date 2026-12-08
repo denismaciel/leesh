@@ -63,7 +63,8 @@ leesh classify src            # show each file's layer and matching glob
 leesh explain LIT101          # print a rule's documentation
 leesh rules                   # list all rules
 leesh verify inspect src      # check formal-verification readiness (experimental)
-leesh verify check            # formally verify #@ specs with Dafny (experimental)
+leesh verify summary          # show verified callables, sidecars, and trusted axioms
+leesh verify check            # formally verify # @ / #@ specs with Dafny (experimental)
 ```
 
 ## How it works
@@ -116,15 +117,16 @@ Describe your current layout before moving files: define a custom layout or cust
 
 ## Formal verification (experimental)
 
-Because `leesh check` enforces pure, typed, frozen `core` modules, `leesh verify` can translate annotated `core` functions directly into Dafny 4.11 and prove `#@ requires` / `#@ ensures` / `#@ invariant` contracts with Z3 — with zero runtime overhead and zero edits to executable Python.
+Because `leesh check` enforces pure, typed, frozen `core` modules, `leesh verify` translates annotated `core` functions directly into Dafny 4.11 and proves Pythonic `# @ requires` / `# @ ensures` / `# @ invariant` contracts with Z3 — with zero runtime overhead, sibling `.verify.dfy` proof sidecars, and Pythonic counterexamples on failure.
 
 ```bash
-leesh verify setup            # download & verify pinned Dafny 4.11.0 (optional; or use Nix/Homebrew)
+leesh verify setup            # download & verify pinned Dafny 4.11.0 (or pass --auto-setup)
 leesh verify inspect src/app/orders/core.py
-leesh verify check            # auto-discovers files with #@ verify and checks them in parallel
+leesh verify summary          # fast trust table: verified callables, sidecars, trusted axioms
+leesh verify check --changed  # verify git-modified # @ verify modules in parallel
 ```
 
-See [Formal verification guide](docs/verify.md) for the `#@` specification DSL, supported Python subset, and CI setup.
+See [Formal verification guide](docs/verify.md) for the Pythonic `# @` specification DSL, `.verify.dfy` sidecars, counterexamples, and CI setup.
 
 ## Reference
 

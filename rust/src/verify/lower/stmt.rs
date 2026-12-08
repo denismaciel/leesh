@@ -4,6 +4,33 @@ use super::*;
 
 pub(super) type LoweredMatchPattern = (Option<Expr>, LocalEnv, Vec<(String, Expr)>);
 
+fn filter_branch_asserts(
+    inline_asserts: &[(usize, String)],
+    branch_start: usize,
+    branch_end: usize,
+    outer_end: usize,
+    include_rest: bool,
+) -> Vec<(usize, String)> {
+    inline_asserts
+        .iter()
+        .filter(|(line, _)| {
+            (*line > branch_start && *line <= branch_end) || (include_rest && *line > outer_end)
+        })
+        .cloned()
+        .collect()
+}
+
+fn filter_after_asserts(
+    inline_asserts: &[(usize, String)],
+    outer_end: usize,
+) -> Vec<(usize, String)> {
+    inline_asserts
+        .iter()
+        .filter(|(line, _)| *line > outer_end)
+        .cloned()
+        .collect()
+}
+
 impl Lowerer {
     /// Lower a pure dict-filter/diff loop (`res = {}; for k, v in src.items(): ... if cond: res[k] = val; return res`)
     /// directly into a Dafny `map k | k in src && ... :: ...` comprehension.
@@ -165,10 +192,19 @@ impl Lowerer {
             .lower_stmt_core(module, first, rest, env, ret_ty, inline_asserts, stmt_line)
             .map_err(|e| self.enrich_err(module, e))?;
 
+        let assert_ctx = if leading_asserts.is_empty() {
+            None
+        } else {
+            Some(self.build_spec_ctx_from_env(env, ret_ty))
+        };
         let mut wrapped = inner;
         for (aline, a) in leading_asserts.into_iter().rev() {
+            let desugared = match &assert_ctx {
+                Some(ctx) => desugar_contract(&a, ctx),
+                None => a,
+            };
             wrapped = Expr::Assert {
-                expr: a,
+                expr: desugared,
                 body: Box::new(wrapped),
                 loc: Some(self.loc_at(module, aline)),
             };
@@ -303,18 +339,36 @@ impl Lowerer {
                     expr: Box::new(arg_e),
                 };
                 let py::ExceptHandler::ExceptHandler(handler) = &try_stmt.handlers[0];
+                let handler_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(handler.range().start().to_usize());
+                let try_end_line = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(try_stmt.range().end().to_usize());
                 let handler_stmts: Vec<&py::Stmt> = handler.body.iter().collect();
-                let mut combined_handler = handler_stmts.clone();
-                if !branch_definitely_returns(&handler_stmts) {
+                let handler_returns = branch_definitely_returns(&handler_stmts);
+                let mut combined_handler = handler_stmts;
+                if !handler_returns {
                     combined_handler.extend_from_slice(rest);
                 }
+                let handler_asserts = filter_branch_asserts(
+                    inline_asserts,
+                    handler_line,
+                    try_end_line,
+                    try_end_line,
+                    !handler_returns,
+                );
                 let fallback_expr = self.lower_stmts(
                     module,
                     &combined_handler,
                     env,
                     ret_ty,
-                    inline_asserts,
-                    stmt_line,
+                    &handler_asserts,
+                    handler_line,
                 )?;
                 if fallback_expr == Expr::NoneLit
                     && *ret_ty == Type::Option(Box::new(Type::Enum(enum_name.clone())))
@@ -567,9 +621,15 @@ impl Lowerer {
                 stmt_line,
             ),
             py::Stmt::FunctionDef(nested) => {
+                let nested_end = self
+                    .loader
+                    .get(module)
+                    .line_index
+                    .line_of(nested.range().end().to_usize());
                 let mut next_env = env.clone();
                 self.lift_nested_fn(module, nested, &mut next_env, stmt_line)?;
-                self.lower_stmts(module, rest, &next_env, ret_ty, inline_asserts, stmt_line)
+                let after_asserts = filter_after_asserts(inline_asserts, nested_end);
+                self.lower_stmts(module, rest, &next_env, ret_ty, &after_asserts, nested_end)
             }
             py::Stmt::Assign(assign) => {
                 if assign.targets.len() != 1 {
@@ -895,6 +955,12 @@ impl Lowerer {
         let mut else_env = env.with_narrowed(&neg_some);
         self.apply_negative_isinstance_narrowing(module, &if_stmt.test, env, &mut else_env)?;
 
+        let if_end_line = self
+            .loader
+            .get(module)
+            .line_index
+            .line_of(if_stmt.range().end().to_usize());
+
         // Linear-size lowering for straight-line `if cond: acc.append(val)` in pure functions
         // (avoids exponential branch duplication of `rest` across sequential appends).
         if if_stmt.elif_else_clauses.is_empty()
@@ -919,8 +985,9 @@ impl Lowerer {
                 new_var.clone(),
                 Type::Seq(elem_ty),
             );
+            let after_asserts = filter_after_asserts(inline_asserts, if_end_line);
             let body =
-                self.lower_stmts(module, rest, &next_env, ret_ty, inline_asserts, stmt_line)?;
+                self.lower_stmts(module, rest, &next_env, ret_ty, &after_asserts, if_end_line)?;
             return Ok(Expr::Let {
                 var: new_var,
                 val: Box::new(Expr::If {
@@ -936,8 +1003,27 @@ impl Lowerer {
             });
         }
 
+        let then_end_line = if_stmt
+            .elif_else_clauses
+            .first()
+            .map(|c| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(c.range().start().to_usize())
+                    .saturating_sub(1)
+            })
+            .unwrap_or(if_end_line);
+
         let then_stmts: Vec<&py::Stmt> = if_stmt.body.iter().collect();
         let then_returns = branch_definitely_returns(&then_stmts);
+        let then_asserts = filter_branch_asserts(
+            inline_asserts,
+            stmt_line,
+            then_end_line,
+            if_end_line,
+            !then_returns,
+        );
 
         let then_br = if then_returns {
             self.lower_stmts(
@@ -945,7 +1031,7 @@ impl Lowerer {
                 &then_stmts,
                 &then_env,
                 ret_ty,
-                inline_asserts,
+                &then_asserts,
                 stmt_line,
             )?
         } else {
@@ -956,7 +1042,7 @@ impl Lowerer {
                 &combined,
                 &then_env,
                 ret_ty,
-                inline_asserts,
+                &then_asserts,
                 stmt_line,
             )?
         };
@@ -968,7 +1054,7 @@ impl Lowerer {
             &else_env,
             ret_ty,
             inline_asserts,
-            stmt_line,
+            if_end_line,
         )?;
 
         Ok(Expr::If {
@@ -987,17 +1073,36 @@ impl Lowerer {
         env: &LocalEnv,
         ret_ty: &Type,
         inline_asserts: &[(usize, String)],
-        prev_line: usize,
+        if_end_line: usize,
     ) -> Result<Expr, VerifyError> {
         let Some((first, tail)) = clauses.split_first() else {
-            return self.lower_stmts(module, rest, env, ret_ty, inline_asserts, prev_line);
+            let after_asserts = filter_after_asserts(inline_asserts, if_end_line);
+            return self.lower_stmts(module, rest, env, ret_ty, &after_asserts, if_end_line);
         };
         let clause_line = self
             .loader
             .get(module)
             .line_index
             .line_of(first.range().start().to_usize());
+        let clause_end_line = tail
+            .first()
+            .map(|c| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(c.range().start().to_usize())
+                    .saturating_sub(1)
+            })
+            .unwrap_or(if_end_line);
         let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
+        let clause_returns = branch_definitely_returns(&body_stmts);
+        let clause_asserts = filter_branch_asserts(
+            inline_asserts,
+            clause_line,
+            clause_end_line,
+            if_end_line,
+            !clause_returns,
+        );
 
         if let Some(test) = &first.test {
             let cond_expr = self.lower_as_bool(module, test, env)?;
@@ -1008,13 +1113,13 @@ impl Lowerer {
             let mut next_env = env.with_narrowed(&neg_some);
             self.apply_negative_isinstance_narrowing(module, test, env, &mut next_env)?;
 
-            let then_br = if branch_definitely_returns(&body_stmts) {
+            let then_br = if clause_returns {
                 self.lower_stmts(
                     module,
                     &body_stmts,
                     &then_env,
                     ret_ty,
-                    inline_asserts,
+                    &clause_asserts,
                     clause_line,
                 )?
             } else {
@@ -1025,7 +1130,7 @@ impl Lowerer {
                     &combined,
                     &then_env,
                     ret_ty,
-                    inline_asserts,
+                    &clause_asserts,
                     clause_line,
                 )?
             };
@@ -1036,26 +1141,26 @@ impl Lowerer {
                 &next_env,
                 ret_ty,
                 inline_asserts,
-                clause_line,
+                if_end_line,
             )?;
             Ok(Expr::If {
                 cond: Box::new(cond_expr),
                 then_br: Box::new(then_br),
                 else_br: Box::new(else_br),
             })
-        } else if branch_definitely_returns(&body_stmts) {
+        } else if clause_returns {
             self.lower_stmts(
                 module,
                 &body_stmts,
                 env,
                 ret_ty,
-                inline_asserts,
+                &clause_asserts,
                 clause_line,
             )
         } else {
             let mut combined = body_stmts;
             combined.extend_from_slice(rest);
-            self.lower_stmts(module, &combined, env, ret_ty, inline_asserts, clause_line)
+            self.lower_stmts(module, &combined, env, ret_ty, &clause_asserts, clause_line)
         }
     }
 
@@ -1076,29 +1181,54 @@ impl Lowerer {
     ) -> Result<Expr, VerifyError> {
         let (subj_expr, subj_ty) = self.lower_expr(module, &match_stmt.subject, env, None)?;
         let subj_path = expr_path(&match_stmt.subject);
+        let match_end_line = self
+            .loader
+            .get(module)
+            .line_index
+            .line_of(match_stmt.range().end().to_usize());
+        let _ = stmt_line;
 
         // Clean Dafny `match` when matching an Enum with unguarded enum member patterns.
         if let Type::Enum(ref enum_name) = subj_ty
             && self.can_lower_as_enum_match(module, enum_name, &match_stmt.cases)?
         {
             let mut arms = Vec::new();
-            for case in &match_stmt.cases {
+            for (cidx, case) in match_stmt.cases.iter().enumerate() {
                 let case_line = self
                     .loader
                     .get(module)
                     .line_index
                     .line_of(case.range().start().to_usize());
+                let case_end_line = match_stmt
+                    .cases
+                    .get(cidx + 1)
+                    .map(|c| {
+                        self.loader
+                            .get(module)
+                            .line_index
+                            .line_of(c.range().start().to_usize())
+                            .saturating_sub(1)
+                    })
+                    .unwrap_or(match_end_line);
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
                 if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
                     continue;
                 }
                 let pats = self.lower_enum_match_patterns(enum_name, &case.pattern)?;
-                let body = if branch_definitely_returns(&body_stmts) {
-                    self.lower_stmts(module, &body_stmts, env, ret_ty, inline_asserts, case_line)?
+                let case_returns = branch_definitely_returns(&body_stmts);
+                let case_asserts = filter_branch_asserts(
+                    inline_asserts,
+                    case_line,
+                    case_end_line,
+                    match_end_line,
+                    !case_returns,
+                );
+                let body = if case_returns {
+                    self.lower_stmts(module, &body_stmts, env, ret_ty, &case_asserts, case_line)?
                 } else {
                     let mut combined = body_stmts;
                     combined.extend_from_slice(rest);
-                    self.lower_stmts(module, &combined, env, ret_ty, inline_asserts, case_line)?
+                    self.lower_stmts(module, &combined, env, ret_ty, &case_asserts, case_line)?
                 };
                 for pat in pats {
                     arms.push((pat, body.clone()));
@@ -1116,12 +1246,23 @@ impl Lowerer {
             && self.can_lower_as_option_enum_match(module, enum_name, &match_stmt.cases)?
         {
             let mut arms = Vec::new();
-            for case in &match_stmt.cases {
+            for (cidx, case) in match_stmt.cases.iter().enumerate() {
                 let case_line = self
                     .loader
                     .get(module)
                     .line_index
                     .line_of(case.range().start().to_usize());
+                let case_end_line = match_stmt
+                    .cases
+                    .get(cidx + 1)
+                    .map(|c| {
+                        self.loader
+                            .get(module)
+                            .line_index
+                            .line_of(c.range().start().to_usize())
+                            .saturating_sub(1)
+                    })
+                    .unwrap_or(match_end_line);
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
                 if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
                     continue;
@@ -1138,13 +1279,21 @@ impl Lowerer {
                 } else {
                     env.clone()
                 };
-                let body = if branch_definitely_returns(&body_stmts) {
+                let case_returns = branch_definitely_returns(&body_stmts);
+                let case_asserts = filter_branch_asserts(
+                    inline_asserts,
+                    case_line,
+                    case_end_line,
+                    match_end_line,
+                    !case_returns,
+                );
+                let body = if case_returns {
                     self.lower_stmts(
                         module,
                         &body_stmts,
                         &arm_env,
                         ret_ty,
-                        inline_asserts,
+                        &case_asserts,
                         case_line,
                     )?
                 } else {
@@ -1155,7 +1304,7 @@ impl Lowerer {
                         &combined,
                         &arm_env,
                         ret_ty,
-                        inline_asserts,
+                        &case_asserts,
                         case_line,
                     )?
                 };
@@ -1204,7 +1353,7 @@ impl Lowerer {
             env,
             ret_ty,
             inline_asserts,
-            stmt_line,
+            match_end_line,
             exhaustive_union,
         )?;
 
@@ -1231,17 +1380,28 @@ impl Lowerer {
         env: &LocalEnv,
         ret_ty: &Type,
         inline_asserts: &[(usize, String)],
-        prev_line: usize,
+        match_end_line: usize,
         exhaustive_union: bool,
     ) -> Result<Expr, VerifyError> {
         let Some((first, tail)) = cases.split_first() else {
-            return self.lower_stmts(module, rest, env, ret_ty, inline_asserts, prev_line);
+            let after_asserts = filter_after_asserts(inline_asserts, match_end_line);
+            return self.lower_stmts(module, rest, env, ret_ty, &after_asserts, match_end_line);
         };
         let case_line = self
             .loader
             .get(module)
             .line_index
             .line_of(first.range().start().to_usize());
+        let case_end_line = tail
+            .first()
+            .map(|c| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(c.range().start().to_usize())
+                    .saturating_sub(1)
+            })
+            .unwrap_or(match_end_line);
 
         // Wildcard / capture-only arm
         if is_wildcard_pattern(&first.pattern) && first.guard.is_none() {
@@ -1255,13 +1415,21 @@ impl Lowerer {
                 wrap_let = Some(dafny_n);
             }
             let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
-            let body = if branch_definitely_returns(&body_stmts) {
+            let case_returns = branch_definitely_returns(&body_stmts);
+            let case_asserts = filter_branch_asserts(
+                inline_asserts,
+                case_line,
+                case_end_line,
+                match_end_line,
+                !case_returns,
+            );
+            let body = if case_returns {
                 self.lower_stmts(
                     module,
                     &body_stmts,
                     &branch_env,
                     ret_ty,
-                    inline_asserts,
+                    &case_asserts,
                     case_line,
                 )?
             } else {
@@ -1272,7 +1440,7 @@ impl Lowerer {
                     &combined,
                     &branch_env,
                     ret_ty,
-                    inline_asserts,
+                    &case_asserts,
                     case_line,
                 )?
             };
@@ -1314,6 +1482,16 @@ impl Lowerer {
                 )?;
                 let group = &cases[..group_end];
                 let after_group = &cases[group_end..];
+                let group_end_line = after_group
+                    .first()
+                    .map(|c| {
+                        self.loader
+                            .get(module)
+                            .line_index
+                            .line_of(c.range().start().to_usize())
+                            .saturating_sub(1)
+                    })
+                    .unwrap_or(match_end_line);
                 let inner_expr = self.lower_guarded_group_expr(
                     module,
                     group,
@@ -1321,7 +1499,8 @@ impl Lowerer {
                     &narrowed_env,
                     ret_ty,
                     inline_asserts,
-                    case_line,
+                    group_end_line,
+                    match_end_line,
                 )?;
                 let else_expr = self.lower_match_cases_expr(
                     module,
@@ -1333,7 +1512,7 @@ impl Lowerer {
                     env,
                     ret_ty,
                     inline_asserts,
-                    case_line,
+                    match_end_line,
                     exhaustive_union,
                 )?;
                 return Ok(Expr::If {
@@ -1377,13 +1556,21 @@ impl Lowerer {
         };
 
         let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
-        let mut arm_body = if branch_definitely_returns(&body_stmts) {
+        let case_returns = branch_definitely_returns(&body_stmts);
+        let case_asserts = filter_branch_asserts(
+            inline_asserts,
+            case_line,
+            case_end_line,
+            match_end_line,
+            !case_returns,
+        );
+        let mut arm_body = if case_returns {
             self.lower_stmts(
                 module,
                 &body_stmts,
                 &branch_env,
                 ret_ty,
-                inline_asserts,
+                &case_asserts,
                 case_line,
             )?
         } else {
@@ -1394,7 +1581,7 @@ impl Lowerer {
                 &combined,
                 &branch_env,
                 ret_ty,
-                inline_asserts,
+                &case_asserts,
                 case_line,
             )?
         };
@@ -1423,7 +1610,7 @@ impl Lowerer {
                     env,
                     ret_ty,
                     inline_asserts,
-                    case_line,
+                    match_end_line,
                     exhaustive_union,
                 )?;
                 Ok(Expr::If {
@@ -1444,7 +1631,8 @@ impl Lowerer {
         narrowed_env: &LocalEnv,
         ret_ty: &Type,
         inline_asserts: &[(usize, String)],
-        prev_line: usize,
+        group_end_line: usize,
+        match_end_line: usize,
     ) -> Result<Expr, VerifyError> {
         let (first, tail) = group.split_first().unwrap();
         let case_line = self
@@ -1452,14 +1640,32 @@ impl Lowerer {
             .get(module)
             .line_index
             .line_of(first.range().start().to_usize());
+        let case_end_line = tail
+            .first()
+            .map(|c| {
+                self.loader
+                    .get(module)
+                    .line_index
+                    .line_of(c.range().start().to_usize())
+                    .saturating_sub(1)
+            })
+            .unwrap_or(group_end_line);
         let body_stmts: Vec<&py::Stmt> = first.body.iter().collect();
-        let then_br = if branch_definitely_returns(&body_stmts) {
+        let case_returns = branch_definitely_returns(&body_stmts);
+        let case_asserts = filter_branch_asserts(
+            inline_asserts,
+            case_line,
+            case_end_line,
+            match_end_line,
+            !case_returns,
+        );
+        let then_br = if case_returns {
             self.lower_stmts(
                 module,
                 &body_stmts,
                 narrowed_env,
                 ret_ty,
-                inline_asserts,
+                &case_asserts,
                 case_line,
             )?
         } else {
@@ -1470,7 +1676,7 @@ impl Lowerer {
                 &combined,
                 narrowed_env,
                 ret_ty,
-                inline_asserts,
+                &case_asserts,
                 case_line,
             )?
         };
@@ -1484,7 +1690,8 @@ impl Lowerer {
                 narrowed_env,
                 ret_ty,
                 inline_asserts,
-                case_line,
+                group_end_line,
+                match_end_line,
             )?;
             Ok(Expr::If {
                 cond: Box::new(cond),
@@ -1492,7 +1699,6 @@ impl Lowerer {
                 else_br: Box::new(else_br),
             })
         } else {
-            let _ = prev_line;
             Ok(then_br)
         }
     }

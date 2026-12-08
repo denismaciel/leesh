@@ -116,6 +116,8 @@ pub struct VerifyConfig {
     pub jobs: Option<usize>,
     pub timeout_seconds: Option<u64>,
     pub forbid_auto_axioms: Option<bool>,
+    pub auto_setup: Option<bool>,
+    pub counterexamples: Option<bool>,
 }
 pub struct Workspace {
     init_closures: Box<[OnceLock<Box<[usize]>>]>,
@@ -1239,6 +1241,8 @@ fn parse_verify_config(v: &Value) -> Result<VerifyConfig, String> {
             "jobs",
             "timeout_seconds",
             "forbid_auto_axioms",
+            "auto_setup",
+            "counterexamples",
         ],
         "verify",
     )?;
@@ -1259,12 +1263,28 @@ fn parse_verify_config(v: &Value) -> Result<VerifyConfig, String> {
                 .ok_or_else(|| "verify.forbid_auto_axioms must be true or false".to_owned())?,
         ),
     };
+    let auto_setup = match v.get("auto_setup") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            val.as_bool()
+                .ok_or_else(|| "verify.auto_setup must be true or false".to_owned())?,
+        ),
+    };
+    let counterexamples = match v.get("counterexamples") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            val.as_bool()
+                .ok_or_else(|| "verify.counterexamples must be true or false".to_owned())?,
+        ),
+    };
     Ok(VerifyConfig {
         dafny,
         out_dir,
         jobs,
         timeout_seconds,
         forbid_auto_axioms,
+        auto_setup,
+        counterexamples,
     })
 }
 pub fn load_verify_config(root: &Path) -> Result<VerifyConfig, String> {

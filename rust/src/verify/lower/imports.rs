@@ -53,7 +53,7 @@ impl ModuleLoader {
         }
     }
 
-    fn compute_display_path(&self, path: &Path) -> String {
+    pub(super) fn compute_display_path(&self, path: &Path) -> String {
         if let Some(ref root) = self.workspace_root {
             if let Ok(rel) = path.strip_prefix(root) {
                 return rel

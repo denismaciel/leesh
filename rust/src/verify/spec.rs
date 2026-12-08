@@ -103,11 +103,13 @@ impl LineIndex {
     }
 }
 
-fn parse_directive_head(after_at: &str) -> Option<(DirectiveKind, &str)> {
-    // Only treat as a new directive when there are 0 or 1 spaces after `#@`.
-    // 2+ spaces indicates an indented continuation (e.g., `ensures` inside `#@ spec`).
+fn parse_directive_head(after_at: &str, can_continue_prev: bool) -> Option<(DirectiveKind, &str)> {
+    // Only treat as a new directive when there are 0 or 1 spaces after `#@` / `# @`
+    // if we could continue a previous directive (2+ spaces indicates an indented
+    // continuation, e.g., `ensures` inside `#@ spec`). When not continuing a prior
+    // directive, allow extra spaces before `verify` / other keywords cleanly.
     let leading_spaces = after_at.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 1 {
+    if leading_spaces > 1 && can_continue_prev {
         return None;
     }
     let rest = &after_at[leading_spaces..];
@@ -134,7 +136,7 @@ fn parse_directive_head(after_at: &str) -> Option<(DirectiveKind, &str)> {
     Some((kind, tail.trim_start_matches(' ')))
 }
 
-fn brace_delta(text: &str) -> i32 {
+pub(crate) fn brace_delta(text: &str) -> i32 {
     let mut delta = 0i32;
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -166,7 +168,7 @@ fn brace_delta(text: &str) -> i32 {
     delta
 }
 
-/// Extract raw `#@` directives from Python source text.
+/// Extract raw `#@` (or Ruff-formatted `# @`) directives from Python source text.
 pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
     let mut directives: Vec<RawDirective> = Vec::new();
     let mut open_braces = 0i32;
@@ -174,14 +176,17 @@ pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim_start();
-        if !trimmed.starts_with("#@") {
+        let (after_at, is_spaced_prefix) = if let Some(rest) = trimmed.strip_prefix("#@") {
+            (rest, false)
+        } else if let Some(rest) = trimmed.strip_prefix("# @") {
+            (rest, true)
+        } else {
             continue;
-        }
+        };
         let indent = raw_line.len() - trimmed.len();
-        let after_at = &trimmed[2..];
 
         // While inside an open `{ ... }` block of a `#@ assert` or `#@ spec` directive
-        // at the same indentation, always treat the next contiguous `#@` line as a
+        // at the same indentation, always treat the next contiguous `#@` / `# @` line as a
         // continuation (even if it starts with `assert` / `invariant` / `}` after 1 space).
         let force_brace_cont = open_braces > 0
             && directives.last().is_some_and(|prev| {
@@ -190,13 +195,21 @@ pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
                     && matches!(prev.kind, DirectiveKind::Assert | DirectiveKind::Spec)
             });
 
-        // Allow `#@ // comment` cleanly inside or adjacent to `#@` blocks.
+        // Allow `#@ // comment` / `# @ // comment` cleanly inside or adjacent to directive blocks.
         if !force_brace_cont && after_at.trim_start().starts_with("//") {
             last_comment_line = Some(line_no);
             continue;
         }
 
-        if !force_brace_cont && let Some((kind, tail)) = parse_directive_head(after_at) {
+        let can_continue_prev = directives.last().is_some_and(|prev| {
+            (prev.end_line + 1 == line_no || last_comment_line.is_some_and(|cl| cl + 1 == line_no))
+                && prev.indent == indent
+                && !matches!(prev.kind, DirectiveKind::Verify | DirectiveKind::AssumePure)
+        });
+
+        if !force_brace_cont
+            && let Some((kind, tail)) = parse_directive_head(after_at, can_continue_prev)
+        {
             let text = tail.trim_end().to_string();
             match kind {
                 DirectiveKind::Verify | DirectiveKind::AssumePure => {
@@ -224,12 +237,7 @@ pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
                 kind,
                 text,
             });
-        } else if let Some(prev) = directives.last_mut()
-            && (prev.end_line + 1 == line_no
-                || last_comment_line.is_some_and(|cl| cl + 1 == line_no))
-            && prev.indent == indent
-            && !matches!(prev.kind, DirectiveKind::Verify | DirectiveKind::AssumePure)
-        {
+        } else if can_continue_prev && let Some(prev) = directives.last_mut() {
             let cont = after_at.strip_prefix(' ').unwrap_or(after_at).trim_end();
             if !prev.text.is_empty() {
                 prev.text.push('\n');
@@ -238,6 +246,13 @@ pub fn parse_raw_directives(source: &str) -> Result<Vec<RawDirective>, String> {
             prev.end_line = line_no;
             last_comment_line = None;
             open_braces = (open_braces + brace_delta(cont)).max(0);
+        } else if is_spaced_prefix
+            && !after_at.is_empty()
+            && !after_at.starts_with(char::is_whitespace)
+        {
+            // Ignore commented-out Python decorators like `# @dataclass` or `# @pytest.mark.skip`
+            // that are neither a known directive keyword nor a continuation.
+            continue;
         } else {
             return Err(format!(
                 "line {line_no}: unknown or misplaced `#@` directive: `{trimmed}`"
@@ -556,4 +571,74 @@ pub fn normalize_spec_decl_ghost(spec: &str) -> String {
         out.push_str(line);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ruff_spaced_directives_and_continuations() {
+        let src = r#"
+# @dataclass
+# @pytest.mark.skip
+# @ spec predicate Positive(x: int) {
+# @   x > 0
+# @ }
+
+# @ // header comment
+# @ verify
+# @ requires x > 0
+# @   and y > 0
+# @ ensures result >= x
+def add_pos(x: int, y: int) -> int:
+    # @ assert x > 0 by {
+    # @   assert x >= 1;
+    # @ }
+    return x + y
+
+# @  verify
+def extra_space(z: int) -> int:
+    return z
+
+#@  verify
+def extra_space_unspaced(z: int) -> int:
+    return z
+"#;
+        let parsed = ruff_python_parser::parse_module(src).unwrap();
+        let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+        let line_index = LineIndex::new(src);
+        let specs = extract_file_specs(src, &stmts, &line_index).unwrap();
+
+        assert_eq!(specs.module_specs.len(), 1);
+        assert_eq!(
+            specs.module_specs[0],
+            "predicate Positive(x: int) {\n  x > 0\n}"
+        );
+        assert!(specs.has_any_verify_marker());
+        assert_eq!(specs.fn_specs.len(), 3);
+
+        // Verify add_pos spec attached cleanly
+        let add_fn = specs
+            .fn_specs
+            .values()
+            .find(|s| !s.requires.is_empty())
+            .expect("add_pos spec");
+        assert!(add_fn.verify);
+        assert_eq!(add_fn.requires, vec!["x > 0\n  and y > 0"]);
+        assert_eq!(add_fn.ensures, vec!["result >= x"]);
+
+        assert_eq!(specs.inline_specs.len(), 1);
+        assert_eq!(specs.inline_specs[0].kind, InlineSpecKind::Assert);
+        assert_eq!(
+            specs.inline_specs[0].text,
+            "x > 0 by {\n  assert x >= 1;\n}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_ruff_spaced_directive() {
+        let err = parse_raw_directives("# @ bogus foo\ndef f() -> int: return 1\n").unwrap_err();
+        assert!(err.contains("unknown or misplaced"));
+    }
 }

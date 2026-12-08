@@ -13,9 +13,10 @@ use crate::verify::ir_ops::{
     scan_spec_text_prelude, subst_expr,
 };
 use crate::verify::spec::{
-    FnSpec, InlineSpec, InlineSpecKind, LineIndex, extract_file_specs, is_docstring_stmt,
-    rewrite_self_to_this,
+    FnSpec, InlineSpec, InlineSpecKind, LineIndex, brace_delta, extract_file_specs,
+    is_docstring_stmt, rewrite_self_to_this,
 };
+use crate::verify::spec_dsl::{SpecTypeContext, desugar_contract};
 use ruff_python_ast as py;
 use ruff_text_size::Ranged;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -196,6 +197,8 @@ pub struct LowerReport {
     pub skipped_unmarked_callables: Vec<String>,
     pub skipped_class_methods: Vec<String>,
     pub auto_axioms: Vec<String>,
+    pub verified_callables: Vec<String>,
+    pub sidecar_path: Option<PathBuf>,
 }
 
 struct Lowerer {
@@ -405,28 +408,141 @@ impl Lowerer {
     }
 }
 
-/// Check whether a target Python file contains any `#@ verify` marker.
+fn line_has_verify_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(after_at) = trimmed
+        .strip_prefix("#@")
+        .or_else(|| trimmed.strip_prefix("# @"))
+    else {
+        return false;
+    };
+    after_at.trim() == "verify"
+}
+
+/// Check whether a target Python file contains any `#@ verify` or `# @ verify` marker.
 pub fn file_has_verify_markers(target_path: &Path) -> bool {
     let Ok(source) = std::fs::read_to_string(target_path) else {
         return false;
     };
-    if !source.contains("#@ verify") && !source.contains("#@verify") {
+    if !source.lines().any(line_has_verify_marker) {
         return false;
     }
     let Ok(parsed) = ruff_python_parser::parse_module(&source) else {
-        return source
-            .lines()
-            .any(|l| matches!(l.trim(), "#@ verify" | "#@verify"));
+        return true;
     };
     let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
     let line_index = LineIndex::new(&source);
     extract_file_specs(&source, &stmts, &line_index)
         .map(|s| s.has_any_verify_marker())
-        .unwrap_or_else(|_| {
-            source
-                .lines()
-                .any(|l| matches!(l.trim(), "#@ verify" | "#@verify"))
-        })
+        .unwrap_or_else(|e| !e.contains("not attached to any `def`"))
+}
+
+fn is_top_level_dafny_decl_start(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lemma ",
+        "function ",
+        "predicate ",
+        "ghost ",
+        "twostate ",
+        "least ",
+        "greatest ",
+        "const ",
+        "datatype ",
+        "codatatype ",
+        "type ",
+        "newtype ",
+        "method ",
+        "opaque ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// Split a sibling `<stem>.verify.dfy` file into top-level declaration chunks with exact
+/// 1-based start line numbers so `normalize_spec_decl_ghost` runs on every predicate/function
+/// and Dafny diagnostics map accurately back to `<sidecar>:<line>`.
+fn split_sidecar_decls(source: &str) -> Vec<(usize, String)> {
+    let mut chunks: Vec<(usize, String)> = Vec::new();
+    let mut current_start: Option<usize> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut current_has_decl = false;
+    let mut brace_depth = 0i32;
+
+    let flush = |chunks: &mut Vec<(usize, String)>,
+                 current_start: &mut Option<usize>,
+                 current_lines: &mut Vec<&str>,
+                 current_has_decl: &mut bool| {
+        while current_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            current_lines.pop();
+        }
+        if let Some(start) = current_start.take()
+            && !current_lines.is_empty()
+        {
+            chunks.push((start, current_lines.join("\n")));
+        }
+        current_lines.clear();
+        *current_has_decl = false;
+    };
+
+    for (idx, line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+
+        if current_start.is_none() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            current_start = Some(line_no);
+            current_lines.push(line);
+            if is_top_level_dafny_decl_start(trimmed) {
+                current_has_decl = true;
+            }
+            brace_depth = (brace_depth + brace_delta(line)).max(0);
+            continue;
+        }
+
+        if brace_depth == 0 && trimmed.is_empty() {
+            flush(
+                &mut chunks,
+                &mut current_start,
+                &mut current_lines,
+                &mut current_has_decl,
+            );
+            continue;
+        }
+
+        if brace_depth == 0
+            && current_has_decl
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && is_top_level_dafny_decl_start(trimmed)
+        {
+            flush(
+                &mut chunks,
+                &mut current_start,
+                &mut current_lines,
+                &mut current_has_decl,
+            );
+            current_start = Some(line_no);
+            current_lines.push(line);
+            current_has_decl = true;
+            brace_depth = brace_delta(line).max(0);
+            continue;
+        }
+
+        current_lines.push(line);
+        if is_top_level_dafny_decl_start(trimmed) && brace_depth == 0 {
+            current_has_decl = true;
+        }
+        brace_depth = (brace_depth + brace_delta(line)).max(0);
+    }
+
+    flush(
+        &mut chunks,
+        &mut current_start,
+        &mut current_lines,
+        &mut current_has_decl,
+    );
+    chunks
 }
 
 /// Lower a target Python file into a self-contained `ModuleIr`.
@@ -476,9 +592,10 @@ impl Lowerer {
             seed_methods,
             skipped_unmarked_callables,
             skipped_class_methods,
-            spec_decls,
-            spec_locs,
+            mut spec_decls,
+            mut spec_locs,
             all_inline_specs,
+            target_file_path,
         ) = {
             let pm = self.loader.get(&self.target_module);
             let has_verify = pm.specs.has_any_verify_marker();
@@ -547,8 +664,40 @@ impl Lowerer {
                 pm.specs.module_specs.clone(),
                 spec_locs,
                 inline_texts,
+                pm.path.clone(),
             )
         };
+
+        // Auto-discover optional sibling `<stem>.verify.dfy` sidecar next to `<stem>.py`.
+        let mut sidecar_path: Option<PathBuf> = None;
+        if let Some(stem) = target_file_path.file_stem() {
+            let candidate =
+                target_file_path.with_file_name(format!("{}.verify.dfy", stem.to_string_lossy()));
+            if candidate.is_file() {
+                let sidecar_src = std::fs::read_to_string(&candidate).map_err(|e| {
+                    VerifyError::new(format!(
+                        "failed to read sidecar {}: {e}",
+                        candidate.display()
+                    ))
+                })?;
+                let sidecar_rel = source_rel_path
+                    .strip_suffix(".py")
+                    .map(|prefix| format!("{prefix}.verify.dfy"))
+                    .unwrap_or_else(|| self.loader.compute_display_path(&candidate));
+                for (start_line, chunk) in split_sidecar_decls(&sidecar_src) {
+                    spec_decls.push(chunk);
+                    spec_locs.push(Some(SourceLoc {
+                        path: sidecar_rel.clone(),
+                        line: start_line,
+                    }));
+                }
+                let abs = candidate
+                    .canonicalize()
+                    .or_else(|_| std::path::absolute(&candidate))
+                    .unwrap_or(candidate);
+                sidecar_path = Some(abs);
+            }
+        }
 
         if seed_fns.is_empty() && seed_methods.is_empty() {
             return Err(VerifyError::new(format!(
@@ -592,6 +741,28 @@ impl Lowerer {
         self.register_spec_referenced_symbols(&spec_decls, &all_inline_specs)?;
         self.drain_fn_worklist()?;
 
+        // Collect all lowered non-axiom functions and dataclass/enum methods in this unit.
+        let mut verified_callables: Vec<String> = Vec::new();
+        for f in &self.functions {
+            if !f.assume_pure {
+                verified_callables.push(f.name.clone());
+            }
+        }
+        for dc in &self.dataclasses {
+            for m in &dc.methods {
+                if !m.assume_pure {
+                    verified_callables.push(format!("{}.{}", dc.name, m.name));
+                }
+            }
+        }
+        for e in &self.enums {
+            for m in &e.methods {
+                if !m.assume_pure {
+                    verified_callables.push(format!("{}.{}", e.name, m.name));
+                }
+            }
+        }
+
         // Prepend generated helper functions (sum/filter/find_first/max_by/sort/nested) before user functions.
         let mut all_functions = std::mem::take(&mut self.helper_functions);
         all_functions.extend(self.functions);
@@ -623,6 +794,8 @@ impl Lowerer {
             skipped_unmarked_callables,
             skipped_class_methods,
             auto_axioms,
+            verified_callables,
+            sidecar_path,
         })
     }
 
@@ -1696,11 +1869,103 @@ impl Lowerer {
         Ok(params)
     }
 
+    pub(super) fn record_spec_var_type(
+        &self,
+        ctx: &mut SpecTypeContext,
+        var_name: &str,
+        ty: &Type,
+    ) {
+        match ty {
+            Type::Option(inner) => {
+                ctx.option_paths.insert(var_name.to_string());
+                if let Type::Dataclass(dc_name) = inner.as_ref()
+                    && let Some(meta) = self.dataclass_meta.get(dc_name)
+                {
+                    for f in &meta.fields {
+                        if matches!(f.ty, Type::Option(_)) {
+                            ctx.option_paths
+                                .insert(format!("{var_name}.value.{}", f.name));
+                            if f.py_name != f.name {
+                                ctx.option_paths
+                                    .insert(format!("{var_name}.value.{}", f.py_name));
+                            }
+                        }
+                    }
+                }
+            }
+            Type::Tuple(_) => {
+                ctx.tuple_vars.insert(var_name.to_string());
+            }
+            Type::Dataclass(dc_name) => {
+                if let Some(meta) = self.dataclass_meta.get(dc_name) {
+                    for f in &meta.fields {
+                        if matches!(f.ty, Type::Option(_)) {
+                            ctx.option_paths.insert(format!("{var_name}.{}", f.name));
+                            if f.py_name != f.name {
+                                ctx.option_paths.insert(format!("{var_name}.{}", f.py_name));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn build_spec_ctx(
+        &self,
+        params: &[FnParamMeta],
+        ret_ty: &Type,
+        self_ty: Option<&Type>,
+    ) -> SpecTypeContext {
+        let mut ctx = SpecTypeContext::default();
+        for p in params {
+            self.record_spec_var_type(&mut ctx, &p.name, &p.ty);
+            if p.py_name != p.name {
+                self.record_spec_var_type(&mut ctx, &p.py_name, &p.ty);
+            }
+        }
+        self.record_spec_var_type(&mut ctx, "result", ret_ty);
+        if let Some(ty) = self_ty {
+            self.record_spec_var_type(&mut ctx, "self", ty);
+            self.record_spec_var_type(&mut ctx, "this", ty);
+        }
+        ctx
+    }
+
+    pub(super) fn build_spec_ctx_from_env(&self, env: &LocalEnv, ret_ty: &Type) -> SpecTypeContext {
+        let mut ctx = SpecTypeContext::default();
+        for (py_name, (dafny_name, ty)) in &env.vars {
+            self.record_spec_var_type(&mut ctx, dafny_name, ty);
+            if py_name != dafny_name {
+                self.record_spec_var_type(&mut ctx, py_name, ty);
+            }
+        }
+        self.record_spec_var_type(&mut ctx, "result", ret_ty);
+        if let Some(ref ty) = env.current_self {
+            self.record_spec_var_type(&mut ctx, "self", ty);
+            self.record_spec_var_type(&mut ctx, "this", ty);
+        }
+        ctx
+    }
+
+    pub(super) fn desugar_fn_spec(&self, fn_spec: &mut FnSpec, ctx: &SpecTypeContext) {
+        for r in &mut fn_spec.requires {
+            *r = desugar_contract(r, ctx);
+        }
+        for e in &mut fn_spec.ensures {
+            *e = desugar_contract(e, ctx);
+        }
+        for d in &mut fn_spec.decreases {
+            *d = desugar_contract(d, ctx);
+        }
+    }
+
     fn lower_fn_body(&mut self, meta: &FnMeta) -> Result<FunctionDecl, VerifyError> {
         self.current_fn_name = meta.name.clone();
         self.helper_counter = 0;
 
-        let (func, fn_spec, inline_specs, def_line, fn_end_line) = {
+        let (func, mut fn_spec, inline_specs, def_line, fn_end_line) = {
             let pm = self.loader.get(&meta.module);
             let func = match &pm.stmts[meta.stmt_idx] {
                 py::Stmt::FunctionDef(f) => f.clone(),
@@ -1724,6 +1989,9 @@ impl Lowerer {
                 .collect();
             (func, fn_spec, specs, def_line, fn_end)
         };
+
+        let spec_ctx = self.build_spec_ctx(&meta.params, &meta.ret_ty, None);
+        self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
 
         let fn_loc = Some(self.loc_at(&meta.module, def_line));
         let requires_locs: Vec<Option<SourceLoc>> = fn_spec
@@ -2125,6 +2393,9 @@ impl Lowerer {
         }
         for spec in spec_decls {
             scan_spec_text_prelude(spec, &mut p);
+            if spec.contains("PyIntFromRealOfInt(") || spec.contains("PyIntFromRealLeInt(") {
+                p.py_int_from_real = true;
+            }
         }
         if self.enums.iter().any(|e| e.emit_parse_fn) {
             p.option = true;
@@ -2179,5 +2450,428 @@ impl Lowerer {
         p.opaque_types.sort();
         p.opaque_types.dedup();
         self.prelude = p;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::{emit_dafny, runner};
+
+    fn write_test_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "leesh_verify_lower_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, content) in files {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        dir
+    }
+
+    fn try_find_dafny() -> Option<PathBuf> {
+        let bin = runner::resolve_dafny_bin(None, None).ok()?;
+        let ok = std::process::Command::new(&bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        ok.then_some(bin)
+    }
+
+    fn run_dafny_verify(dafny_bin: &Path, dir: &Path, name: &str, code: &str) {
+        let dfy = dir.join(format!("{name}.dfy"));
+        std::fs::write(&dfy, code).unwrap();
+        let output = std::process::Command::new(dafny_bin)
+            .args(["verify", "--verification-time-limit", "30"])
+            .arg(&dfy)
+            .output()
+            .expect("failed to execute dafny");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "Dafny verification failed for {name}:\n{combined}\n--- Generated Dafny ---\n{code}"
+        );
+    }
+
+    #[test]
+    fn detects_ruff_spaced_and_unspaced_verify_markers() {
+        let dir = write_test_dir(
+            "markers",
+            &[
+                (
+                    "spaced.py",
+                    "# @ verify\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "unspaced.py",
+                    "#@ verify\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "extra_space.py",
+                    "#@  verify\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "ruff_extra.py",
+                    "# @  verify\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "no_space.py",
+                    "# @verify\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "commented_dec.py",
+                    "# @dataclass\ndef f(x: int) -> int:\n    return x\n",
+                ),
+                (
+                    "in_string.py",
+                    "S = '''\n# @ verify\n'''\ndef f(x: int) -> int:\n    return x\n",
+                ),
+            ],
+        );
+
+        assert!(file_has_verify_markers(&dir.join("spaced.py")));
+        assert!(file_has_verify_markers(&dir.join("unspaced.py")));
+        assert!(file_has_verify_markers(&dir.join("extra_space.py")));
+        assert!(file_has_verify_markers(&dir.join("ruff_extra.py")));
+        assert!(file_has_verify_markers(&dir.join("no_space.py")));
+        assert!(!file_has_verify_markers(&dir.join("commented_dec.py")));
+        assert!(!file_has_verify_markers(&dir.join("in_string.py")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn function_if_branch_assert_does_not_duplicate_into_else() {
+        let dir = write_test_dir(
+            "if_assert_scope",
+            &[(
+                "src/branch_asserts.py",
+                r#"
+# @ verify
+# @ ensures result >= 0
+def abs_val(x: int) -> int:
+    if x > 0:
+        # @ assert x > 0
+        return x
+    return -x
+
+# @ verify
+# @ ensures result >= 0
+def non_returning_if_else(x: int) -> int:
+    if x > 0:
+        y = x + 1
+    else:
+        # @ assert x <= 0
+        return 0
+    return y
+
+# @ verify
+# @ ensures result in [-1, 0, 1]
+def sign(x: int) -> int:
+    if x > 0:
+        # @ assert x > 0
+        return 1
+    elif x < 0:
+        # @ assert x < 0
+        return -1
+    else:
+        # @ assert x == 0
+        return 0
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/branch_asserts.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "branch_asserts",
+            "src/branch_asserts.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        // Each branch-scoped assert must appear ONCE in the emitted Dafny, never leaked to sibling branches.
+        assert_eq!(
+            emitted.code.matches("assert x > 0;").count(),
+            2, // once in abs_val, once in sign
+            "unexpected assert x > 0 count:\n{}",
+            emitted.code
+        );
+        assert_eq!(
+            emitted.code.matches("assert x <= 0;").count(),
+            1,
+            "unexpected assert x <= 0 count:\n{}",
+            emitted.code
+        );
+        assert_eq!(
+            emitted.code.matches("assert x < 0;").count(),
+            1,
+            "unexpected assert x < 0 count:\n{}",
+            emitted.code
+        );
+        assert_eq!(
+            emitted.code.matches("assert x == 0;").count(),
+            1,
+            "unexpected assert x == 0 count:\n{}",
+            emitted.code
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "branch_asserts", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_dsl_ruff_comments_and_builtin_arith_prelude_verify_end_to_end() {
+        let dir = write_test_dir(
+            "ergonomics_e2e",
+            &[
+                (
+                    "src/billing.py",
+                    r#"
+from dataclasses import dataclass
+
+MAX_RATE = 100
+
+@dataclass(frozen=True)
+class Window:
+    deadline: int | None
+    limit: int
+
+    # @ verify
+    # @ ensures self.deadline is not None and self.deadline < now => result == True
+    # @ ensures self.deadline is None => not result
+    def is_expired(self, now: int) -> bool:
+        if self.deadline is not None:
+            return self.deadline < now
+        return False
+
+# @ assume_pure
+def external_audit(x: int) -> int:
+    return x
+
+# @ verify
+# @ requires max_conn > 0 and active_conn >= 0
+# @ ensures 0 <= result[0] <= max_conn
+# @ ensures result[1] == True <=> result[0] > 0
+# @ ensures BudgetValid(result[0], max_conn)
+def compute_quota(max_conn: int, active_conn: int) -> tuple[int, bool]:
+    cap = int(float(max_conn) * 0.8)
+    # @ assert 0 <= cap <= max_conn by {
+    # @   RealMulBounds(max_conn as real, 0.8);
+    # @   PyIntFromRealLeInt((max_conn as real) * 0.8, max_conn);
+    # @ }
+    if active_conn >= cap:
+        return (0, False)
+    avail = cap - active_conn
+    return (avail, avail > 0)
+
+# @ verify
+# @ requires x is not None => x >= 0
+# @ ensures implies(x is not None, result >= x)
+# @ ensures x is None => result == 0
+def bump_optional(x: int | None) -> int:
+    if x is None:
+        return 0
+    return x + 1
+
+# @ verify
+# @ requires all(xs[i] >= 0 for i in range(len(xs)))
+# @ ensures result >= 0
+# @ ensures any(v > 0 for v in xs) => result > 0
+def sum_nonneg(xs: list[int]) -> int:
+    total = 0
+    # @ invariant 0 <= i <= len(xs)
+    # @ invariant total >= 0
+    # @ invariant any(xs[k] > 0 for k in range(i)) => total > 0
+    for i in range(len(xs)):
+        total = total + xs[i]
+    return total
+
+# @ verify
+# @ requires a <= b and k > 0 and p > 0.0
+# @ ensures result == True
+def check_prelude_lemmas(a: int, b: int, k: int, p: float) -> bool:
+    # @ assert a * k <= b * k by {
+    # @   IntMulMono(a, b, k);
+    # @ }
+    # @ assert float(a) / p <= float(b) / p by {
+    # @   RealDivMono(a as real, b as real, p);
+    # @ }
+    # @ assert PyIntFromReal(a as real) == a by {
+    # @   PyIntFromRealOfInt(a);
+    # @ }
+    _ = int(p)
+    return True
+"#,
+                ),
+                (
+                    "src/billing.verify.dfy",
+                    r#"// Sidecar helper specs for billing.py
+predicate BudgetValid(q: int, limit: int) {
+  0 <= q <= limit && MAX_RATE == 100
+}
+
+function BonusCap(n: int): int {
+  n + 1
+}
+
+lemma BudgetMonotone(a: int, b: int, limit: int)
+  requires 0 <= a <= b <= limit
+  ensures BudgetValid(b, limit) ==> BudgetValid(a, limit)
+{}
+"#,
+                ),
+            ],
+        );
+
+        let py_path = dir.join("src/billing.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "billing",
+            "src/billing.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+
+        // Check LowerReport fields
+        assert!(report.has_verify_markers);
+        let expected_sidecar = dir.join("src/billing.verify.dfy").canonicalize().unwrap();
+        assert_eq!(report.sidecar_path.as_ref(), Some(&expected_sidecar));
+        assert!(
+            report
+                .verified_callables
+                .contains(&"compute_quota".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"bump_optional".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"sum_nonneg".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"check_prelude_lemmas".to_string())
+        );
+        assert!(
+            report
+                .verified_callables
+                .contains(&"Window.is_expired".to_string())
+        );
+        assert!(
+            !report
+                .verified_callables
+                .contains(&"external_audit".to_string())
+        );
+
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        // Header comment mentions sibling `.verify.dfy`
+        assert!(emitted.code.contains("src/billing.verify.dfy"));
+        // Both sidecar predicate & function got normalized to `ghost`
+        assert!(emitted.code.contains("ghost predicate BudgetValid("));
+        assert!(emitted.code.contains("ghost function BonusCap("));
+        // Constant MAX_RATE referenced ONLY in sidecar was still emitted!
+        assert!(emitted.code.contains("const MAX_RATE: int := 100"));
+        // Built-in prelude lemmas emitted automatically
+        assert!(emitted.code.contains("lemma PyIntFromRealOfInt("));
+        assert!(emitted.code.contains("lemma PyIntFromRealLeInt("));
+        assert!(emitted.code.contains("lemma RealMulBounds("));
+        assert!(emitted.code.contains("lemma IntMulMono("));
+        assert!(emitted.code.contains("lemma RealDivMono("));
+
+        // Exact source map pointing to sidecar line 10 for `lemma BudgetMonotone`
+        let lemma_line_idx = emitted
+            .code
+            .lines()
+            .position(|l| l.contains("lemma BudgetMonotone("))
+            .expect("lemma BudgetMonotone emitted");
+        assert_eq!(
+            emitted.source_map[lemma_line_idx],
+            Some(SourceLoc {
+                path: "src/billing.verify.dfy".to_string(),
+                line: 10,
+            })
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "billing", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prelude_does_not_duplicate_user_defined_arithmetic_lemmas() {
+        let dir = write_test_dir(
+            "custom_lemma_compat",
+            &[(
+                "src/custom.py",
+                r#"
+#@ spec lemma RealMulBounds(d: real, f: real)
+#@   requires d >= 0.0 && 0.0 <= f <= 1.0
+#@   ensures 0.0 <= d * f <= d
+#@ {
+#@   if d == 0.0 || f == 0.0 || f == 1.0 {}
+#@   else {
+#@     assert d * f > 0.0;
+#@     assert d * (1.0 - f) > 0.0;
+#@   }
+#@ }
+
+#@ verify
+#@ requires n >= 0
+#@ ensures 0 <= result <= n
+def scale(n: int) -> int:
+    x = int(float(n) * 0.5)
+    #@ assert 0 <= x <= n by {
+    #@   RealMulBounds(n as real, 0.5);
+    #@   PyIntFromRealLeInt((n as real) * 0.5, n);
+    #@ }
+    return x
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/custom.py");
+        let report = lower_file_with_report(
+            &py_path,
+            "custom",
+            "src/custom.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+        let emitted = emit_dafny::emit_module_with_map(&report.ir);
+
+        assert_eq!(
+            emitted.code.matches("lemma RealMulBounds(").count(),
+            1,
+            "RealMulBounds should not be duplicated when user defines it:\n{}",
+            emitted.code
+        );
+
+        if let Some(dafny_bin) = try_find_dafny() {
+            run_dafny_verify(&dafny_bin, &dir, "custom", &emitted.code);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.25.0
+
+### Formal Verification Ergonomics (`leesh verify`)
+
+Makes `leesh verify` dramatically cleaner to write, read in PR review, and debug for Python developers — while keeping 100% backwards compatibility with existing `#@` raw Dafny specs.
+
+- **Ruff-compatible `# @` directives + Pythonic contract DSL:**
+  - Accepts `# @` alongside `#@`, eliminating `# fmt: off` / `# fmt: on` wrappers under `ruff format`.
+  - Automatically desugars Pythonic contract syntax in `requires`, `ensures`, `invariant`, `decreases`, and `assert` (outside `by { ... }` proof blocks and raw `# @ spec` declarations): `and`/`or`/`not`/`not in`, `True`/`False`, `=>`/`<=>`/`implies(a, b)`, `is None`/`is not None` with flow-sensitive Option unwrapping (`x is not None => x.field > 0`), `len(xs)`, `float(x)`/`Decimal(x)`, tuple indexing (`result[0]` → `result.0`), and `all(... for x in xs)` / `any(... for x in xs)` (including `range(...)`).
+- **Auto-discovered sibling `<stem>.verify.dfy` sidecar proofs:**
+  - Place ghost predicates and multi-line proof lemmas in `<dir>/<stem>.verify.dfy` next to `<dir>/<stem>.py` to keep Python files focused on short inline contracts. Sidecar declarations merge directly into the generated module with full `<stem>.verify.dfy:<line>` source-mapped diagnostics.
+- **Concrete Pythonic counterexamples on verification failure:**
+  - On failed proofs, `leesh verify check` automatically re-runs Dafny with `--extract-counterexample` and renders failing inputs and step diffs in Python syntax (disable via `--no-counterexamples` or `[verify].counterexamples = false`).
+- **Built-in Z3-portable arithmetic prelude lemmas:**
+  - Automatically emits verified `PyIntFromRealOfInt`, `PyIntFromRealLeInt`, `RealMulBounds`, `IntMulMono`, and `RealDivMono` lemmas when needed (skipped if user code defines the same lemma name), verified across both Z3 `4.12.1` and `4.16.0`.
+- **Workflow & review CLI upgrades:**
+  - `--changed [BASE]` on `leesh verify check`, `gen`, and `summary` to target only git-changed `.py` files (and `.py` files whose sibling `.verify.dfy` changed).
+  - `leesh verify summary` (fast, no Dafny required) and `leesh verify check --summary` for a per-module trust breakdown (verified callables, skipped callables, sidecars, and exact trusted `{:axiom}` list), plus a 1-line summary footer on every `check` run.
+  - `--auto-setup` / `[verify].auto_setup = true` to auto-install pinned Dafny `4.11.0` on first run if missing.
+  - Fixed pure-function `if`-branch `#@ assert` scoping so assertions inside `then` no longer duplicate into `else`.
+
 ## 0.24.0
 
 ### Formal Verification (`leesh verify`, Experimental)
