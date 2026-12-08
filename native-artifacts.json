@@ -1,14 +1,14 @@
 {
-  "version": "0.26.0",
-  "rust_tree": "918d2519b777ce69c19c4097a29c8c290d55dbad",
+  "version": "0.27.0",
+  "rust_tree": "9159b93d1b92ebf01cd537aed84c3d1accca610a",
   "workflow_runs": [
-    48015568995
+    48041406570
   ],
   "sha256": {
-    "leesh-rust-x86_64-unknown-linux-musl": "e143ef438440c8f9e85df33756f56dd215cb8e0aef5e6460cff2bdccf3f6e286",
-    "leesh-rust-aarch64-unknown-linux-musl": "5f35ef7c83fc722b8d2c1467beb30d7f3dfe37c528cdbd24c49416e01da24707",
-    "leesh-rust-x86_64-apple-darwin": "bfd5cf744201469b075b92d8d5f77e8b4017e1623bccaca203fffa7f7466cadc",
-    "leesh-rust-aarch64-apple-darwin": "a7b4ece3552e77450e4029a20166d4db109e2e16d26eed1c3d315ce8b4400180",
-    "leesh-rust-x86_64-pc-windows-msvc.exe": "81328af10e6abe94e1cccbc8a812b59498f4158aae98985182057023cc58caf9"
+    "leesh-rust-x86_64-unknown-linux-musl": "b35b2e0bbe8af91de0e4c76292c80ea5d63cb0e8ea509c438597f1c54af13c14",
+    "leesh-rust-aarch64-unknown-linux-musl": "49903b354935f13aa45d1aa33369e537fea2c262ea0d1c09a1e60804e8db23dd",
+    "leesh-rust-x86_64-apple-darwin": "0a72241751898c4370964045c733e6683eab7b19142991eac21b8c2b69dfb26f",
+    "leesh-rust-aarch64-apple-darwin": "3c6b0e0912439eb43b8192a31b57768c45cd5d730ece331e2bcfed1a2eaa02ce",
+    "leesh-rust-x86_64-pc-windows-msvc.exe": "ae6c8791dcef534cb4b2013245db0d30fdbc6f654d62e24df4bd11e0f128a83f"
   }
 }
