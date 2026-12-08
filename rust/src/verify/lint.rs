@@ -2,9 +2,10 @@
 
 use crate::verify::emit_dafny;
 use crate::verify::lower;
-use crate::verify::spec::{DirectiveKind, parse_raw_directives};
+use crate::verify::spec::{DirectiveKind, LineIndex, extract_file_specs, parse_raw_directives};
 use crate::verify::{discover_verify_roots, resolve_input_path, should_skip_dir};
-use std::collections::BTreeSet;
+use ruff_python_ast as py;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,12 +41,28 @@ pub fn lint_workspace_or_targets(
     explicit_paths: &[PathBuf],
     changed_only: bool,
 ) -> Vec<VerifyLintFinding> {
+    lint_workspace_or_targets_with_sidecars(root, py_files, explicit_paths, changed_only, &[])
+}
+
+/// Like [`lint_workspace_or_targets`], plus an optional set of changed `.verify.dfy` sidecars
+/// (used by `--changed` so `VER001`/`VER002`/`VER003` still run on modified/orphan/stale sidecars).
+pub fn lint_workspace_or_targets_with_sidecars(
+    root: &Path,
+    py_files: &[PathBuf],
+    explicit_paths: &[PathBuf],
+    changed_only: bool,
+    changed_sidecars: &[PathBuf],
+) -> Vec<VerifyLintFinding> {
     let mut findings: Vec<VerifyLintFinding> = Vec::new();
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
     // 1. Collect `.verify.dfy` sidecars for VER001.
     let mut ver001_sidecars: BTreeSet<PathBuf> = BTreeSet::new();
     let mut explicit_sidecars: BTreeSet<PathBuf> = BTreeSet::new();
+    let resolved_explicit: Vec<PathBuf> = explicit_paths
+        .iter()
+        .filter_map(|raw| resolve_input_path(raw, &canon_root).ok())
+        .collect();
 
     if explicit_paths.is_empty() && !changed_only {
         for sr in discover_verify_roots(&canon_root) {
@@ -53,18 +70,38 @@ pub fn lint_workspace_or_targets(
                 ver001_sidecars.insert(sc);
             }
         }
-    } else {
-        for raw in explicit_paths {
-            let Ok(canon) = resolve_input_path(raw, &canon_root) else {
-                continue;
-            };
+    } else if !changed_only {
+        for canon in &resolved_explicit {
             if canon.is_dir() {
-                for sc in walk_sidecar_files(&canon) {
+                for sc in walk_sidecar_files(canon) {
                     ver001_sidecars.insert(sc);
                 }
-            } else if canon.is_file() && is_sidecar_file(&canon) {
+            } else if canon.is_file() && is_sidecar_file(canon) {
+                ver001_sidecars.insert(canon.clone());
+                explicit_sidecars.insert(canon.clone());
+            }
+        }
+    } else {
+        // In `--changed` mode, inspect changed `.verify.dfy` sidecars (filtered by `explicit_paths`
+        // if any were provided) as well as any explicit `.verify.dfy` file arguments.
+        for sc in changed_sidecars {
+            let canon = sc.canonicalize().unwrap_or_else(|_| sc.clone());
+            if !canon.is_file() || !is_sidecar_file(&canon) {
+                continue;
+            }
+            let in_scope = resolved_explicit.is_empty()
+                || resolved_explicit
+                    .iter()
+                    .any(|p| canon == *p || (p.is_dir() && canon.starts_with(p)));
+            if in_scope {
                 ver001_sidecars.insert(canon.clone());
                 explicit_sidecars.insert(canon);
+            }
+        }
+        for canon in &resolved_explicit {
+            if canon.is_file() && is_sidecar_file(canon) {
+                ver001_sidecars.insert(canon.clone());
+                explicit_sidecars.insert(canon.clone());
             }
         }
     }
@@ -319,129 +356,181 @@ fn is_escape_allowed(raw_lines: &[&str], line_no: usize) -> bool {
     false
 }
 
-/// Detect word-boundary `assume` followed by whitespace, `{`, `(`, or end-of-line.
-/// Does NOT match `assume_pure`, `assumed_at`, `obj.assume`, etc.
-fn contains_raw_assume(stripped: &str) -> bool {
-    let bytes = stripped.as_bytes();
-    let needle = b"assume";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let prev_ok = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.');
-            let after_idx = i + needle.len();
-            let next_ok = if after_idx >= bytes.len() {
-                true
-            } else {
-                let next = bytes[after_idx];
-                next.is_ascii_whitespace() || next == b'{' || next == b'('
-            };
-            if prev_ok && next_ok {
-                return true;
-            }
-        }
-        i += 1;
+/// Scan comment/string-stripped lines across physical line boundaries for forbidden proof escapes:
+/// - raw `assume` statements
+/// - `{:verify false}` / `{:verify, false}` / `{:\nverify false}` (with arbitrary whitespace/newlines)
+/// - `{:axiom}` / `{:\naxiom}` (with arbitrary whitespace/newlines)
+fn check_stripped_stream_ver002(
+    rel_path: &str,
+    raw_lines: &[&str],
+    line_nos: &[usize],
+    stripped_lines: &[String],
+    check_assume: bool,
+    check_axiom: bool,
+    findings: &mut Vec<VerifyLintFinding>,
+) {
+    if line_nos.is_empty() || stripped_lines.is_empty() {
+        return;
     }
-    false
-}
 
-/// Detect `{:verify false}` or `{:verify, false}` (with flexible internal whitespace).
-fn contains_verify_false_attr(stripped: &str) -> bool {
-    let bytes = stripped.as_bytes();
+    let total_len: usize = stripped_lines.iter().map(|s| s.len() + 1).sum();
+    let mut joined = String::with_capacity(total_len);
+    let mut byte_to_line: Vec<usize> = Vec::with_capacity(total_len);
+    for (&line_no, line) in line_nos.iter().zip(stripped_lines.iter()) {
+        joined.push_str(line);
+        byte_to_line.resize(joined.len(), line_no);
+        joined.push('\n');
+        byte_to_line.push(line_no);
+    }
+
+    let bytes = joined.as_bytes();
+    let len = bytes.len();
+
+    // 1. Word-boundary raw `assume` statements (not `assume_pure`, `assumed_at`, `obj.assume`).
+    if check_assume {
+        let needle = b"assume";
+        let mut i = 0;
+        while i + needle.len() <= len {
+            if &bytes[i..i + needle.len()] == needle {
+                let prev_ok = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.');
+                let after_idx = i + needle.len();
+                let next_ok = if after_idx >= len {
+                    true
+                } else {
+                    let next = bytes[after_idx];
+                    next.is_ascii_whitespace() || next == b'{' || next == b'('
+                };
+                if prev_ok && next_ok {
+                    let line_no = byte_to_line[i];
+                    if !is_escape_allowed(raw_lines, line_no) {
+                        findings.push(VerifyLintFinding {
+                            code: "VER002",
+                            severity: LintSeverity::Error,
+                            path: rel_path.to_string(),
+                            line: line_no,
+                            message: "forbidden proof escape: raw `assume` statement bypasses verification (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
+                        });
+                    }
+                    i = after_idx;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // 2. Multiline `{:verify false}` / `{:verify, false}` and `{:axiom}` attributes.
     let mut i = 0;
-    while i < bytes.len() {
+    while i < len {
         if bytes[i] == b'{' {
             let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if stripped[j..].starts_with(":verify") {
-                j += ":verify".len();
-                let mut sep = false;
-                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b',') {
-                    sep = true;
+            if j < len && bytes[j] == b':' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if sep && stripped[j..].starts_with("false") {
-                    j += "false".len();
-                    let after_ok = j < bytes.len()
-                        && !is_ident_byte(bytes[j])
-                        && stripped[j..].trim_start().starts_with('}');
-                    if after_ok {
-                        return true;
+                if joined[j..].starts_with("verify") {
+                    let after_kw = j + "verify".len();
+                    if after_kw < len && !is_ident_byte(bytes[after_kw]) {
+                        let mut k = after_kw;
+                        let mut sep = false;
+                        while k < len && (bytes[k].is_ascii_whitespace() || bytes[k] == b',') {
+                            sep = true;
+                            k += 1;
+                        }
+                        if sep && joined[k..].starts_with("false") {
+                            let after_false = k + "false".len();
+                            if after_false < len && !is_ident_byte(bytes[after_false]) {
+                                let mut m = after_false;
+                                while m < len && bytes[m].is_ascii_whitespace() {
+                                    m += 1;
+                                }
+                                if m < len && bytes[m] == b'}' {
+                                    let start_line = byte_to_line[i];
+                                    let end_line = byte_to_line[m];
+                                    if !is_escape_allowed(raw_lines, start_line)
+                                        && !is_escape_allowed(raw_lines, end_line)
+                                    {
+                                        findings.push(VerifyLintFinding {
+                                            code: "VER002",
+                                            severity: LintSeverity::Error,
+                                            path: rel_path.to_string(),
+                                            line: start_line,
+                                            message: "forbidden proof escape: `{:verify false}` disables verification (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
+                                        });
+                                    }
+                                    i = m + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else if check_axiom && joined[j..].starts_with("axiom") {
+                    let after_kw = j + "axiom".len();
+                    if after_kw < len
+                        && (bytes[after_kw] == b'}'
+                            || bytes[after_kw] == b','
+                            || bytes[after_kw].is_ascii_whitespace())
+                    {
+                        let end_idx = joined[after_kw..]
+                            .find('}')
+                            .map(|off| after_kw + off)
+                            .unwrap_or(after_kw);
+                        let start_line = byte_to_line[i];
+                        let end_line = byte_to_line[end_idx.min(len - 1)];
+                        if !is_escape_allowed(raw_lines, start_line)
+                            && !is_escape_allowed(raw_lines, end_line)
+                        {
+                            findings.push(VerifyLintFinding {
+                                code: "VER002",
+                                severity: LintSeverity::Error,
+                                path: rel_path.to_string(),
+                                line: start_line,
+                                message: "forbidden proof escape: `{:axiom}` introduces an unverified assumption (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
+                            });
+                        }
+                        i = end_idx + 1;
+                        continue;
                     }
                 }
             }
         }
         i += 1;
     }
-    false
 }
 
-/// Detect `{:axiom}` (with flexible internal whitespace).
-fn contains_axiom_attr(stripped: &str) -> bool {
-    let bytes = stripped.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if stripped[j..].starts_with(":axiom") {
-                j += ":axiom".len();
-                let after = stripped[j..].trim_start();
-                if after.starts_with('}')
-                    || after.starts_with(',')
-                    || (j < bytes.len() && bytes[j].is_ascii_whitespace())
-                {
-                    return true;
+/// Strip outer redundant parentheses and trailing semicolons from a contract expression
+/// without stripping non-enclosing parens like `(false) || (false)`.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim().trim_end_matches(';').trim();
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            break;
+        }
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut wraps_entire = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    wraps_entire = false;
+                    break;
                 }
             }
         }
-        i += 1;
+        if wraps_entire && depth == 0 {
+            s = &s[1..s.len() - 1];
+        } else {
+            break;
+        }
     }
-    false
-}
-
-fn check_stripped_line_ver002(
-    rel_path: &str,
-    raw_lines: &[&str],
-    line_no: usize,
-    stripped: &str,
-    check_assume: bool,
-    check_axiom: bool,
-    findings: &mut Vec<VerifyLintFinding>,
-) {
-    if is_escape_allowed(raw_lines, line_no) {
-        return;
-    }
-    if check_assume && contains_raw_assume(stripped) {
-        findings.push(VerifyLintFinding {
-            code: "VER002",
-            severity: LintSeverity::Error,
-            path: rel_path.to_string(),
-            line: line_no,
-            message: "forbidden proof escape: raw `assume` statement bypasses verification (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
-        });
-    }
-    if contains_verify_false_attr(stripped) {
-        findings.push(VerifyLintFinding {
-            code: "VER002",
-            severity: LintSeverity::Error,
-            path: rel_path.to_string(),
-            line: line_no,
-            message: "forbidden proof escape: `{:verify false}` disables verification (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
-        });
-    }
-    if check_axiom && contains_axiom_attr(stripped) {
-        findings.push(VerifyLintFinding {
-            code: "VER002",
-            severity: LintSeverity::Error,
-            path: rel_path.to_string(),
-            line: line_no,
-            message: "forbidden proof escape: `{:axiom}` introduces an unverified assumption (use `// leesh:allow-proof-escape: <reason>` to justify)".to_string(),
-        });
-    }
+    s
 }
 
 fn check_sidecar_ver002(
@@ -455,10 +544,17 @@ fn check_sidecar_ver002(
     let rel = rel_display(sidecar_path, canon_root);
     let raw_lines: Vec<&str> = source.lines().collect();
     let stripped_lines = strip_dafny_comments_and_strings(&raw_lines);
+    let line_nos: Vec<usize> = (1..=stripped_lines.len()).collect();
 
-    for (idx, stripped) in stripped_lines.iter().enumerate() {
-        check_stripped_line_ver002(&rel, &raw_lines, idx + 1, stripped, true, true, findings);
-    }
+    check_stripped_stream_ver002(
+        &rel,
+        &raw_lines,
+        &line_nos,
+        &stripped_lines,
+        true,
+        true,
+        findings,
+    );
 }
 
 /// Extract the directive payload on a single `#@` / `# @` line.
@@ -479,6 +575,51 @@ fn strip_leading_keyword(after_at: &str) -> &str {
     rest[kw_len..].trim_start()
 }
 
+/// Collect the 1-based start line numbers of all `#@ ensures` clauses attached to
+/// `#@ assume_pure` callables in `source`.
+fn collect_assume_pure_ensures_lines(
+    source: &str,
+    directives: &[crate::verify::spec::RawDirective],
+) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    if let Ok(parsed) = ruff_python_parser::parse_module(source) {
+        let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+        let line_index = LineIndex::new(source);
+        if let Ok(specs) = extract_file_specs(source, &stmts, &line_index) {
+            for fn_spec in specs.fn_specs.values() {
+                if fn_spec.assume_pure {
+                    for &l in &fn_spec.ensures_lines {
+                        lines.insert(l);
+                    }
+                }
+            }
+            return lines;
+        }
+    }
+
+    // Fallback if AST parsing or attachment failed: group contiguous directive blocks.
+    let mut block_start = 0usize;
+    while block_start < directives.len() {
+        let mut block_end = block_start;
+        while block_end + 1 < directives.len()
+            && directives[block_end + 1].start_line <= directives[block_end].end_line + 1
+            && directives[block_end + 1].indent == directives[block_end].indent
+        {
+            block_end += 1;
+        }
+        let block = &directives[block_start..=block_end];
+        if block.iter().any(|d| d.kind == DirectiveKind::AssumePure) {
+            for d in block {
+                if d.kind == DirectiveKind::Ensures {
+                    lines.insert(d.start_line);
+                }
+            }
+        }
+        block_start = block_end + 1;
+    }
+    lines
+}
+
 fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyLintFinding>) {
     let Ok(source) = std::fs::read_to_string(py_path) else {
         return;
@@ -487,6 +628,8 @@ fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyL
     let raw_lines: Vec<&str> = source.lines().collect();
 
     if let Ok(directives) = parse_raw_directives(&source) {
+        let assume_pure_ensures = collect_assume_pure_ensures_lines(&source, &directives);
+
         for d in directives {
             if matches!(d.kind, DirectiveKind::Verify | DirectiveKind::AssumePure) {
                 continue;
@@ -513,28 +656,26 @@ fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyL
 
             let check_assume = matches!(d.kind, DirectiveKind::Spec | DirectiveKind::Assert);
             let check_axiom = true;
-            for (&line_no, stripped) in payload_line_nos.iter().zip(stripped_lines.iter()) {
-                check_stripped_line_ver002(
-                    &rel,
-                    &raw_lines,
-                    line_no,
-                    stripped,
-                    check_assume,
-                    check_axiom,
-                    findings,
-                );
-            }
+            check_stripped_stream_ver002(
+                &rel,
+                &raw_lines,
+                &payload_line_nos,
+                &stripped_lines,
+                check_assume,
+                check_axiom,
+                findings,
+            );
 
-            // Check trivially vacuous `requires false` / `ensures true`.
+            // Check trivially vacuous `requires false` / `ensures true` (including parenthesized
+            // and case-insensitive variants), plus `# @ assume_pure` carrying `ensures false`.
             if matches!(d.kind, DirectiveKind::Requires | DirectiveKind::Ensures) {
                 let joined = stripped_lines.join(" ");
                 let normalized = joined.trim().trim_end_matches(';').trim();
+                let core_lower = strip_outer_parens(normalized).to_ascii_lowercase();
                 let escape_allowed = is_escape_allowed(&raw_lines, d.start_line)
                     || (d.end_line != d.start_line && is_escape_allowed(&raw_lines, d.end_line));
                 if !escape_allowed {
-                    if d.kind == DirectiveKind::Requires
-                        && (normalized == "false" || normalized == "False")
-                    {
+                    if d.kind == DirectiveKind::Requires && core_lower == "false" {
                         findings.push(VerifyLintFinding {
                             code: "VER002",
                             severity: LintSeverity::Error,
@@ -544,9 +685,7 @@ fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyL
                                 "vacuous contract: `# @ requires {normalized}` makes every postcondition trivially true"
                             ),
                         });
-                    } else if d.kind == DirectiveKind::Ensures
-                        && (normalized == "true" || normalized == "True")
-                    {
+                    } else if d.kind == DirectiveKind::Ensures && core_lower == "true" {
                         findings.push(VerifyLintFinding {
                             code: "VER002",
                             severity: LintSeverity::Error,
@@ -554,6 +693,19 @@ fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyL
                             line: d.start_line,
                             message: format!(
                                 "vacuous contract: `# @ ensures {normalized}` asserts nothing"
+                            ),
+                        });
+                    } else if d.kind == DirectiveKind::Ensures
+                        && core_lower == "false"
+                        && assume_pure_ensures.contains(&d.start_line)
+                    {
+                        findings.push(VerifyLintFinding {
+                            code: "VER002",
+                            severity: LintSeverity::Error,
+                            path: rel.clone(),
+                            line: d.start_line,
+                            message: format!(
+                                "unsound contract: `# @ assume_pure` with `# @ ensures {normalized}` introduces an axiom of false"
                             ),
                         });
                     }
@@ -571,20 +723,23 @@ fn check_py_ver002(canon_root: &Path, py_path: &Path, findings: &mut Vec<VerifyL
             } else {
                 trimmed.strip_prefix("# @ ")
             };
-            if let Some(p) = payload {
+            if let Some(p) = payload
+                && p.trim() != "assume_pure"
+            {
                 line_nos.push(idx + 1);
                 payloads.push(p);
             }
         }
         let stripped_lines = strip_dafny_comments_and_strings(&payloads);
-        for (&line_no, stripped) in line_nos.iter().zip(stripped_lines.iter()) {
-            let is_assume_pure_line = stripped.trim() == "assume_pure";
-            if !is_assume_pure_line {
-                check_stripped_line_ver002(
-                    &rel, &raw_lines, line_no, stripped, true, true, findings,
-                );
-            }
-        }
+        check_stripped_stream_ver002(
+            &rel,
+            &raw_lines,
+            &line_nos,
+            &stripped_lines,
+            true,
+            true,
+            findings,
+        );
     }
 }
 
@@ -689,6 +844,67 @@ fn contains_word_ident(text: &str, word: &str) -> bool {
     false
 }
 
+/// Check whether a comment/string-stripped top-level line starts a non-helper root declaration
+/// (`lemma`, `method`, `const`, `datatype`, `codatatype`, `type`, `newtype`, `class`, `trait`).
+fn starts_top_level_root_decl(stripped_line: &str) -> bool {
+    let mut s = stripped_line.trim_start();
+    if s.is_empty() {
+        return false;
+    }
+    loop {
+        s = s.trim_start();
+        if s.starts_with('{')
+            && let Some(end) = s.find('}')
+        {
+            s = &s[end + 1..];
+            continue;
+        }
+        let word_len = s
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let word = &s[..word_len];
+        if matches!(
+            word,
+            "ghost" | "opaque" | "twostate" | "static" | "least" | "greatest"
+        ) && s[word_len..].starts_with(|c: char| c.is_ascii_whitespace() || c == '{')
+        {
+            s = &s[word_len..];
+            continue;
+        }
+        break;
+    }
+    s = s.trim_start();
+    let kw_len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let kw = &s[..kw_len];
+    matches!(
+        kw,
+        "lemma"
+            | "method"
+            | "const"
+            | "datatype"
+            | "codatatype"
+            | "type"
+            | "newtype"
+            | "class"
+            | "trait"
+    ) && s[kw_len..].starts_with(|c: char| c.is_ascii_whitespace() || c == '{')
+}
+
+enum SidecarDeclKind {
+    Helper(String),
+    Root,
+}
+
+struct SidecarDecl {
+    start_line: usize,
+    kind: SidecarDeclKind,
+    text: String,
+}
+
 fn check_sidecar_ver003(
     canon_root: &Path,
     sidecar_path: &Path,
@@ -705,14 +921,35 @@ fn check_sidecar_ver003(
     let sidecar_raw: Vec<&str> = sidecar_src.lines().collect();
     let sidecar_stripped = strip_dafny_comments_and_strings(&sidecar_raw);
 
-    // Find all top-level `[ghost] predicate <Name>` and `[ghost] function <Name>` declarations.
-    let mut decls: Vec<(usize, String)> = Vec::new();
+    // 1. Partition top-level sidecar declarations into ghost helpers (`predicate`/`function`)
+    //    vs root declarations (`lemma`, `method`, `const`, `datatype`, etc.).
+    let mut decls: Vec<SidecarDecl> = Vec::new();
     let mut brace_depth: i32 = 0;
     for (idx, stripped) in sidecar_stripped.iter().enumerate() {
-        if brace_depth == 0
-            && let Some(name) = extract_top_level_helper_name(stripped)
-        {
-            decls.push((idx + 1, name));
+        if brace_depth == 0 {
+            if let Some(name) = extract_top_level_helper_name(stripped) {
+                decls.push(SidecarDecl {
+                    start_line: idx + 1,
+                    kind: SidecarDeclKind::Helper(name),
+                    text: String::new(),
+                });
+            } else if starts_top_level_root_decl(stripped) {
+                decls.push(SidecarDecl {
+                    start_line: idx + 1,
+                    kind: SidecarDeclKind::Root,
+                    text: String::new(),
+                });
+            }
+        }
+        if let Some(cur) = decls.last_mut() {
+            cur.text.push_str(stripped);
+            cur.text.push('\n');
+        } else if !stripped.trim().is_empty() {
+            decls.push(SidecarDecl {
+                start_line: idx + 1,
+                kind: SidecarDeclKind::Root,
+                text: format!("{stripped}\n"),
+            });
         }
         for b in stripped.bytes() {
             if b == b'{' {
@@ -723,25 +960,58 @@ fn check_sidecar_ver003(
         }
     }
 
-    if decls.is_empty() {
+    let helpers: Vec<(usize, usize, &str)> = decls
+        .iter()
+        .enumerate()
+        .filter_map(|(decl_idx, d)| match &d.kind {
+            SidecarDeclKind::Helper(name) => Some((decl_idx, d.start_line, name.as_str())),
+            SidecarDeclKind::Root => None,
+        })
+        .collect();
+
+    if helpers.is_empty() {
         return;
     }
 
-    // Extract stripped directive lines from the paired `.py` file.
+    // 2. Extract stripped directive lines from the paired `.py` file (verified module specs/asserts).
     let py_directive_raw: Vec<&str> = py_src.lines().filter_map(strip_directive_prefix).collect();
     let py_directive_stripped = strip_dafny_comments_and_strings(&py_directive_raw);
 
-    let rel_sidecar = rel_display(sidecar_path, canon_root);
-    for (decl_line, name) in decls {
+    // 3. Build reachability graph: seed from `.py` directives and sidecar root decls (lemmas/etc.),
+    //    then BFS through helper -> helper references so unreachable mutual-recursion cycles are caught!
+    let mut reachable = vec![false; helpers.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    for (h_idx, &(_, _, name)) in helpers.iter().enumerate() {
         let used_in_py = py_directive_stripped
             .iter()
-            .any(|line| contains_word_ident(line, &name));
-        let used_elsewhere_in_sidecar = sidecar_stripped
+            .any(|line| contains_word_ident(line, name));
+        let used_in_root = decls
             .iter()
-            .enumerate()
-            .any(|(idx, line)| idx + 1 != decl_line && contains_word_ident(line, &name));
+            .any(|d| matches!(d.kind, SidecarDeclKind::Root) && contains_word_ident(&d.text, name));
+        if used_in_py || used_in_root {
+            reachable[h_idx] = true;
+            queue.push_back(h_idx);
+        }
+    }
 
-        if !used_in_py && !used_elsewhere_in_sidecar {
+    while let Some(h_idx) = queue.pop_front() {
+        let (decl_idx, _, cur_name) = helpers[h_idx];
+        let body = &decls[decl_idx].text;
+        for (other_idx, &(_, _, other_name)) in helpers.iter().enumerate() {
+            if !reachable[other_idx]
+                && other_name != cur_name
+                && contains_word_ident(body, other_name)
+            {
+                reachable[other_idx] = true;
+                queue.push_back(other_idx);
+            }
+        }
+    }
+
+    let rel_sidecar = rel_display(sidecar_path, canon_root);
+    for (h_idx, &(_, decl_line, name)) in helpers.iter().enumerate() {
+        if !reachable[h_idx] {
             findings.push(VerifyLintFinding {
                 code: "VER003",
                 severity: LintSeverity::Warning,
@@ -1037,6 +1307,232 @@ lemma StandaloneProof(n: int)
             f.line == 13
                 && f.message == "unused ghost helper 'UnusedGhostFn' in sidecar (not referenced by specs or lemmas)"
         }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ver002_catches_multiline_attributes_parenthesized_vacuous_and_assume_pure_ensures_false() {
+        let dir = write_temp_workspace(
+            "ver002_v028",
+            &[
+                (
+                    "src/contracts.py",
+                    r#"
+# @ verify
+# @ requires (false)
+# @ ensures ((True))
+def paren_vacuous(x: int) -> int:
+    return x
+
+# @ verify
+# @ requires (false) || x > 0
+# @ ensures (true) && result >= 0
+def non_vacuous_parens(x: int) -> int:
+    return x
+
+# @ assume_pure
+# @ ensures false
+def bad_axiom_1(x: int) -> int:
+    return x
+
+# @ assume_pure
+# @ ensures False
+def bad_axiom_2(x: int) -> int:
+    return x
+
+# @ assume_pure
+# @ ensures (false)
+def bad_axiom_3(x: int) -> int:
+    return x
+
+# @ spec function {:
+# @   axiom
+# @ } SpecMultilineAxiom(x: int): int
+"#,
+                ),
+                (
+                    "src/contracts.verify.dfy",
+                    r#"function {:
+axiom} MultiAxiom1(x: int): int
+
+lemma {:
+  verify
+  false
+} MultiVerifyFalse(x: int)
+  ensures x == 0
+{}
+
+/* {:
+axiom} in block comment */
+predicate Clean(x: int) { x >= 0 }
+"#,
+                ),
+            ],
+        );
+
+        let py_files = vec![dir.join("src/contracts.py")];
+        let findings = lint_workspace_or_targets(&dir, &py_files, &[], false);
+        let ver002: Vec<&VerifyLintFinding> =
+            findings.iter().filter(|f| f.code == "VER002").collect();
+
+        let py_v2: Vec<&VerifyLintFinding> = ver002
+            .iter()
+            .copied()
+            .filter(|f| f.path == "src/contracts.py")
+            .collect();
+        assert_eq!(py_v2.len(), 6, "unexpected py VER002 findings: {py_v2:?}");
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 3 && f.message.contains("requires (false)"))
+        );
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 4 && f.message.contains("ensures ((True))"))
+        );
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 15 && f.message.contains("assume_pure"))
+        );
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 20 && f.message.contains("assume_pure"))
+        );
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 25 && f.message.contains("assume_pure"))
+        );
+        assert!(
+            py_v2
+                .iter()
+                .any(|f| f.line == 29 && f.message.contains("{:axiom}"))
+        );
+
+        let sc_v2: Vec<&VerifyLintFinding> = ver002
+            .iter()
+            .copied()
+            .filter(|f| f.path == "src/contracts.verify.dfy")
+            .collect();
+        assert_eq!(
+            sc_v2.len(),
+            2,
+            "unexpected sidecar VER002 findings: {sc_v2:?}"
+        );
+        assert!(
+            sc_v2
+                .iter()
+                .any(|f| f.line == 1 && f.message.contains("{:axiom}"))
+        );
+        assert!(
+            sc_v2
+                .iter()
+                .any(|f| f.line == 4 && f.message.contains("{:verify false}"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ver003_catches_mutually_referencing_unreachable_helpers_via_reachability() {
+        let dir = write_temp_workspace(
+            "ver003_graph",
+            &[
+                (
+                    "src/graph.py",
+                    r#"
+# @ verify
+# @ ensures LiveFromPy(result)
+def inc(x: int) -> int:
+    return x + 1
+"#,
+                ),
+                (
+                    "src/graph.verify.dfy",
+                    r#"predicate LiveFromPy(n: int) {
+  LiveTransitive(n)
+}
+
+predicate LiveTransitive(n: int) {
+  n == n
+}
+
+ghost function LiveByLemma(n: int): int {
+  LiveByLemmaSub(n)
+}
+
+ghost function LiveByLemmaSub(n: int): int {
+  n + 1
+}
+
+lemma Proof(n: int)
+  ensures LiveByLemma(n) == n + 1
+{}
+
+predicate MutualA(n: int) {
+  MutualB(n)
+}
+
+predicate MutualB(n: int) {
+  MutualA(n)
+}
+
+ghost function SelfRecDead(n: int): int {
+  if n <= 0 then 0 else SelfRecDead(n - 1)
+}
+"#,
+                ),
+            ],
+        );
+
+        let py_files = vec![dir.join("src/graph.py")];
+        let findings = lint_workspace_or_targets(&dir, &py_files, &[], false);
+        let ver003: Vec<&VerifyLintFinding> =
+            findings.iter().filter(|f| f.code == "VER003").collect();
+
+        assert_eq!(
+            ver003.len(),
+            3,
+            "expected 3 unreachable helpers, got: {ver003:?}"
+        );
+        assert!(ver003.iter().any(|f| f.message.contains("'MutualA'")));
+        assert!(ver003.iter().any(|f| f.message.contains("'MutualB'")));
+        assert!(ver003.iter().any(|f| f.message.contains("'SelfRecDead'")));
+        assert!(!ver003.iter().any(|f| f.message.contains("'Live")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_mode_runs_ver001_on_changed_sidecars() {
+        let dir = write_temp_workspace(
+            "ver001_changed",
+            &[
+                ("src/orphan.verify.dfy", "predicate P(x: int) { x > 0 }\n"),
+                ("src/stale.py", "def f(x: int) -> int:\n    return x\n"),
+                ("src/stale.verify.dfy", "predicate Q(x: int) { x > 0 }\n"),
+            ],
+        );
+
+        let changed_sidecars = vec![
+            dir.join("src/orphan.verify.dfy"),
+            dir.join("src/stale.verify.dfy"),
+        ];
+        let findings =
+            lint_workspace_or_targets_with_sidecars(&dir, &[], &[], true, &changed_sidecars);
+        let ver001: Vec<&VerifyLintFinding> =
+            findings.iter().filter(|f| f.code == "VER001").collect();
+        assert_eq!(
+            ver001.len(),
+            2,
+            "expected 2 VER001 findings in --changed mode, got: {ver001:?}"
+        );
+        assert!(ver001.iter().any(|f| f.path == "src/orphan.verify.dfy"));
+        assert!(ver001.iter().any(|f| f.path == "src/stale.verify.dfy"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -54,7 +54,29 @@ pub fn write_generated_dfy_with_companion_root(
     dfy_content: &str,
     source_map: Vec<Option<SourceLoc>>,
 ) -> Result<GeneratedUnit, VerifyError> {
-    let gen_path = out_dir.join(format!("{rel_module_no_ext}.dfy.gen"));
+    write_generated_dfy_with_cache_key(
+        out_dir,
+        fallback_companion_root,
+        rel_module_no_ext,
+        rel_module_no_ext,
+        source_path,
+        dfy_content,
+        source_map,
+    )
+}
+
+/// Write `<out>/<cache_rel_no_ext>.dfy.gen` (package-collision-safe key) and detect an optional
+/// persistent `.dfy` companion in `out_dir` or `fallback_companion_root`.
+pub fn write_generated_dfy_with_cache_key(
+    out_dir: &Path,
+    fallback_companion_root: Option<&Path>,
+    rel_module_no_ext: &str,
+    cache_rel_no_ext: &str,
+    source_path: &Path,
+    dfy_content: &str,
+    source_map: Vec<Option<SourceLoc>>,
+) -> Result<GeneratedUnit, VerifyError> {
+    let gen_path = out_dir.join(format!("{cache_rel_no_ext}.dfy.gen"));
     if let Some(parent) = gen_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             VerifyError::new(format!(
@@ -66,12 +88,12 @@ pub fn write_generated_dfy_with_companion_root(
     std::fs::write(&gen_path, dfy_content)
         .map_err(|e| VerifyError::new(format!("failed to write {}: {e}", gen_path.display())))?;
 
-    let local_companion = out_dir.join(format!("{rel_module_no_ext}.dfy"));
+    let local_companion = out_dir.join(format!("{cache_rel_no_ext}.dfy"));
     let (companion_path, companion_display_path) =
         if let Some(fallback_root) = fallback_companion_root {
-            let fallback_companion = fallback_root.join(format!("{rel_module_no_ext}.dfy"));
+            let fallback_companion = fallback_root.join(format!("{cache_rel_no_ext}.dfy"));
             if fallback_companion.is_file() {
-                // Stage a copy next to `<out_dir>/<rel>.dfy.gen` so `include "<name>.dfy.gen"`
+                // Stage a copy next to `<out_dir>/<cache_rel>.dfy.gen` so `include "<name>.dfy.gen"`
                 // resolves against the freshly generated cache file without polluting `<root>/verify/`.
                 std::fs::copy(&fallback_companion, &local_companion).map_err(|e| {
                     VerifyError::new(format!(
@@ -303,6 +325,43 @@ pub struct RunDafnyOptions {
     pub analyze_proofs: bool,
 }
 
+/// Run `dafny verify --stdin` directly on in-memory Dafny source code.
+pub fn run_dafny_stdin(
+    dafny_bin: &Path,
+    dfy_source: &str,
+    timeout_seconds: Option<u64>,
+    extra_args: &[&str],
+) -> Result<std::process::Output, VerifyError> {
+    let mut cmd = Command::new(dafny_bin);
+    cmd.arg("verify");
+    if let Some(secs) = timeout_seconds {
+        cmd.arg("--verification-time-limit").arg(secs.to_string());
+    }
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            VerifyError::new(format!(
+                "failed to run `{}`: {e} (run 'leesh verify setup', pass --dafny <path>, or set LEESH_DAFNY / DAFNY_BIN)",
+                dafny_bin.display()
+            ))
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(dfy_source.as_bytes()).map_err(|e| {
+            VerifyError::new(format!("failed to stream source to dafny stdin: {e}"))
+        })?;
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| VerifyError::new(format!("failed waiting for dafny: {e}")))
+}
+
 fn invoke_dafny(
     dafny_bin: &Path,
     unit: &GeneratedUnit,
@@ -313,6 +372,8 @@ fn invoke_dafny(
     if let Some(companion) = unit.companion_path.clone() {
         let mut cmd = Command::new(dafny_bin);
         cmd.arg("verify");
+        // Ensure included `.dfy.gen` function/method bodies are verified alongside the companion!
+        cmd.arg("--verify-included-files");
         if let Some(secs) = timeout_seconds {
             cmd.arg("--verification-time-limit").arg(secs.to_string());
         }
@@ -599,6 +660,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("leesh verify setup"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn companion_dfy_verifies_included_dfy_gen_bodies_end_to_end() {
+        let Ok(dafny_bin) = resolve_dafny_bin(None, None) else {
+            return;
+        };
+        if Command::new(&dafny_bin).arg("--version").output().is_err() {
+            return;
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("leesh-companion-included-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let broken_gen = r#"module BrokenIncluded {
+  function Bad(): (r: int)
+    ensures r == 1
+  {
+    0
+  }
+}
+"#;
+        let companion_src = r#"include "broken.dfy.gen"
+
+module CompanionProofs {
+  import opened BrokenIncluded
+
+  lemma Trivial()
+    ensures true
+  {}
+}
+"#;
+        std::fs::write(tmp.join("broken.dfy"), companion_src).unwrap();
+        let unit = write_generated_dfy(
+            &tmp,
+            "broken",
+            &tmp.join("broken.py"),
+            broken_gen,
+            vec![None; 8],
+        )
+        .unwrap();
+        assert!(unit.companion_path.is_some());
+
+        let outcome = verify_unit(&dafny_bin, unit, Some(15)).unwrap();
+        assert!(
+            !outcome.passed,
+            "expected companion verification to FAIL on broken included `.dfy.gen` body, but got PASS:\n{}",
+            outcome.output
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

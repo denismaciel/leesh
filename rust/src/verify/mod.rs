@@ -6,15 +6,21 @@ pub mod ir;
 pub mod ir_ops;
 pub mod lint;
 pub mod lower;
+pub mod mutate;
 pub mod runner;
 pub mod setup;
 pub mod spec;
 pub mod spec_dsl;
+pub mod trust;
+
+pub use mutate::{MutateOptions, run_mutate};
+pub use trust::{DEFAULT_TRUST_LOCKFILE, TrustMode, TrustOptions, run_trust};
 
 use crate::workspace;
 use lower::VerifyError;
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use ruff_python_ast as py;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +32,7 @@ pub struct VerifyOptions {
     pub jobs: Option<usize>,
     pub timeout_seconds: Option<u64>,
     pub forbid_auto_axioms: bool,
+    pub forbid_all_axioms: bool,
     /// `None` = all targets; `Some(None)` = git working-tree changes vs `HEAD`;
     /// `Some(Some(base))` = git diff `<base>...HEAD` + working-tree changes.
     pub changed: Option<Option<String>>,
@@ -50,12 +57,25 @@ pub struct StubOptions {
     pub root: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SummaryOptions {
     pub paths: Vec<PathBuf>,
     pub root: Option<PathBuf>,
     pub jobs: Option<usize>,
     pub changed: Option<Option<String>>,
+    pub format: String,
+}
+
+impl Default for SummaryOptions {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            root: None,
+            jobs: None,
+            changed: None,
+            format: "text".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -86,14 +106,14 @@ const SKIP_DIRS: &[&str] = &[
     "verify",
 ];
 
-fn default_verify_jobs() -> usize {
+pub(crate) fn default_verify_jobs() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(4)
 }
 
-fn resolve_config_dafny(root: &Path, config_dafny: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_config_dafny(root: &Path, config_dafny: Option<&Path>) -> Option<PathBuf> {
     config_dafny.map(|p| {
         if p.is_relative() && p.components().count() > 1 {
             root.join(p)
@@ -233,21 +253,59 @@ fn report_skipped_count(report: &lower::LowerReport) -> usize {
     }
 }
 
-fn print_trust_table(reports: &[&lower::LowerReport]) {
+fn format_trust_categories(info: &trust::ModuleTrustInfo) -> String {
+    if info.total_axioms() == 0 {
+        return "0 axioms".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !info.auto_axioms.is_empty() {
+        parts.push(format!(
+            "{} auto-axiom(s): {}",
+            info.auto_axioms.len(),
+            info.auto_axioms.join(", ")
+        ));
+    }
+    if !info.assume_pure.is_empty() {
+        let items: Vec<String> = info
+            .assume_pure
+            .iter()
+            .map(|e| format!("{} ({} ensures)", e.name, e.ensures.len()))
+            .collect();
+        parts.push(format!(
+            "{} assume_pure: {}",
+            info.assume_pure.len(),
+            items.join(", ")
+        ));
+    }
+    if !info.generated_axioms.is_empty() {
+        parts.push(format!(
+            "{} generated axiom(s): {}",
+            info.generated_axioms.len(),
+            info.generated_axioms.join(", ")
+        ));
+    }
+    parts.join("; ")
+}
+
+fn print_trust_table(reports: &[(&lower::LowerReport, String)], root: Option<&Path>) {
     println!("Trust summary:");
     let mut total_verified = 0usize;
     let mut total_skipped = 0usize;
-    let mut total_axioms = 0usize;
+    let mut total_auto = 0usize;
+    let mut total_assume_pure = 0usize;
+    let mut total_generated = 0usize;
     let mut axiom_modules = 0usize;
     let mut sidecar_modules = 0usize;
-    for r in reports {
+    for (r, rel_mod) in reports {
+        let info = trust::extract_module_trust(r, rel_mod, root);
         let verified = r.verified_callables.len();
         let skipped = report_skipped_count(r);
-        let axioms = r.auto_axioms.len();
         total_verified += verified;
         total_skipped += skipped;
-        total_axioms += axioms;
-        if axioms > 0 {
+        total_auto += info.auto_axioms.len();
+        total_assume_pure += info.assume_pure.len();
+        total_generated += info.generated_axioms.len();
+        if info.total_axioms() > 0 {
             axiom_modules += 1;
         }
         let sidecar = if r.sidecar_path.is_some() {
@@ -256,20 +314,105 @@ fn print_trust_table(reports: &[&lower::LowerReport]) {
         } else {
             ""
         };
-        let axiom_str = if r.auto_axioms.is_empty() {
-            "0 axioms".to_string()
-        } else {
-            format!("{axioms} axiom(s): {}", r.auto_axioms.join(", "))
-        };
+        let axiom_str = format_trust_categories(&info);
         println!(
             "  {}: {verified} verified, {skipped} skipped, {axiom_str}{sidecar}",
             r.ir.source_rel_path
         );
     }
+    let total_all_axioms = total_auto + total_assume_pure + total_generated;
     println!(
-        "Total: {} module(s) ({sidecar_modules} with sidecar) | {total_verified} verified callable(s), {total_skipped} skipped, {total_axioms} trusted axiom(s) across {axiom_modules} module(s)",
+        "Total: {} module(s) ({sidecar_modules} with sidecar) | {total_verified} verified callable(s), {total_skipped} skipped | {total_auto} auto-axiom(s), {total_assume_pure} assume_pure, {total_generated} generated axiom(s) ({total_all_axioms} trusted axiom(s) across {axiom_modules} module(s))",
         reports.len()
     );
+}
+
+#[derive(serde::Serialize)]
+struct SummaryModuleJson {
+    module: String,
+    source_path: String,
+    verified_callables: usize,
+    skipped_callables: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidecar_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidecar_sha256: Option<String>,
+    auto_axioms: Vec<String>,
+    assume_pure: Vec<trust::AssumePureEntry>,
+    generated_axioms: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct SummaryTotalsJson {
+    modules: usize,
+    sidecar_modules: usize,
+    verified_callables: usize,
+    skipped_callables: usize,
+    auto_axioms: usize,
+    assume_pure: usize,
+    generated_axioms: usize,
+    total_axioms: usize,
+    axiom_modules: usize,
+}
+
+#[derive(serde::Serialize)]
+struct SummaryJson {
+    version: u32,
+    modules: Vec<SummaryModuleJson>,
+    totals: SummaryTotalsJson,
+}
+
+fn render_trust_json(
+    reports: &[(&lower::LowerReport, String)],
+    root: Option<&Path>,
+) -> Result<String, String> {
+    let mut modules = Vec::with_capacity(reports.len());
+    let mut totals = SummaryTotalsJson {
+        modules: reports.len(),
+        sidecar_modules: 0,
+        verified_callables: 0,
+        skipped_callables: 0,
+        auto_axioms: 0,
+        assume_pure: 0,
+        generated_axioms: 0,
+        total_axioms: 0,
+        axiom_modules: 0,
+    };
+    for (r, rel_mod) in reports {
+        let info = trust::extract_module_trust(r, rel_mod, root);
+        let verified = r.verified_callables.len();
+        let skipped = report_skipped_count(r);
+        totals.verified_callables += verified;
+        totals.skipped_callables += skipped;
+        totals.auto_axioms += info.auto_axioms.len();
+        totals.assume_pure += info.assume_pure.len();
+        totals.generated_axioms += info.generated_axioms.len();
+        totals.total_axioms += info.total_axioms();
+        if info.total_axioms() > 0 {
+            totals.axiom_modules += 1;
+        }
+        if info.sidecar_path.is_some() {
+            totals.sidecar_modules += 1;
+        }
+        modules.push(SummaryModuleJson {
+            module: info.module,
+            source_path: info.source_path,
+            verified_callables: verified,
+            skipped_callables: skipped,
+            sidecar_path: info.sidecar_path,
+            sidecar_sha256: info.sidecar_sha256,
+            auto_axioms: info.auto_axioms,
+            assume_pure: info.assume_pure,
+            generated_axioms: info.generated_axioms,
+        });
+    }
+    modules.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    serde_json::to_string_pretty(&SummaryJson {
+        version: 1,
+        modules,
+        totals,
+    })
+    .map_err(|e| format!("failed to serialize summary json: {e}"))
 }
 
 fn run_git_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
@@ -295,10 +438,12 @@ fn run_git_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn collect_git_changed_py_files(
-    root: &Path,
-    base: Option<&str>,
-) -> Result<BTreeSet<PathBuf>, String> {
+struct GitChangedFiles {
+    py_files: BTreeSet<PathBuf>,
+    sidecar_files: BTreeSet<PathBuf>,
+}
+
+fn collect_git_changed_files(root: &Path, base: Option<&str>) -> Result<GitChangedFiles, String> {
     let git_root_lines = run_git_lines(root, &["rev-parse", "--show-toplevel"])?;
     let git_root = PathBuf::from(
         git_root_lines
@@ -306,6 +451,7 @@ fn collect_git_changed_py_files(
             .ok_or_else(|| "cannot determine git repository root for --changed".to_owned())?,
     );
     let mut raw_paths: BTreeSet<String> = BTreeSet::new();
+    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
     if let Some(base_ref) = base {
         let range = format!("{base_ref}...HEAD");
         for p in run_git_lines(
@@ -313,6 +459,12 @@ fn collect_git_changed_py_files(
             &["diff", "--name-only", "--diff-filter=ACMRTUXB", &range],
         )? {
             raw_paths.insert(p);
+        }
+        for p in run_git_lines(
+            &git_root,
+            &["diff", "--name-only", "--diff-filter=D", &range],
+        )? {
+            deleted_paths.insert(p);
         }
     }
     for p in run_git_lines(
@@ -323,47 +475,341 @@ fn collect_git_changed_py_files(
     }
     for p in run_git_lines(
         &git_root,
+        &["diff", "--cached", "--name-only", "--diff-filter=D"],
+    )? {
+        deleted_paths.insert(p);
+    }
+    for p in run_git_lines(
+        &git_root,
         &["diff", "--name-only", "--diff-filter=ACMRTUXB"],
     )? {
         raw_paths.insert(p);
+    }
+    for p in run_git_lines(&git_root, &["diff", "--name-only", "--diff-filter=D"])? {
+        deleted_paths.insert(p);
     }
     for p in run_git_lines(&git_root, &["ls-files", "--others", "--exclude-standard"])? {
         raw_paths.insert(p);
     }
 
     let mut changed_py: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut changed_sidecars: BTreeSet<PathBuf> = BTreeSet::new();
     for rel in raw_paths {
         let abs = git_root.join(&rel);
-        if rel.ends_with(".py") {
+        if let Some(stem_rel) = rel.strip_suffix(".py") {
             if abs.is_file() {
                 changed_py.insert(abs.canonicalize().unwrap_or(abs));
             }
+            let sibling_sc = git_root.join(format!("{stem_rel}.verify.dfy"));
+            if sibling_sc.is_file() {
+                changed_sidecars.insert(sibling_sc.canonicalize().unwrap_or(sibling_sc));
+            }
         } else if let Some(stem_rel) = rel.strip_suffix(".verify.dfy") {
+            if abs.is_file() {
+                changed_sidecars.insert(abs.canonicalize().unwrap_or(abs));
+            }
             let paired_py = git_root.join(format!("{stem_rel}.py"));
             if paired_py.is_file() {
                 changed_py.insert(paired_py.canonicalize().unwrap_or(paired_py));
             }
         }
     }
-    Ok(changed_py)
+    for rel in deleted_paths {
+        if let Some(stem_rel) = rel.strip_suffix(".py") {
+            let sibling_sc = git_root.join(format!("{stem_rel}.verify.dfy"));
+            if sibling_sc.is_file() {
+                changed_sidecars.insert(sibling_sc.canonicalize().unwrap_or(sibling_sc));
+            }
+        }
+    }
+    Ok(GitChangedFiles {
+        py_files: changed_py,
+        sidecar_files: changed_sidecars,
+    })
 }
 
-fn apply_changed_filter(
+fn dotted_module_for_py(
+    py_path: &Path,
+    root: &Path,
+    src_roots: &[PathBuf],
+) -> Option<(String, bool)> {
+    let best_src = src_roots
+        .iter()
+        .filter(|sr| py_path.starts_with(sr))
+        .max_by_key(|sr| sr.components().count());
+    let rel = best_src
+        .and_then(|sr| py_path.strip_prefix(sr).ok())
+        .or_else(|| py_path.strip_prefix(root).ok())?;
+    let is_init = rel.file_name().and_then(|n| n.to_str()) == Some("__init__.py");
+    let no_ext = rel.with_extension("");
+    let mut parts: Vec<String> = no_ext
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(ToOwned::to_owned),
+            _ => None,
+        })
+        .collect();
+    if is_init && parts.last().is_some_and(|p| p == "__init__") {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((parts.join("."), is_init))
+    }
+}
+
+fn collect_imports_from_stmts(
+    stmts: &[py::Stmt],
+    current_mod: &str,
+    current_is_init: bool,
+    module_to_file: &HashMap<String, PathBuf>,
+    imported_out: &mut BTreeSet<PathBuf>,
+) {
+    for stmt in stmts {
+        match stmt {
+            py::Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let full = alias.name.as_str();
+                    if let Some(p) = module_to_file.get(full) {
+                        imported_out.insert(p.clone());
+                    }
+                    // Also check package prefixes (e.g. `import pkg.sub` -> `pkg/__init__.py`).
+                    let mut prefix = full;
+                    while let Some((parent, _)) = prefix.rsplit_once('.') {
+                        if let Some(p) = module_to_file.get(parent) {
+                            imported_out.insert(p.clone());
+                        }
+                        prefix = parent;
+                    }
+                }
+            }
+            py::Stmt::ImportFrom(imp) => {
+                let base_mod: Option<String> = if imp.level == 0 {
+                    imp.module.as_ref().map(|m| m.as_str().to_string())
+                } else {
+                    let mut pkg_parts: Vec<&str> = if current_mod.is_empty() {
+                        Vec::new()
+                    } else {
+                        current_mod.split('.').collect()
+                    };
+                    if !current_is_init && !pkg_parts.is_empty() {
+                        pkg_parts.pop();
+                    }
+                    let ascend = (imp.level as usize).saturating_sub(1);
+                    if ascend > pkg_parts.len() {
+                        None
+                    } else {
+                        pkg_parts.truncate(pkg_parts.len() - ascend);
+                        if let Some(m) = &imp.module {
+                            pkg_parts.extend(m.as_str().split('.'));
+                        }
+                        Some(pkg_parts.join("."))
+                    }
+                };
+                if let Some(ref bm) = base_mod {
+                    if !bm.is_empty()
+                        && let Some(p) = module_to_file.get(bm)
+                    {
+                        imported_out.insert(p.clone());
+                    }
+                    for alias in &imp.names {
+                        let name = alias.name.as_str();
+                        if name == "*" {
+                            continue;
+                        }
+                        let cand = if bm.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{bm}.{name}")
+                        };
+                        if let Some(p) = module_to_file.get(&cand) {
+                            imported_out.insert(p.clone());
+                        }
+                    }
+                }
+            }
+            py::Stmt::If(node) => {
+                collect_imports_from_stmts(
+                    &node.body,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+                for clause in &node.elif_else_clauses {
+                    collect_imports_from_stmts(
+                        &clause.body,
+                        current_mod,
+                        current_is_init,
+                        module_to_file,
+                        imported_out,
+                    );
+                }
+            }
+            py::Stmt::Try(node) => {
+                collect_imports_from_stmts(
+                    &node.body,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+                for h in &node.handlers {
+                    let py::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_imports_from_stmts(
+                        &eh.body,
+                        current_mod,
+                        current_is_init,
+                        module_to_file,
+                        imported_out,
+                    );
+                }
+                collect_imports_from_stmts(
+                    &node.orelse,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+                collect_imports_from_stmts(
+                    &node.finalbody,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+            }
+            py::Stmt::FunctionDef(node) => {
+                collect_imports_from_stmts(
+                    &node.body,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+            }
+            py::Stmt::ClassDef(node) => {
+                collect_imports_from_stmts(
+                    &node.body,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+            }
+            py::Stmt::With(node) => {
+                collect_imports_from_stmts(
+                    &node.body,
+                    current_mod,
+                    current_is_init,
+                    module_to_file,
+                    imported_out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Build a reverse workspace import dependency map (`imported_file -> set of importing files`)
+/// and return the transitive closure of `direct_changed`.
+pub(crate) fn expand_changed_py_transitively(
+    resolved_root: &Path,
+    direct_changed: &BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    if direct_changed.is_empty() {
+        return BTreeSet::new();
+    }
+    let src_roots = discover_src_roots(resolved_root);
+    let mut all_py: BTreeSet<PathBuf> = BTreeSet::new();
+    for sr in discover_verify_roots(resolved_root) {
+        if let Ok(files) = walk_py_files(&sr, false, resolved_root) {
+            all_py.extend(files);
+        }
+    }
+
+    let mut module_to_file: HashMap<String, PathBuf> = HashMap::with_capacity(all_py.len());
+    let mut file_info: Vec<(PathBuf, String, bool)> = Vec::with_capacity(all_py.len());
+    for py_path in &all_py {
+        if let Some((mod_name, is_init)) = dotted_module_for_py(py_path, resolved_root, &src_roots)
+        {
+            module_to_file
+                .entry(mod_name.clone())
+                .or_insert_with(|| py_path.clone());
+            file_info.push((py_path.clone(), mod_name, is_init));
+        }
+    }
+
+    let mut reverse_deps: HashMap<PathBuf, BTreeSet<PathBuf>> = HashMap::new();
+    for (py_path, mod_name, is_init) in &file_info {
+        let Ok(src) = std::fs::read_to_string(py_path) else {
+            continue;
+        };
+        if !src.contains("import") {
+            continue;
+        }
+        let Ok(parsed) = ruff_python_parser::parse_module(&src) else {
+            continue;
+        };
+        let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+        let mut imported = BTreeSet::new();
+        collect_imports_from_stmts(&stmts, mod_name, *is_init, &module_to_file, &mut imported);
+        for dep in imported {
+            if dep != *py_path {
+                reverse_deps.entry(dep).or_default().insert(py_path.clone());
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    for p in direct_changed {
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if visited.insert(canon.clone()) {
+            queue.push_back(canon);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(importers) = reverse_deps.get(&cur) {
+            for imp in importers {
+                if visited.insert(imp.clone()) {
+                    queue.push_back(imp.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+pub(crate) fn apply_changed_filter(
     py_files: Vec<PathBuf>,
     resolved_root: &Path,
     changed: &Option<Option<String>>,
 ) -> Result<Vec<PathBuf>, String> {
+    let (filtered, _) = apply_changed_filter_with_sidecars(py_files, resolved_root, changed)?;
+    Ok(filtered)
+}
+
+fn apply_changed_filter_with_sidecars(
+    py_files: Vec<PathBuf>,
+    resolved_root: &Path,
+    changed: &Option<Option<String>>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let Some(base_opt) = changed else {
-        return Ok(py_files);
+        return Ok((py_files, Vec::new()));
     };
-    let changed_set = collect_git_changed_py_files(resolved_root, base_opt.as_deref())?;
-    Ok(py_files
+    let git_changed = collect_git_changed_files(resolved_root, base_opt.as_deref())?;
+    let expanded = expand_changed_py_transitively(resolved_root, &git_changed.py_files);
+    let filtered_py = py_files
         .into_iter()
         .filter(|p| {
             let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
-            changed_set.contains(&canon)
+            expanded.contains(&canon)
         })
-        .collect())
+        .collect();
+    let changed_sidecars: Vec<PathBuf> = git_changed.sidecar_files.into_iter().collect();
+    Ok((filtered_py, changed_sidecars))
 }
 
 fn lower_and_emit_unit(
@@ -375,6 +821,8 @@ fn lower_and_emit_unit(
 ) -> Result<(runner::GeneratedUnit, lower::LowerReport), VerifyError> {
     let (rel_module_no_ext, source_rel_path) =
         compute_module_paths(py_path, resolved_root, src_roots);
+    let cache_rel_no_ext =
+        compute_cache_rel_path(py_path, resolved_root, src_roots, &rel_module_no_ext);
     let report = lower::lower_file_with_report(
         py_path,
         &rel_module_no_ext,
@@ -393,10 +841,11 @@ fn lower_and_emit_unit(
         }
     })?;
     let emitted = emit_dafny::emit_module_with_map(&report.ir);
-    let unit = runner::write_generated_dfy_with_companion_root(
+    let unit = runner::write_generated_dfy_with_cache_key(
         out_dir,
         fallback_companion_root,
         &rel_module_no_ext,
+        &cache_rel_no_ext,
         py_path,
         &emitted.code,
         emitted.source_map,
@@ -468,6 +917,403 @@ fn print_lint_findings(findings: &[lint::VerifyLintFinding]) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BranchSlot {
+    TopLevel(usize),
+    DataclassMethod(usize, usize),
+    EnumMethod(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BranchArm {
+    Then,
+    Else,
+}
+
+fn get_branch_fn(ir: &ir::ModuleIr, slot: BranchSlot) -> &ir::FunctionDecl {
+    match slot {
+        BranchSlot::TopLevel(i) => &ir.functions[i],
+        BranchSlot::DataclassMethod(d, m) => &ir.dataclasses[d].methods[m],
+        BranchSlot::EnumMethod(e, m) => &ir.enums[e].methods[m],
+    }
+}
+
+fn get_branch_fn_mut(ir: &mut ir::ModuleIr, slot: BranchSlot) -> &mut ir::FunctionDecl {
+    match slot {
+        BranchSlot::TopLevel(i) => &mut ir.functions[i],
+        BranchSlot::DataclassMethod(d, m) => &mut ir.dataclasses[d].methods[m],
+        BranchSlot::EnumMethod(e, m) => &mut ir.enums[e].methods[m],
+    }
+}
+
+fn collect_branch_arms_body(
+    body: &ir::FnBody,
+    file: &str,
+    line: usize,
+    out: &mut Vec<(String, usize, BranchArm)>,
+) {
+    match body {
+        ir::FnBody::Expr(e) => collect_branch_arms_expr(e, file, line, out),
+        ir::FnBody::Stmts(stmts) => collect_branch_arms_stmts(stmts, file, line, out),
+    }
+}
+
+fn collect_branch_arms_stmts(
+    stmts: &[ir::Stmt],
+    file: &str,
+    line: usize,
+    out: &mut Vec<(String, usize, BranchArm)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            ir::Stmt::Located(loc, inner) => {
+                collect_branch_arms_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    &loc.path,
+                    loc.line,
+                    out,
+                );
+            }
+            ir::Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                out.push((file.to_string(), line, BranchArm::Then));
+                if !else_body.is_empty() {
+                    out.push((file.to_string(), line, BranchArm::Else));
+                }
+                collect_branch_arms_stmts(then_body, file, line, out);
+                collect_branch_arms_stmts(else_body, file, line, out);
+            }
+            ir::Stmt::Match { arms, .. } => {
+                for (_, arm_stmts) in arms {
+                    collect_branch_arms_stmts(arm_stmts, file, line, out);
+                }
+            }
+            ir::Stmt::While { body, .. } => {
+                collect_branch_arms_stmts(body, file, line, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_branch_arms_expr(
+    expr: &ir::Expr,
+    file: &str,
+    line: usize,
+    out: &mut Vec<(String, usize, BranchArm)>,
+) {
+    match expr {
+        ir::Expr::If {
+            then_br, else_br, ..
+        } => {
+            out.push((file.to_string(), line, BranchArm::Then));
+            out.push((file.to_string(), line, BranchArm::Else));
+            collect_branch_arms_expr(then_br, file, line, out);
+            collect_branch_arms_expr(else_br, file, line, out);
+        }
+        ir::Expr::Let { val, body, .. } => {
+            collect_branch_arms_expr(val, file, line, out);
+            collect_branch_arms_expr(body, file, line, out);
+        }
+        ir::Expr::Match { arms, .. } => {
+            for (_, arm) in arms {
+                collect_branch_arms_expr(arm, file, line, out);
+            }
+        }
+        ir::Expr::Assert { body, loc, .. } => {
+            let (f, l) = loc
+                .as_ref()
+                .map(|s| (s.path.as_str(), s.line))
+                .unwrap_or((file, line));
+            collect_branch_arms_expr(body, f, l, out);
+        }
+        _ => {}
+    }
+}
+
+fn inject_assert_false_entry(body: &mut ir::FnBody) {
+    match body {
+        ir::FnBody::Expr(e) => {
+            let orig = e.clone();
+            *e = ir::Expr::Assert {
+                expr: "false".to_string(),
+                body: Box::new(orig),
+                loc: None,
+            };
+        }
+        ir::FnBody::Stmts(stmts) => {
+            stmts.insert(0, ir::Stmt::Assert("false".to_string()));
+        }
+    }
+}
+
+fn inject_assert_false_nth_arm_body(
+    body: &mut ir::FnBody,
+    target: usize,
+    cursor: &mut usize,
+) -> bool {
+    match body {
+        ir::FnBody::Expr(e) => inject_assert_false_nth_arm_expr(e, target, cursor),
+        ir::FnBody::Stmts(stmts) => inject_assert_false_nth_arm_stmts(stmts, target, cursor),
+    }
+}
+
+fn inject_assert_false_nth_arm_stmts(
+    stmts: &mut [ir::Stmt],
+    target: usize,
+    cursor: &mut usize,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            ir::Stmt::Located(_, inner) => {
+                if inject_assert_false_nth_arm_stmts(
+                    std::slice::from_mut(inner.as_mut()),
+                    target,
+                    cursor,
+                ) {
+                    return true;
+                }
+            }
+            ir::Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if *cursor == target {
+                    then_body.insert(0, ir::Stmt::Assert("false".to_string()));
+                    return true;
+                }
+                *cursor += 1;
+                if !else_body.is_empty() {
+                    if *cursor == target {
+                        else_body.insert(0, ir::Stmt::Assert("false".to_string()));
+                        return true;
+                    }
+                    *cursor += 1;
+                }
+                if inject_assert_false_nth_arm_stmts(then_body, target, cursor)
+                    || inject_assert_false_nth_arm_stmts(else_body, target, cursor)
+                {
+                    return true;
+                }
+            }
+            ir::Stmt::Match { arms, .. } => {
+                for (_, arm_stmts) in arms {
+                    if inject_assert_false_nth_arm_stmts(arm_stmts, target, cursor) {
+                        return true;
+                    }
+                }
+            }
+            ir::Stmt::While { body, .. } => {
+                if inject_assert_false_nth_arm_stmts(body, target, cursor) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn inject_assert_false_nth_arm_expr(
+    expr: &mut ir::Expr,
+    target: usize,
+    cursor: &mut usize,
+) -> bool {
+    match expr {
+        ir::Expr::If {
+            then_br, else_br, ..
+        } => {
+            if *cursor == target {
+                let orig = then_br.as_ref().clone();
+                **then_br = ir::Expr::Assert {
+                    expr: "false".to_string(),
+                    body: Box::new(orig),
+                    loc: None,
+                };
+                return true;
+            }
+            *cursor += 1;
+            if *cursor == target {
+                let orig = else_br.as_ref().clone();
+                **else_br = ir::Expr::Assert {
+                    expr: "false".to_string(),
+                    body: Box::new(orig),
+                    loc: None,
+                };
+                return true;
+            }
+            *cursor += 1;
+            inject_assert_false_nth_arm_expr(then_br, target, cursor)
+                || inject_assert_false_nth_arm_expr(else_br, target, cursor)
+        }
+        ir::Expr::Let { val, body, .. } => {
+            inject_assert_false_nth_arm_expr(val, target, cursor)
+                || inject_assert_false_nth_arm_expr(body, target, cursor)
+        }
+        ir::Expr::Match { arms, .. } => {
+            for (_, arm) in arms {
+                if inject_assert_false_nth_arm_expr(arm, target, cursor) {
+                    return true;
+                }
+            }
+            false
+        }
+        ir::Expr::Assert { body, .. } => inject_assert_false_nth_arm_expr(body, target, cursor),
+        _ => false,
+    }
+}
+
+fn dafny_proves_assert_false(
+    dafny_bin: &Path,
+    probe_ir: &ir::ModuleIr,
+    filter_symbol: &str,
+    timeout_seconds: u64,
+) -> bool {
+    let dfy = emit_dafny::emit_module(probe_ir);
+    let filter_arg = format!("--filter-symbol={filter_symbol}");
+    let Ok(output) =
+        runner::run_dafny_stdin(dafny_bin, &dfy, Some(timeout_seconds), &[&filter_arg])
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    // Soundness guard: only treat as proven dead if Dafny actually verified >= 1 obligation.
+    let (verified, errors) = combined
+        .lines()
+        .rev()
+        .find(|l| l.contains("Dafny program verifier finished"))
+        .map(parse_dafny_counts)
+        .unwrap_or((0, 1));
+    verified > 0 && errors == 0
+}
+
+/// Probe explicit `if`/`else` arms in verified target-file callables for static unreachability
+/// (e.g., dead NaN/Inf branches caused by `#@ assume_pure` axioms or over-constrained `requires`).
+pub(crate) fn check_dead_branches_for_report(
+    dafny_bin: &Path,
+    report: &lower::LowerReport,
+    timeout_seconds: Option<u64>,
+) -> Vec<String> {
+    const MAX_PROBES_PER_MODULE: usize = 16;
+    let probe_timeout = timeout_seconds.unwrap_or(10).min(10);
+    let ir = &report.ir;
+    let verified_set: BTreeSet<&str> = report
+        .verified_callables
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut targets: Vec<(BranchSlot, String)> = Vec::new();
+    for (i, f) in ir.functions.iter().enumerate() {
+        if !f.assume_pure
+            && f.body.is_some()
+            && verified_set.contains(f.name.as_str())
+            && f.loc.as_ref().is_some_and(|l| l.path == ir.source_rel_path)
+        {
+            targets.push((BranchSlot::TopLevel(i), f.name.clone()));
+        }
+    }
+    for (d, dc) in ir.dataclasses.iter().enumerate() {
+        for (m, method) in dc.methods.iter().enumerate() {
+            let qual = format!("{}.{}", dc.name, method.name);
+            if !method.assume_pure
+                && method.body.is_some()
+                && verified_set.contains(qual.as_str())
+                && method
+                    .loc
+                    .as_ref()
+                    .is_some_and(|l| l.path == ir.source_rel_path)
+            {
+                targets.push((BranchSlot::DataclassMethod(d, m), qual));
+            }
+        }
+    }
+    for (e, en) in ir.enums.iter().enumerate() {
+        for (m, method) in en.methods.iter().enumerate() {
+            let qual = format!("{}.{}", en.name, method.name);
+            if !method.assume_pure
+                && method.body.is_some()
+                && verified_set.contains(qual.as_str())
+                && method
+                    .loc
+                    .as_ref()
+                    .is_some_and(|l| l.path == ir.source_rel_path)
+            {
+                targets.push((BranchSlot::EnumMethod(e, m), qual));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let mut probes_used = 0usize;
+
+    for (slot, callable) in targets {
+        if probes_used >= MAX_PROBES_PER_MODULE {
+            break;
+        }
+        let decl = get_branch_fn(ir, slot);
+        let Some(body) = &decl.body else {
+            continue;
+        };
+        let default_file = decl
+            .loc
+            .as_ref()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| ir.source_rel_path.clone());
+        let default_line = decl.loc.as_ref().map(|l| l.line).unwrap_or(1);
+
+        let mut arms = Vec::new();
+        collect_branch_arms_body(body, &default_file, default_line, &mut arms);
+        if arms.is_empty() {
+            continue;
+        }
+
+        let filter_symbol = format!("{}.{callable}.", ir.module_name);
+
+        // First check if the callable's entry itself is contradictory (already covered by Dafny's
+        // `--analyze-proofs` contradictory-precondition check); skip noisy per-arm warnings if so.
+        let mut entry_ir = ir.clone();
+        if let Some(b) = get_branch_fn_mut(&mut entry_ir, slot).body.as_mut() {
+            inject_assert_false_entry(b);
+        }
+        if dafny_proves_assert_false(dafny_bin, &entry_ir, &filter_symbol, probe_timeout) {
+            continue;
+        }
+
+        for (arm_idx, (file, line, arm_kind)) in arms.into_iter().enumerate() {
+            if probes_used >= MAX_PROBES_PER_MODULE {
+                break;
+            }
+            probes_used += 1;
+            let mut probe_ir = ir.clone();
+            let mut cursor = 0usize;
+            if let Some(b) = get_branch_fn_mut(&mut probe_ir, slot).body.as_mut()
+                && inject_assert_false_nth_arm_body(b, arm_idx, &mut cursor)
+                && dafny_proves_assert_false(dafny_bin, &probe_ir, &filter_symbol, probe_timeout)
+            {
+                let arm_label = match arm_kind {
+                    BranchArm::Then => "`if` then-branch",
+                    BranchArm::Else => "`else` branch",
+                };
+                warnings.push(format!(
+                    "Warning: {file}:{line}: {arm_label} in `{callable}` is statically unreachable (dead branch — check preconditions or `#@ assume_pure` axioms)"
+                ));
+            }
+        }
+    }
+
+    warnings
+}
+
 /// Generate `.dfy.gen` files and formally verify each target with `dafny verify` in parallel.
 /// Returns exit code: `0` if all verified, `1` if verification failed, `Err` (-> exit 2) on tool/parse error.
 pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
@@ -475,14 +1321,16 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
     let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
-    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+    let (py_files, changed_sidecars) =
+        apply_changed_filter_with_sidecars(py_files, &resolved_root, &opts.changed)?;
 
     // Run meta-linter before invoking Dafny so VER001/VER002 fail fast without wasting solver cycles.
-    let lint_findings = lint::lint_workspace_or_targets(
+    let lint_findings = lint::lint_workspace_or_targets_with_sidecars(
         &resolved_root,
         &py_files,
         &opts.paths,
         opts.changed.is_some(),
+        &changed_sidecars,
     );
     if !lint_findings.is_empty() {
         print_lint_findings(&lint_findings);
@@ -526,6 +1374,7 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
     let timeout_seconds = opts.timeout_seconds.or(verify_cfg.timeout_seconds);
     let forbid_auto_axioms =
         opts.forbid_auto_axioms || verify_cfg.forbid_auto_axioms.unwrap_or(false);
+    let forbid_all_axioms = opts.forbid_all_axioms;
     let extract_counterexamples = opts
         .counterexamples
         .or(verify_cfg.counterexamples)
@@ -541,40 +1390,66 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         .build()
         .map_err(|e| format!("failed to build thread pool: {e}"))?;
 
-    let results: Vec<Result<(runner::CheckOutcome, lower::LowerReport), VerifyError>> = pool
-        .install(|| {
-            py_files
-                .par_iter()
-                .map(|py_path| {
-                    let (unit, report) = lower_and_emit_unit(
-                        py_path,
-                        &resolved_root,
-                        &src_roots,
-                        &out_dir,
-                        fallback_companion_root.as_deref(),
-                    )?;
-                    let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
-                    Ok((outcome, report))
+    struct CheckUnitResult {
+        outcome: runner::CheckOutcome,
+        report: lower::LowerReport,
+        dead_branch_warnings: Vec<String>,
+    }
+
+    let results: Vec<Result<CheckUnitResult, VerifyError>> = pool.install(|| {
+        py_files
+            .par_iter()
+            .map(|py_path| {
+                let (unit, report) = lower_and_emit_unit(
+                    py_path,
+                    &resolved_root,
+                    &src_roots,
+                    &out_dir,
+                    fallback_companion_root.as_deref(),
+                )?;
+                let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
+                let verified_without_errors = outcome.passed
+                    || outcome
+                        .output
+                        .contains("Compilation failed because warnings were found");
+                let dead_branch_warnings = if opts.analyze_proofs && verified_without_errors {
+                    check_dead_branches_for_report(&dafny_bin, &report, timeout_seconds)
+                } else {
+                    Vec::new()
+                };
+                Ok(CheckUnitResult {
+                    outcome,
+                    report,
+                    dead_branch_warnings,
                 })
-                .collect()
-        });
+            })
+            .collect()
+    });
 
     let mut all_passed = true;
     let mut passed_modules = 0usize;
     let mut total_verified_obligations = 0usize;
     let mut total_errors = 0usize;
-    let mut collected_reports: Vec<lower::LowerReport> = Vec::with_capacity(results.len());
+    let mut collected_reports: Vec<(lower::LowerReport, String)> =
+        Vec::with_capacity(results.len());
 
     for res in results {
-        let (outcome, report) = res.map_err(|e| e.message)?;
+        let CheckUnitResult {
+            outcome,
+            report,
+            dead_branch_warnings,
+        } = res.map_err(|e| e.message)?;
+        let rel_mod = outcome.unit.rel_module_no_ext.clone();
         print_transparency_notes(&report.ir.source_rel_path, &report);
 
         let (v_cnt, e_cnt) = parse_dafny_counts(&outcome.summary);
         total_verified_obligations += v_cnt;
         total_errors += e_cnt;
 
-        let axiom_violation = forbid_auto_axioms && !report.auto_axioms.is_empty();
-        if outcome.passed && !axiom_violation {
+        let trust_info = trust::extract_module_trust(&report, &rel_mod, Some(&resolved_root));
+        let auto_axiom_violation = forbid_auto_axioms && !trust_info.auto_axioms.is_empty();
+        let all_axiom_violation = forbid_all_axioms && trust_info.total_axioms() > 0;
+        if outcome.passed && !auto_axiom_violation && !all_axiom_violation {
             passed_modules += 1;
             let suffix = if outcome.summary.is_empty() {
                 String::new()
@@ -596,14 +1471,25 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
             for w in warnings {
                 eprintln!("  {w}");
             }
+            for w in &dead_branch_warnings {
+                eprintln!("  {w}");
+            }
         } else {
             all_passed = false;
-            if axiom_violation {
+            if auto_axiom_violation {
                 eprintln!(
                     "FAIL {} [{}]: auto-stubbed `{{:axiom}}` callable(s) forbidden by --forbid-auto-axioms: {}",
                     outcome.unit.rel_module_no_ext,
                     outcome.verified_path.display(),
-                    report.auto_axioms.join(", ")
+                    trust_info.auto_axioms.join(", ")
+                );
+            }
+            if all_axiom_violation {
+                eprintln!(
+                    "FAIL {} [{}]: trusted axiom(s) forbidden by --forbid-all-axioms: {}",
+                    outcome.unit.rel_module_no_ext,
+                    outcome.verified_path.display(),
+                    format_trust_categories(&trust_info)
                 );
             }
             if !outcome.passed {
@@ -615,24 +1501,42 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
                 if !outcome.output.trim().is_empty() {
                     eprintln!("{}", outcome.output.trim_end());
                 }
+                for w in &dead_branch_warnings {
+                    eprintln!("  {w}");
+                }
             }
         }
-        collected_reports.push(report);
+        collected_reports.push((report, rel_mod));
     }
 
-    let report_refs: Vec<&lower::LowerReport> = collected_reports.iter().collect();
+    let report_refs: Vec<(&lower::LowerReport, String)> = collected_reports
+        .iter()
+        .map(|(r, m)| (r, m.clone()))
+        .collect();
     if opts.summary {
         println!();
-        print_trust_table(&report_refs);
+        print_trust_table(&report_refs, Some(&resolved_root));
     } else {
         let verified_callables: usize = collected_reports
             .iter()
-            .map(|r| r.verified_callables.len())
+            .map(|(r, _)| r.verified_callables.len())
             .sum();
-        let skipped_callables: usize = collected_reports.iter().map(report_skipped_count).sum();
-        let axiom_count: usize = collected_reports.iter().map(|r| r.auto_axioms.len()).sum();
+        let skipped_callables: usize = collected_reports
+            .iter()
+            .map(|(r, _)| report_skipped_count(r))
+            .sum();
+        let mut auto_n = 0usize;
+        let mut ap_n = 0usize;
+        let mut gen_n = 0usize;
+        for (r, m) in &collected_reports {
+            let info = trust::extract_module_trust(r, m, Some(&resolved_root));
+            auto_n += info.auto_axioms.len();
+            ap_n += info.assume_pure.len();
+            gen_n += info.generated_axioms.len();
+        }
+        let axiom_total = auto_n + ap_n + gen_n;
         println!(
-            "Summary: {passed_modules}/{} module(s) passed ({total_verified_obligations} verified, {total_errors} errors) | {verified_callables} verified callable(s), {skipped_callables} skipped, {axiom_count} trusted axiom(s)",
+            "Summary: {passed_modules}/{} module(s) passed ({total_verified_obligations} verified, {total_errors} errors) | {verified_callables} verified callable(s), {skipped_callables} skipped, {axiom_total} trusted axiom(s) ({auto_n} auto, {ap_n} assume_pure, {gen_n} generated)",
             collected_reports.len()
         );
     }
@@ -641,7 +1545,7 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
 }
 
 /// Print a fast per-module trust summary (verified callables, skipped callables, sidecars,
-/// and trusted `{:axiom}` stubs) without invoking Dafny.
+/// and all 3 trusted `{:axiom}` categories) without invoking Dafny.
 pub fn run_summary(opts: &SummaryOptions) -> Result<u8, String> {
     let resolved_root =
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
@@ -649,7 +1553,9 @@ pub fn run_summary(opts: &SummaryOptions) -> Result<u8, String> {
     let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
     let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
     if py_files.is_empty() {
-        if opts.changed.is_some() {
+        if opts.format == "json" {
+            println!("{}", render_trust_json(&[], Some(&resolved_root))?);
+        } else if opts.changed.is_some() {
             println!("No changed files with #@ verify annotations found.");
         } else {
             println!("No files with #@ verify annotations found.");
@@ -668,19 +1574,20 @@ pub fn run_summary(opts: &SummaryOptions) -> Result<u8, String> {
         .build()
         .map_err(|e| format!("failed to build thread pool: {e}"))?;
 
-    let results: Vec<Result<lower::LowerReport, VerifyError>> = pool.install(|| {
+    let results: Vec<Result<(lower::LowerReport, String), VerifyError>> = pool.install(|| {
         py_files
             .par_iter()
             .map(|py_path| {
                 let (rel_module_no_ext, source_rel_path) =
                     compute_module_paths(py_path, &resolved_root, &src_roots);
-                lower::lower_file_with_report(
+                let report = lower::lower_file_with_report(
                     py_path,
                     &rel_module_no_ext,
                     &source_rel_path,
                     src_roots.clone(),
                     Some(&resolved_root),
-                )
+                )?;
+                Ok((report, rel_module_no_ext))
             })
             .collect()
     });
@@ -689,8 +1596,13 @@ pub fn run_summary(opts: &SummaryOptions) -> Result<u8, String> {
     for res in results {
         reports.push(res.map_err(|e| e.message)?);
     }
-    let refs: Vec<&lower::LowerReport> = reports.iter().collect();
-    print_trust_table(&refs);
+    let refs: Vec<(&lower::LowerReport, String)> =
+        reports.iter().map(|(r, m)| (r, m.clone())).collect();
+    if opts.format == "json" {
+        println!("{}", render_trust_json(&refs, Some(&resolved_root))?);
+    } else {
+        print_trust_table(&refs, Some(&resolved_root));
+    }
     Ok(0)
 }
 
@@ -843,13 +1755,15 @@ pub fn run_lint(opts: &LintOptions) -> Result<u8, String> {
     let mut py_files =
         collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
     py_files.retain(|p| p.extension().is_some_and(|ext| ext == "py"));
-    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+    let (py_files, changed_sidecars) =
+        apply_changed_filter_with_sidecars(py_files, &resolved_root, &opts.changed)?;
 
-    let findings = lint::lint_workspace_or_targets(
+    let findings = lint::lint_workspace_or_targets_with_sidecars(
         &resolved_root,
         &py_files,
         &opts.paths,
         opts.changed.is_some(),
+        &changed_sidecars,
     );
     if findings.is_empty() {
         println!("No verification lint findings.");
@@ -915,7 +1829,7 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn resolve_workspace_root(
+pub(crate) fn resolve_workspace_root(
     paths: &[PathBuf],
     explicit_root: Option<&Path>,
 ) -> Result<PathBuf, VerifyError> {
@@ -1114,7 +2028,39 @@ pub(crate) fn should_skip_dir(entry: &walkdir::DirEntry) -> bool {
     SKIP_DIRS.contains(&name.as_ref()) || entry.path().join("pyvenv.cfg").is_file()
 }
 
-fn walk_py_files(dir: &Path, require_verify_marker: bool) -> Vec<PathBuf> {
+fn check_py_verify_discovery(py_path: &Path, root: &Path) -> Result<bool, VerifyError> {
+    let Ok(source) = std::fs::read_to_string(py_path) else {
+        return Ok(false);
+    };
+    if !spec::file_has_any_known_directive(&source) {
+        return Ok(false);
+    }
+    let rel = py_path
+        .strip_prefix(root)
+        .unwrap_or(py_path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    match ruff_python_parser::parse_module(&source) {
+        Ok(parsed) => {
+            let stmts: Vec<py::Stmt> = parsed.into_syntax().body.into_iter().collect();
+            let line_index = spec::LineIndex::new(&source);
+            let specs = spec::extract_file_specs(&source, &stmts, &line_index)
+                .map_err(|err| VerifyError::new(format!("{rel}: {err}")))?;
+            Ok(specs.has_any_verify_marker())
+        }
+        Err(_) => {
+            let dirs = spec::parse_raw_directives(&source)
+                .map_err(|err| VerifyError::new(format!("{rel}: {err}")))?;
+            Ok(dirs.iter().any(|d| d.kind == spec::DirectiveKind::Verify))
+        }
+    }
+}
+
+fn walk_py_files(
+    dir: &Path,
+    require_verify_marker: bool,
+    root: &Path,
+) -> Result<Vec<PathBuf>, VerifyError> {
     let mut candidates: Vec<PathBuf> = walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !should_skip_dir(e))
@@ -1125,12 +2071,19 @@ fn walk_py_files(dir: &Path, require_verify_marker: bool) -> Vec<PathBuf> {
             p.canonicalize().unwrap_or(p)
         })
         .collect();
-    if require_verify_marker {
-        candidates.retain(|p| lower::file_has_verify_markers(p));
-    }
     candidates.sort();
     candidates.dedup();
-    candidates
+    if require_verify_marker {
+        let mut verified = Vec::new();
+        for p in candidates {
+            if check_py_verify_discovery(&p, root)? {
+                verified.push(p);
+            }
+        }
+        Ok(verified)
+    } else {
+        Ok(candidates)
+    }
 }
 
 pub(crate) fn resolve_input_path(raw: &Path, root: &Path) -> Result<PathBuf, VerifyError> {
@@ -1151,11 +2104,14 @@ pub(crate) fn resolve_input_path(raw: &Path, root: &Path) -> Result<PathBuf, Ver
     Ok(candidate.canonicalize().unwrap_or(candidate))
 }
 
-fn collect_verify_targets(paths: &[PathBuf], root: &Path) -> Result<Vec<PathBuf>, VerifyError> {
+pub(crate) fn collect_verify_targets(
+    paths: &[PathBuf],
+    root: &Path,
+) -> Result<Vec<PathBuf>, VerifyError> {
     if paths.is_empty() {
         let mut discovered = BTreeSet::new();
         for sr in discover_verify_roots(root) {
-            for file in walk_py_files(&sr, true) {
+            for file in walk_py_files(&sr, true, root)? {
                 discovered.insert(file);
             }
         }
@@ -1168,7 +2124,7 @@ fn collect_verify_targets(paths: &[PathBuf], root: &Path) -> Result<Vec<PathBuf>
         if canon.is_file() {
             files.insert(canon);
         } else if canon.is_dir() {
-            for file in walk_py_files(&canon, true) {
+            for file in walk_py_files(&canon, true, root)? {
                 files.insert(file);
             }
         }
@@ -1187,7 +2143,7 @@ fn collect_inspect_targets(paths: &[PathBuf], root: &Path) -> Result<Vec<PathBuf
         if canon.is_file() {
             files.insert(canon);
         } else if canon.is_dir() {
-            for file in walk_py_files(&canon, false) {
+            for file in walk_py_files(&canon, false, root)? {
                 files.insert(file);
             }
         }
@@ -1195,7 +2151,11 @@ fn collect_inspect_targets(paths: &[PathBuf], root: &Path) -> Result<Vec<PathBuf
     Ok(files.into_iter().collect())
 }
 
-fn compute_module_paths(py_path: &Path, root: &Path, src_roots: &[PathBuf]) -> (String, String) {
+pub(crate) fn compute_module_paths(
+    py_path: &Path,
+    root: &Path,
+    src_roots: &[PathBuf],
+) -> (String, String) {
     let source_rel = py_path
         .strip_prefix(root)
         .unwrap_or(py_path)
@@ -1217,6 +2177,72 @@ fn compute_module_paths(py_path: &Path, root: &Path, src_roots: &[PathBuf]) -> (
         .replace(std::path::MAIN_SEPARATOR, "/");
 
     (rel_mod, source_rel)
+}
+
+fn sanitize_cache_prefix(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            let clean: String = s
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if !clean.is_empty() && clean != "." && clean != ".." {
+                parts.push(clean);
+            }
+        }
+    }
+    parts.join("/")
+}
+
+/// Compute a package-collision-safe relative path for `.dfy.gen` output files.
+///
+/// - Standard single-package `root/src/<mod>.py` and flat `root/<mod>.py` keep `<mod>`
+///   (preserving backwards compatibility with `<root>/verify/<mod>.dfy` companions).
+/// - Multi-package layouts like `packages/a/src/common.py` and `packages/b/src/common.py`
+///   prefix with their sanitized source-root path (`packages/a/src/common` vs
+///   `packages/b/src/common`) so parallel rayon workers never overwrite each other's cache files.
+pub(crate) fn compute_cache_rel_path(
+    py_path: &Path,
+    root: &Path,
+    src_roots: &[PathBuf],
+    rel_module_no_ext: &str,
+) -> String {
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let best_src = src_roots
+        .iter()
+        .filter(|sr| py_path.starts_with(sr))
+        .max_by_key(|sr| sr.components().count());
+
+    if let Some(sr) = best_src {
+        if let Ok(sr_rel) = sr
+            .strip_prefix(&canon_root)
+            .or_else(|_| sr.strip_prefix(root))
+        {
+            let prefix = sanitize_cache_prefix(sr_rel);
+            if prefix == "src" {
+                return rel_module_no_ext.to_string();
+            }
+            if prefix.is_empty() {
+                if canon_root.join("src").is_dir() {
+                    return format!("__root__/{rel_module_no_ext}");
+                }
+                return rel_module_no_ext.to_string();
+            }
+            return format!("{prefix}/{rel_module_no_ext}");
+        }
+        let hash = setup::sha256_hex(sr.to_string_lossy().as_bytes());
+        return format!("ext_{}/{rel_module_no_ext}", &hash[..12]);
+    }
+
+    rel_module_no_ext.to_string()
 }
 
 #[cfg(test)]
@@ -4231,6 +5257,318 @@ def impossible(x: int) -> int:
                 && outcome.output.contains("contradictory assumptions"),
             "expected Dafny --analyze-proofs contradictory assumptions warning, got:\n{}",
             outcome.output
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_surfaces_unattached_requires_instead_of_dropping_file() {
+        let dir = write_temp_pkg(
+            "unattached_requires",
+            &[(
+                "src/pkg/broken_spec.py",
+                r#"
+# @ verify
+# @ requires x > 0
+
+def detached(x: int) -> int:
+    return x + 1
+"#,
+            )],
+        );
+
+        let err = collect_verify_targets(&[], &dir).unwrap_err();
+        assert!(
+            err.message.contains("src/pkg/broken_spec.py")
+                && err.message.contains("not attached to any `def`"),
+            "expected surfaced attachment error, got: {}",
+            err.message
+        );
+
+        // Even without `# @ verify`, an unattached `# @ requires` is surfaced cleanly.
+        let dir2 = write_temp_pkg(
+            "unattached_requires_only",
+            &[(
+                "src/pkg/stray.py",
+                r#"
+# @ requires x > 0
+
+def f(x: int) -> int:
+    return x
+"#,
+            )],
+        );
+        let err2 = collect_verify_targets(&[], &dir2).unwrap_err();
+        assert!(
+            err2.message.contains("not attached to any `def`"),
+            "expected surfaced attachment error, got: {}",
+            err2.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn monorepo_packages_get_collision_safe_dfy_gen_cache_paths() {
+        let dir = write_temp_pkg(
+            "collision_safe_cache",
+            &[
+                (
+                    "packages/a/src/common.py",
+                    r#"
+# @ verify
+# @ ensures result == 1
+def pkg_val() -> int:
+    return 1
+"#,
+                ),
+                (
+                    "packages/b/src/common.py",
+                    r#"
+# @ verify
+# @ ensures result == 2
+def pkg_val() -> int:
+    return 2
+"#,
+                ),
+            ],
+        );
+
+        let out_dir = dir.join(".leesh-cache/verify");
+        let gen_opts = VerifyOptions {
+            paths: Vec::new(),
+            root: Some(dir.clone()),
+            out: Some(out_dir.clone()),
+            jobs: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(run_gen(&gen_opts).unwrap(), 0);
+
+        let gen_a = out_dir.join("packages/a/src/common.dfy.gen");
+        let gen_b = out_dir.join("packages/b/src/common.dfy.gen");
+        assert!(gen_a.is_file(), "missing {}", gen_a.display());
+        assert!(gen_b.is_file(), "missing {}", gen_b.display());
+        let src_a = std::fs::read_to_string(&gen_a).unwrap();
+        let src_b = std::fs::read_to_string(&gen_b).unwrap();
+        assert!(src_a.contains("ensures result == 1"));
+        assert!(src_b.contains("ensures result == 2"));
+
+        if runner::resolve_dafny_bin(None, None).is_ok() {
+            assert_eq!(run_check(&gen_opts).unwrap(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transitive_changed_selects_verified_caller_when_unmarked_helper_edited() {
+        let dir = write_temp_pkg(
+            "transitive_changed",
+            &[
+                (
+                    "src/pkg/helper.py",
+                    "def bump(x: int) -> int:\n    return x + 1\n",
+                ),
+                (
+                    "src/pkg/mid.py",
+                    "from pkg.helper import bump\n\ndef bump2(x: int) -> int:\n    return bump(x)\n",
+                ),
+                (
+                    "src/pkg/caller.py",
+                    r#"
+from pkg.mid import bump2
+
+# @ verify
+# @ ensures result == x + 1
+def entry(x: int) -> int:
+    return bump2(x)
+"#,
+                ),
+                (
+                    "src/pkg/unrelated.py",
+                    r#"
+# @ verify
+# @ ensures result == x
+def id_fn(x: int) -> int:
+    return x
+"#,
+                ),
+            ],
+        );
+
+        let canon_dir = dir.canonicalize().unwrap_or(dir.clone());
+        let helper = canon_dir.join("src/pkg/helper.py");
+        let caller = canon_dir.join("src/pkg/caller.py");
+        let unrelated = canon_dir.join("src/pkg/unrelated.py");
+
+        // Initialize a temporary git repo, commit initial state, then edit unmarked `helper.py`.
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&canon_dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Edit unmarked `helper.py` in working tree.
+        std::fs::write(
+            &helper,
+            "def bump(x: int) -> int:\n    return x + 1  # edited\n",
+        )
+        .unwrap();
+
+        let all_targets = collect_verify_targets(&[], &canon_dir).unwrap();
+        assert_eq!(all_targets.len(), 2);
+        let filtered = apply_changed_filter(all_targets, &canon_dir, &Some(None)).unwrap();
+        assert_eq!(
+            filtered,
+            vec![caller],
+            "expected only caller.py via transitive import of edited helper.py (not {unrelated:?})"
+        );
+
+        // Also verify `run_lint --changed` catches a newly added orphan `.verify.dfy` sidecar!
+        std::fs::write(
+            canon_dir.join("src/pkg/orphan.verify.dfy"),
+            "predicate Orphan(x: int) { x > 0 }\n",
+        )
+        .unwrap();
+        let lint_exit = run_lint(&LintOptions {
+            paths: Vec::new(),
+            root: Some(canon_dir.clone()),
+            changed: Some(None),
+            strict: false,
+        })
+        .unwrap();
+        assert_eq!(
+            lint_exit, 1,
+            "expected lint --changed to fail on orphan sidecar"
+        );
+
+        let _ = std::fs::remove_dir_all(&canon_dir);
+    }
+
+    #[test]
+    fn analyze_proofs_detects_dead_branch_caused_by_assume_pure_axiom() {
+        let Ok(dafny_bin) = runner::resolve_dafny_bin(None, None) else {
+            return;
+        };
+        if std::process::Command::new(&dafny_bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let dir = write_temp_pkg(
+            "dead_branch_axiom",
+            &[(
+                "src/pkg/nan_guard.py",
+                r#"
+# @ assume_pure
+# @ ensures not result
+def is_nan_like(x: float) -> bool:
+    return x != x
+
+# @ verify
+# @ ensures result >= 0.0
+def sanitize(x: float) -> float:
+    if is_nan_like(x):
+        return 0.0
+    if x < 0.0:
+        return -x
+    return x
+"#,
+            )],
+        );
+
+        let py_path = dir.join("src/pkg/nan_guard.py");
+        let report = lower::lower_file_with_report(
+            &py_path,
+            "pkg/nan_guard",
+            "src/pkg/nan_guard.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+
+        let warnings = check_dead_branches_for_report(&dafny_bin, &report, Some(15));
+        assert!(
+            warnings.iter().any(|w| w.contains("then-branch")
+                && w.contains("sanitize")
+                && w.contains("unreachable")),
+            "expected dead then-branch warning for `is_nan_like` guard, got: {warnings:?}"
+        );
+        // The `x < 0.0` branch and its `else` branch are genuinely reachable -> should only have 1 dead branch!
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected exactly 1 dead branch warning (not reachable branches), got: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_summary_and_forbid_all_axioms_cover_all_three_categories() {
+        let dir = write_temp_pkg(
+            "trust_categories",
+            &[
+                (
+                    "src/pkg/ext.py",
+                    "import hashlib\ndef ext_hash(s: str) -> str:\n    return hashlib.sha256(s.encode()).hexdigest()\n",
+                ),
+                (
+                    "src/pkg/mod_a.py",
+                    r#"
+from pkg.ext import ext_hash
+
+# @ assume_pure
+# @ ensures result >= 0
+def pure_len(s: str) -> int:
+    return len(s)
+
+# @ verify
+# @ ensures result >= 0
+def run(xs: list[int], tag: str) -> int:
+    h = ext_hash(tag)
+    ys = sorted(xs)
+    return pure_len(h) + len(ys)
+"#,
+                ),
+            ],
+        );
+
+        let py_path = dir.join("src/pkg/mod_a.py");
+        let report = lower::lower_file_with_report(
+            &py_path,
+            "pkg/mod_a",
+            "src/pkg/mod_a.py",
+            vec![dir.join("src")],
+            Some(&dir),
+        )
+        .unwrap();
+
+        let json_str = render_trust_json(&[(&report, "pkg/mod_a".into())], Some(&dir)).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["totals"]["auto_axioms"], 1);
+        assert_eq!(val["totals"]["assume_pure"], 1);
+        assert_eq!(val["totals"]["generated_axioms"], 1);
+        assert_eq!(val["totals"]["total_axioms"], 3);
+        assert_eq!(val["modules"][0]["assume_pure"][0]["name"], "pure_len");
+        assert_eq!(
+            val["modules"][0]["assume_pure"][0]["ensures"][0],
+            "result >= 0"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
