@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.29.0
 
 - Added 20 opt-in rules across five independent workspace settings. See
   [Choosing stricter Python checks](docs/configuration.md#choosing-stricter-python-checks).
