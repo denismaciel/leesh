@@ -15,7 +15,7 @@ fn prepare_test(
     spec: &mut FnSpec,
     line: usize,
 ) -> Result<(), String> {
-    let domains = strategies::domains(source, f)?.unwrap_or_default();
+    let domains = strategies::domains(source, f)?.predicates();
     if f.is_async
         || f.type_params.is_some()
         || f.parameters
@@ -41,7 +41,7 @@ fn prepare_test(
     }
     if spec.assume_pure || !spec.requires.is_empty() || !spec.ensures.is_empty() {
         return Err(
-            "test domains must come from Python parameters or @given, not proof directives".into(),
+            "test domains must come from Python parameters or supported decorators, not proof directives".into(),
         );
     }
     f.decorator_list.clear();

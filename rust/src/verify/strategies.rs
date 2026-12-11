@@ -1,13 +1,55 @@
 //! Infer proof domains from a closed subset of Hypothesis, without executing Python.
+use super::ir::sanitize_ident;
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::Visitor;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+mod cases;
+mod composite;
+mod records;
+mod sequences;
 
-type Imports<'a> = HashMap<&'a str, String>;
+pub(super) enum Domain {
+    Plain,
+    Given(Vec<String>),
+    Parametrize(Vec<String>),
+}
+
+impl Domain {
+    pub(super) fn predicates(self) -> Vec<String> {
+        match self {
+            Self::Plain => vec![],
+            Self::Given(exprs) | Self::Parametrize(exprs) => exprs,
+        }
+    }
+}
+
+enum Symbol<'a> {
+    Import(String),
+    Function,
+    Composite(&'a py::StmtFunctionDef),
+    Enum(HashSet<&'a str>),
+    Record(Vec<(&'a str, &'a py::Expr)>),
+}
+
+type Imports<'a> = HashMap<&'a str, Symbol<'a>>;
+
+fn bind<'a>(imports: &mut Imports<'a>, name: &'a str, symbol: Symbol<'a>) -> Result<(), String> {
+    if let Some(previous) = imports.get(name) {
+        if matches!((previous, &symbol), (Symbol::Import(a), Symbol::Import(b)) if a == b) {
+            return Ok(());
+        }
+        return Err(format!("ambiguous or shadowed binding {name}"));
+    }
+    imports.insert(name, symbol);
+    Ok(())
+}
 
 fn resolve(expr: &py::Expr, imports: &Imports<'_>) -> Option<String> {
     match expr {
-        py::Expr::Name(n) => imports.get(n.id.as_str()).cloned(),
+        py::Expr::Name(n) => match imports.get(n.id.as_str()) {
+            Some(Symbol::Import(name)) => Some(name.clone()),
+            _ => None,
+        },
         py::Expr::Attribute(a) => Some(format!("{}.{}", resolve(&a.value, imports)?, a.attr)),
         _ => None,
     }
@@ -19,17 +61,21 @@ fn imports_before<'a>(
     body: &'a [py::Stmt],
     function: &py::StmtFunctionDef,
 ) -> Result<Imports<'a>, String> {
-    let mut imports = HashMap::new();
-    for stmt in body {
+    let mut imports = Imports::new();
+    for (i, stmt) in body.iter().enumerate() {
         match stmt {
             py::Stmt::Import(i) => {
                 for alias in &i.names {
                     let name = alias.name.as_str();
                     if let Some(local) = &alias.asname {
-                        imports.insert(local.as_str(), name.to_owned());
+                        bind(
+                            &mut imports,
+                            local.as_str(),
+                            Symbol::Import(name.to_owned()),
+                        )?;
                     } else {
                         let root = name.split('.').next().unwrap();
-                        imports.insert(root, root.to_owned());
+                        bind(&mut imports, root, Symbol::Import(root.to_owned()))?;
                     }
                 }
             }
@@ -43,30 +89,50 @@ fn imports_before<'a>(
                         Some(module) if i.level == 0 => format!("{module}.{}", alias.name),
                         _ => String::new(),
                     };
-                    imports.insert(local.as_str(), path);
+                    bind(&mut imports, local.as_str(), Symbol::Import(path))?;
                 }
             }
             py::Stmt::FunctionDef(f) if f.range == function.range && f.name == function.name => {
-                if imports.contains_key("int") || imports.contains_key("bool") {
-                    return Err("@given requires unshadowed int and bool annotations".into());
+                if ["int", "bool", "str", "list", "tuple"]
+                    .iter()
+                    .any(|name| imports.contains_key(name))
+                {
+                    return Err("@given requires unshadowed builtin annotations".into());
+                }
+                if imports.values().any(|s| matches!(s, Symbol::Composite(_))) {
+                    // Composite bodies resolve globals when the test runs.
+                    // Refuse subsequent statements that could change those bindings.
+                    for later in &body[i..] {
+                        let py::Stmt::FunctionDef(other) = later else {
+                            return Err("unsupported module binding after composite test".into());
+                        };
+                        if imports.contains_key(other.name.as_str()) {
+                            return Err("shadowed composite binding".into());
+                        }
+                        if other.range != function.range {
+                            check_header(other)?;
+                            check_decorators(&imports, other)?;
+                        }
+                    }
                 }
                 return Ok(imports);
             }
             py::Stmt::FunctionDef(f) => {
-                // Earlier decorators, defaults and annotations execute at definition time.
-                // Accept previous @given tests under exactly the same restrictions.
-                if !f.decorator_list.is_empty() {
-                    infer(&imports, f)?;
-                }
-                let mut check = DynamicHeader(false);
-                check.visit_parameters(&f.parameters);
-                if let Some(ret) = &f.returns {
-                    check.visit_annotation(ret);
-                }
-                if check.0 {
-                    return Err("cannot resolve @given after a dynamic binding".into());
-                }
-                imports.insert(f.name.as_str(), String::new());
+                check_header(f)?;
+                let symbol = if let [d] = f.decorator_list.as_slice()
+                    && resolve(&d.expression, &imports).as_deref()
+                        == Some("hypothesis.strategies.composite")
+                {
+                    Symbol::Composite(f)
+                } else {
+                    check_decorators(&imports, f)?;
+                    Symbol::Function
+                };
+                bind(&mut imports, f.name.as_str(), symbol)?;
+            }
+            py::Stmt::ClassDef(class) => {
+                let symbol = records::declaration(&imports, class)?;
+                bind(&mut imports, class.name.as_str(), symbol)?;
             }
             py::Stmt::Expr(e) if matches!(e.value.as_ref(), py::Expr::StringLiteral(_)) => {}
             _ => return Err("cannot resolve @given after unsupported module statements".into()),
@@ -75,10 +141,55 @@ fn imports_before<'a>(
     Err("@given requires a module-level function".into())
 }
 
-struct DynamicHeader(bool);
-impl<'a> Visitor<'a> for DynamicHeader {
+fn check_header(f: &py::StmtFunctionDef) -> Result<(), String> {
+    let mut check = DynamicHeader(false, None);
+    check.visit_parameters(&f.parameters);
+    if let Some(ret) = &f.returns {
+        check.visit_annotation(ret);
+    }
+    if check.0 {
+        return Err("cannot resolve strategies after a dynamic binding".into());
+    }
+    Ok(())
+}
+
+// Inspect other targets only for dynamic bindings. Their strategy types and
+// bounds must not affect a separately selected proof.
+fn check_decorators(imports: &Imports<'_>, f: &py::StmtFunctionDef) -> Result<(), String> {
+    for decorator in &f.decorator_list {
+        let Some(call) = decorator.expression.as_call_expr() else {
+            return Err("unsupported decorator in test module".into());
+        };
+        if !matches!(
+            resolve(&call.func, imports).as_deref(),
+            Some("hypothesis.given" | "pytest.mark.parametrize")
+        ) {
+            return Err("unsupported decorator in test module".into());
+        }
+        let mut check = DynamicHeader(false, Some(imports));
+        check.visit_arguments(&call.arguments);
+        if check.0 {
+            return Err("cannot resolve strategies after a dynamic decorator".into());
+        }
+    }
+    Ok(())
+}
+
+struct DynamicHeader<'a>(bool, Option<&'a Imports<'a>>);
+impl<'a> Visitor<'a> for DynamicHeader<'_> {
     fn visit_expr(&mut self, expr: &'a py::Expr) {
-        self.0 |= matches!(expr, py::Expr::Named(_) | py::Expr::Call(_));
+        self.0 |= match expr {
+            py::Expr::Named(_) => true,
+            py::Expr::Call(c) => !self.1.is_some_and(|imports| {
+                resolve(&c.func, imports)
+                    .is_some_and(|name| name.starts_with("hypothesis.strategies."))
+                    || matches!(
+                        ident(&c.func).and_then(|n| imports.get(n)),
+                        Some(Symbol::Composite(_))
+                    )
+            }),
+            _ => false,
+        };
         py::visitor::walk_expr(self, expr);
     }
 }
@@ -127,30 +238,24 @@ fn integers(name: &str, args: &py::Arguments, out: &mut Vec<String>) -> Result<(
     Ok(())
 }
 
-pub(super) fn domains(
-    source: &str,
-    function: &py::StmtFunctionDef,
-) -> Result<Option<Vec<String>>, String> {
+pub(super) fn domains(source: &str, function: &py::StmtFunctionDef) -> Result<Domain, String> {
     if function.decorator_list.is_empty() {
-        return Ok(None);
+        return Ok(Domain::Plain);
     }
     let module = ruff_python_parser::parse_module(source).map_err(|e| e.to_string())?;
     let imports = imports_before(&module.syntax().body, function)?;
-    infer(&imports, function).map(Some)
+    infer(&imports, function)
 }
 
-fn infer(imports: &Imports<'_>, function: &py::StmtFunctionDef) -> Result<Vec<String>, String> {
+fn infer(imports: &Imports<'_>, function: &py::StmtFunctionDef) -> Result<Domain, String> {
     let [decorator] = function.decorator_list.as_slice() else {
-        return Err("only a single @given decorator is supported".into());
+        return Err(
+            "only a single @given or @pytest.mark.parametrize decorator is supported".into(),
+        );
     };
     let Some(given) = decorator.expression.as_call_expr() else {
-        return Err("expected @given(...)".into());
+        return Err("expected @given(...) or @pytest.mark.parametrize(...)".into());
     };
-    if resolve(&given.func, imports).as_deref() != Some("hypothesis.given")
-        || !given.arguments.args.is_empty()
-    {
-        return Err("expected imported hypothesis.given with named strategies".into());
-    }
     let params = &function.parameters;
     if function.is_async
         || function.type_params.is_some()
@@ -162,10 +267,39 @@ fn infer(imports: &Imports<'_>, function: &py::StmtFunctionDef) -> Result<Vec<St
         || params.args.iter().any(|p| p.default.is_some())
     {
         return Err(
-            "@given requires ordinary positional-or-keyword parameters without defaults".into(),
+            "test requires ordinary positional-or-keyword parameters without defaults".into(),
         );
     }
+    let names = params
+        .args
+        .iter()
+        .map(|p| sanitize_ident(p.name().as_str()))
+        .collect::<HashSet<_>>();
+    if names.len() != params.args.len() {
+        return Err("ambiguous test parameter names after Dafny renaming".into());
+    }
+    match resolve(&given.func, imports).as_deref() {
+        Some("pytest.mark.parametrize") => {
+            return cases::parametrize(imports, params, &given.arguments).map(Domain::Parametrize);
+        }
+        Some("hypothesis.given")
+            if given.arguments.args.is_empty() || given.arguments.keywords.is_empty() => {}
+        _ => {
+            return Err(
+                "expected @pytest.mark.parametrize or @given with positional or named strategies"
+                    .into(),
+            );
+        }
+    }
     let mut strategies = HashMap::new();
+    if !given.arguments.args.is_empty() {
+        if given.arguments.args.len() != params.args.len() {
+            return Err("positional @given must cover exactly the function parameters".into());
+        }
+        for (p, arg) in params.args.iter().zip(&given.arguments.args) {
+            strategies.insert(p.name().as_str(), arg);
+        }
+    }
     for kw in &given.arguments.keywords {
         let Some(name) = &kw.arg else {
             return Err("@given does not support unpacking".into());
@@ -180,28 +314,131 @@ fn infer(imports: &Imports<'_>, function: &py::StmtFunctionDef) -> Result<Vec<St
     let mut predicates = Vec::new();
     for p in &params.args {
         let name = p.name().as_str();
-        let strategy = strategies
+        let expr = strategies
             .get(name)
-            .and_then(|e| e.as_call_expr())
-            .ok_or_else(|| format!("expected @given strategy call for {name}"))?;
+            .ok_or_else(|| format!("missing strategy for {name}"))?;
         let annotation = p
             .annotation()
-            .and_then(|e| e.as_name_expr())
-            .map(|n| n.id.as_str());
-        match (resolve(&strategy.func, imports).as_deref(), annotation) {
-            (Some("hypothesis.strategies.integers"), Some("int")) => {
-                integers(name, &strategy.arguments, &mut predicates)?
-            }
-            (Some("hypothesis.strategies.booleans"), Some("bool"))
-                if strategy.arguments.is_empty() => {}
-            _ => {
-                return Err(format!(
-                    "unsupported @given strategy or mismatched annotation for {name}"
-                ));
-            }
-        }
+            .ok_or_else(|| format!("missing annotation for {name}"))?;
+        let target = super::ir::sanitize_ident(name);
+        predicates.extend(strategy(imports, &target, annotation, expr, 0)?);
     }
-    Ok(predicates)
+    Ok(Domain::Given(predicates))
+}
+
+fn ident(expr: &py::Expr) -> Option<&str> {
+    expr.as_name_expr().map(|n| n.id.as_str())
+}
+
+fn strategy(
+    imports: &Imports<'_>,
+    target: &str,
+    annotation: &py::Expr,
+    expr: &py::Expr,
+    depth: usize,
+) -> Result<Vec<String>, String> {
+    if depth > 16 {
+        return Err("strategy nesting limit exceeded".into());
+    }
+    let call = expr
+        .as_call_expr()
+        .ok_or_else(|| format!("expected strategy call for {target}"))?;
+    let args = &call.arguments;
+    if let Some(Symbol::Composite(f)) = ident(&call.func).and_then(|name| imports.get(name)) {
+        if depth != 0 || !args.is_empty() {
+            return Err("expected a top-level composite without arguments".into());
+        }
+        return composite::predicates(imports, target, annotation, f);
+    }
+    match resolve(&call.func, imports).as_deref() {
+        Some("hypothesis.strategies.integers") if ident(annotation) == Some("int") => {
+            let mut out = Vec::new();
+            integers(target, args, &mut out)?;
+            Ok(out)
+        }
+        Some("hypothesis.strategies.booleans")
+            if ident(annotation) == Some("bool") && args.is_empty() =>
+        {
+            Ok(vec![])
+        }
+        Some("hypothesis.strategies.text") => {
+            sequences::sequence(imports, target, annotation, args, true, depth)
+        }
+        Some("hypothesis.strategies.lists") => {
+            sequences::sequence(imports, target, annotation, args, false, depth)
+        }
+        Some("hypothesis.strategies.builds") => {
+            let [record, positional @ ..] = args.args.as_slice() else {
+                return Err("builds() requires a record".into());
+            };
+            let mut out = vec![];
+            for field in records::parts(
+                imports,
+                target,
+                annotation,
+                record,
+                positional,
+                &args.keywords,
+            )? {
+                out.extend(strategy(
+                    imports,
+                    &field.target,
+                    field.ty,
+                    field.value,
+                    depth + 1,
+                )?);
+            }
+            Ok(out)
+        }
+        Some("hypothesis.strategies.one_of")
+            if args.keywords.is_empty() && !args.args.is_empty() =>
+        {
+            let mut alternatives = vec![];
+            let choices = match args.args.as_slice() {
+                [xs @ (py::Expr::List(_) | py::Expr::Tuple(_))] => cases::values(xs)?,
+                xs => xs,
+            };
+            for arg in choices {
+                let terms = strategy(imports, target, annotation, arg, depth + 1)?;
+                if terms.is_empty() {
+                    alternatives.push("true".to_owned());
+                } else {
+                    alternatives.push(format!("({})", terms.join(" && ")));
+                }
+            }
+            if alternatives.iter().any(|a| a == "true") {
+                return Ok(vec![]);
+            }
+            Ok(vec![format!("({})", alternatives.join(" || "))])
+        }
+        Some("hypothesis.strategies.just" | "hypothesis.strategies.sampled_from")
+            if args.keywords.is_empty() && args.args.len() == 1 =>
+        {
+            let expr = &args.args[0];
+            let values =
+                if resolve(&call.func, imports).as_deref() == Some("hypothesis.strategies.just") {
+                    args.args.as_slice()
+                } else if let Some(name) = ident(expr)
+                    && ident(annotation) == Some(name)
+                    && matches!(imports.get(name), Some(Symbol::Enum(_)))
+                {
+                    return Ok(vec![]);
+                } else {
+                    cases::values(expr)?
+                };
+            let alternatives = values
+                .iter()
+                .map(|value| {
+                    cases::literal(imports, annotation, value)
+                        .map(|literal| format!("{target} == {literal}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(vec![format!("({})", alternatives.join(" || "))])
+        }
+        _ => Err(format!(
+            "unsupported @given strategy or mismatched annotation for {target}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -215,7 +452,10 @@ mod tests {
         let py::Stmt::FunctionDef(f) = module.syntax().body.last().unwrap() else {
             panic!("expected function")
         };
-        domains(source, f)
+        domains(source, f).map(|d| match d {
+            Domain::Plain => None,
+            other => Some(other.predicates()),
+        })
     }
 
     #[test]
@@ -278,7 +518,8 @@ def test_example(n: int, flag: bool, m: int): pass"
             "@given(n=st.integers())\ndef f(n: int = 0)",
             "@given(n=st.integers())\ndef f(n: int, other: int)",
             "@given(other=st.integers())\ndef f(n: int)",
-            "@given(st.integers())\ndef f(n: int)",
+            "@given(st.integers())\ndef f(n: int, m: int)",
+            "@given(st.integers(), m=st.integers())\ndef f(n: int, m: int)",
             "@given(**x)\ndef f(n: int)",
             "@given(n=st.booleans(False))\ndef f(n: bool)",
             "@given(n=st.integers())\n@custom\ndef f(n: int)",

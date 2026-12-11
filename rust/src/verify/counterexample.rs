@@ -129,7 +129,10 @@ fn regression_call(
     {
         return None;
     }
-    let suffix = if super::strategies::domains(source, f).ok()?.is_some() {
+    let suffix = if matches!(
+        super::strategies::domains(source, f).ok()?,
+        super::strategies::Domain::Given(_)
+    ) {
         ".hypothesis.inner_test"
     } else {
         ""
