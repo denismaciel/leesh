@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from conftest import Project, binary_path
+
+from benchmarks.python_proofs import main
+
+
+def report(path: Path, **statuses: str) -> Path:
+    rows = []
+    for name, status in statuses.items():
+        row: dict[str, object] = {
+            "target": f"src/example.py::{name}",
+            "status": status,
+            "diagnostic": "private source snippet",
+        }
+        if status != "blocked":
+            row["verified"] = {"passed": 2, "failed": 1}.get(status, 0)
+        rows.append(row)
+    path.write_text(json.dumps({"schema": 1, "mode": "auto", "targets": rows}))
+    return path
+
+
+def test_baseline_tracks_individual_targets_not_just_totals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", proof="passed", other="empty", bad="failed", unknown="blocked")
+    baseline = tmp_path / "local/baseline.json"
+    args = ["--openlexi-report", str(raw)]
+    assert main([*args, "--write-baseline", str(baseline)]) == 0
+    assert "private source snippet" not in baseline.read_text()
+    checked = [*args, "--baseline", str(baseline)]
+    assert main(checked) == 0
+    assert main([*checked, "--fail-on-failure"]) == 1
+    assert main(args) == 1
+    capsys.readouterr()
+    report(raw, proof="empty", other="passed", bad="failed", unknown="blocked")
+    assert main(checked) == 1
+    output = capsys.readouterr().out
+    assert "1/4 verified (25.00%)" in output
+    assert "1 no obligations, 1 failed, 1 blocked" in output
+    assert "on passing targets: 2, on failing targets: 1" in output
+    assert "REGRESSION openlexi src/example.py::proof: passed -> empty" in output
+    assert "CHANGE openlexi src/example.py::other: empty -> passed" in output
+
+
+def test_missing_and_new_failed_targets_are_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", dropped="blocked", kept="passed")
+    baseline = tmp_path / "base"
+    args = ["--coverwatch-report", str(raw)]
+    assert main([*args, "--write-baseline", str(baseline)]) == 0
+    report(raw, new="failed", kept="passed")
+    assert main([*args, "--baseline", str(baseline)]) == 1
+    output = capsys.readouterr().out
+    assert "blocked -> removed" in output
+    assert "new -> failed" in output
+    assert main(["--openlexi-report", str(raw), "--baseline", str(baseline)]) == 2
+
+
+def test_gate_is_per_project_and_counts_all_targets(tmp_path: Path) -> None:
+    a = report(tmp_path / "a", a="passed", b="passed", c="passed", d="passed", e="blocked")
+    b = report(tmp_path / "b", a="passed", b="passed", c="passed", d="empty")
+    args = ["--openlexi-report", str(a), "--min-verified-percent", "80"]
+    assert main(args) == 0
+    report(a, a="passed", b="passed", c="passed", d="passed", e="passed")
+    assert main([*args, "--coverwatch-report", str(b)]) == 1
+
+
+def test_zero_obligations_never_counts_as_proved(tmp_path: Path) -> None:
+    raw = report(tmp_path / "report", f="passed")
+    data = json.loads(raw.read_text())
+    data["targets"][0]["verified"] = 0
+    raw.write_text(json.dumps(data))
+    assert main(["--openlexi-report", str(raw), "--min-verified-percent", "1"]) == 1
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [{"target": "one", "status": "unrecognized"}],
+        [{"target": "one", "status": "passed", "verified": True}],
+        [{"target": "one", "status": "passed", "verified": 1, "axioms": ["unsafe"]}],
+        [{"target": "dup", "status": "blocked"}] * 2,
+    ],
+)
+def test_invalid_report_does_not_replace_baseline(tmp_path: Path, rows: list[object]) -> None:
+    raw = tmp_path / "raw"
+    raw.write_text(json.dumps({"schema": 1, "mode": "auto", "targets": rows}))
+    base = tmp_path / "base"
+    base.write_text("before")
+    assert main(["--coverwatch-report", str(raw), "--write-baseline", str(base)]) == 2
+    assert base.read_text() == "before"
+
+
+def test_real_auto_discovery_and_explicit_scope(project: Project, tmp_path: Path) -> None:
+    if not (os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")):
+        pytest.skip("Dafny unavailable")
+    core = "src/openlexi/domains/order/core.py"
+    policy = "src/openlexi/domains/order/nested/policy.py"
+    model = "src/openlexi/domains/order/model.py"
+    project.write(
+        {
+            "pyproject.toml": '[project]\nname = "openlexi"\n',
+            core: "def square(n: int) -> int:\n    assert n * n >= 0\n    return n * n\n",
+            policy: "def identity(n: int) -> int:\n    return n\n",
+            model: "def bad(n: int) -> int:\n    assert n > 0\n    return n\n",
+        }
+    )
+    base = tmp_path / "base.json"
+    before = {p for p in project.root.rglob("*") if p.is_file()}
+    args = [
+        "--binary",
+        str(binary_path()),
+        "--openlexi",
+        str(project.root),
+        "--coverwatch",
+        str(project.root),
+        "--jobs",
+        "1",
+    ]
+    assert main([*args, "--write-baseline", str(base)]) == 0
+    data = json.loads(base.read_text())["consumers"]
+    assert data["openlexi"] == {f"{core}::square": "passed", f"{policy}::identity": "empty"}
+    assert data["coverwatch"] == {**data["openlexi"], f"{model}::bad": "failed"}
+    assert {p for p in project.root.rglob("*") if p.is_file()} == before | {base}
