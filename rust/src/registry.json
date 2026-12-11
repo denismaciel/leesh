@@ -87,7 +87,47 @@
   {
     "code": "LIT209",
     "name": "untyped-core",
-    "documentation": "Core or port code omits type annotations or uses untyped escape hatches.\n\nEvery parameter (except `self` and `cls`) and return type in core and port\nmodules must be annotated, because unannotated signatures hide capabilities\n(LIT207) and boolean flags (LIT401). `Any`, unparameterized containers\n(`dict`, `list`, `set`, `tuple`, `frozenset`, `Mapping`, `Sequence`), and\n`TypedDict` classes are also reported: parse external data into typed\nfrozen dataclasses at a boundary."
+    "documentation": "Core or port code omits type annotations or uses untyped escape hatches.\n\nEvery parameter (except method receivers) and return type in core and port\nmodules must be annotated, because unannotated signatures hide capabilities\n(LIT207) and boolean flags (LIT401). `Any`, unparameterized containers\n(`dict`, `list`, `set`, `tuple`, `frozenset`, `Mapping`, `Sequence`), and\n`TypedDict` classes are also reported: parse external data into typed\nfrozen dataclasses at a boundary. Local type aliases and protocol fields are checked too."
+  },
+  {
+    "code": "LIT210",
+    "name": "type-suppression",
+    "documentation": "Core or port code disables type checking.\n\nOpt in with `workspace.strict_typing`. Remove no_type_check or use a narrow diagnostic code instead of a blanket type ignore."
+  },
+  {
+    "code": "LIT211",
+    "name": "local-any",
+    "documentation": "A core or port annotation introduces dynamic typing.\n\nOpt in with `workspace.strict_typing`. Give function-local annotations concrete types."
+  },
+  {
+    "code": "LIT212",
+    "name": "open-callable",
+    "documentation": "A core or port signature accepts arbitrary arguments.\n\nOpt in with `workspace.strict_typing`. Spell out the callable parameters or define a callback protocol."
+  },
+  {
+    "code": "LIT213",
+    "name": "opaque-payload",
+    "documentation": "A public core API exposes a string-keyed object bag.\n\nOpt in with `workspace.immutable_signatures`. Parse dict[str, object] and equivalent Mapping payloads into typed records at the boundary."
+  },
+  {
+    "code": "LIT214",
+    "name": "mutable-input",
+    "documentation": "A public core parameter requires a mutable collection.\n\nOpt in with `workspace.immutable_signatures`. Use a read-only interface such as Sequence or Mapping. Annotations describe capabilities, not runtime immutability."
+  },
+  {
+    "code": "LIT215",
+    "name": "mutable-output",
+    "documentation": "A public core return type exposes a mutable collection.\n\nOpt in with `workspace.immutable_signatures`. Return tuples, frozensets or immutable records."
+  },
+  {
+    "code": "LIT216",
+    "name": "union-match",
+    "documentation": "A match on a closed local union hides a variant.\n\nOpt in with `workspace.strict_typing`. Match each local class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage."
+  },
+  {
+    "code": "LIT217",
+    "name": "untyped-api",
+    "documentation": "A public shell or adapter API lacks annotations.\n\nOpt in with `workspace.strict_typing`. Annotate parameters and the return type of public functions and methods."
   },
   {
     "code": "LIT301",
@@ -122,7 +162,7 @@
   {
     "code": "LIT307",
     "name": "broad-except",
-    "documentation": "Code outside the edges swallows broad exceptions.\n\nBare `except:`, `except BaseException:`, and `except Exception:` hide bugs\nand turn failures into silent wrong behavior. Outside boundary, router and\ntest modules, catch specific exception types or handle broad failures at\nthe edge. Handlers whose final statement is a `raise` (cleanup and re-raise\nor error translation) are allowed."
+    "documentation": "Code outside the edges swallows broad exceptions.\n\nBare `except:`, `except BaseException:`, and `except Exception:` hide bugs\nand turn failures into silent wrong behavior. Outside boundary, router and\ntest modules, catch specific exception types or handle broad failures at\nthe edge. Handlers that propagate or translate failures on all paths are allowed. Broad contextlib.suppress calls are also reported with `workspace.python_quality`."
   },
   {
     "code": "LIT308",
@@ -133,6 +173,26 @@
     "code": "LIT309",
     "name": "test-hygiene",
     "documentation": "Tests sleep on real time, or (in strict mode) unit tests import adapters.\n\n`time.sleep` makes tests slow and flaky; inject a clock or synchronize\nexplicitly. With `workspace.strict = true`, unit tests (layer `test`) may\nnot import concrete adapter modules; integration, contract, e2e, and\nadapter tests belong in the `integration_test` layer (configurable via\n`[layouts.<name>]`)."
+  },
+  {
+    "code": "LIT310",
+    "name": "exception-chain",
+    "documentation": "A translated exception omits its cause.\n\nOpt in with `workspace.python_quality`. Use raise ... from exc to retain the cause or from None to suppress it deliberately."
+  },
+  {
+    "code": "LIT311",
+    "name": "zip-length",
+    "documentation": "A zip call omits an explicit length policy.\n\nOpt in with `workspace.python_quality`. Choose strict=True for aligned inputs or strict=False for intentional truncation."
+  },
+  {
+    "code": "LIT312",
+    "name": "implicit-return",
+    "documentation": "A value-returning function can fall through.\n\nOpt in with `workspace.python_quality`. Return a value or raise explicitly on every path."
+  },
+  {
+    "code": "LIT313",
+    "name": "import-io",
+    "documentation": "Module initialization performs I/O.\n\nOpt in with `workspace.python_quality`. Move work into a function or an explicit entrypoint."
   },
   {
     "code": "LIT401",
@@ -163,6 +223,41 @@
     "code": "LIT406",
     "name": "explicit-arguments",
     "documentation": "Public core/port signatures or records define defaults (opt-in via `workspace.strict`).\n\nEnabled with `workspace.strict = true`. Default values hide caller\nobligations and let refactors silently drop arguments. Make callers pass\nevery argument on public core and port functions and every core/port record\nfield explicitly. Private helpers, lambdas, Protocol methods, exception\n`__init__` methods, `ClassVar` attributes, and `field(init=False)` fields\nare exempt."
+  },
+  {
+    "code": "LIT407",
+    "name": "ambiguous-arguments",
+    "documentation": "A public core function takes interchangeable positional arguments.\n\nOpt in with `workspace.domain_modeling`. Use keyword-only arguments for repeated simple parameter types so swapping values is visible."
+  },
+  {
+    "code": "LIT408",
+    "name": "positional-record",
+    "documentation": "A core dataclass exposes positional fields.\n\nOpt in with `workspace.record_style`. Use dataclass(kw_only=True) or mark individual fields keyword-only."
+  },
+  {
+    "code": "LIT409",
+    "name": "flagged-result",
+    "documentation": "A public core function returns a boolean paired with an optional value.\n\nOpt in with `workspace.domain_modeling`. Replace tuple[bool, T | None] with distinct variants that carry only the data available in each case."
+  },
+  {
+    "code": "LIT410",
+    "name": "unslotted-record",
+    "documentation": "A core dataclass omits slots.\n\nOpt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary."
+  },
+  {
+    "code": "LIT411",
+    "name": "enum-string",
+    "documentation": "Core code compares an enum parameter to a string.\n\nOpt in with `workspace.domain_modeling`. Compare against a member of the local enum."
+  },
+  {
+    "code": "LIT412",
+    "name": "shell-flag",
+    "documentation": "A public shell function branches directly on a boolean parameter.\n\nOpt in with `workspace.domain_modeling`. Split the actions or pass an explicit policy enum."
+  },
+  {
+    "code": "LIT413",
+    "name": "ambiguous-result",
+    "documentation": "A core record combines a success flag with optional failure information.\n\nOpt in with `workspace.domain_modeling`. Use distinct success and failure variants so inconsistent outcomes cannot be constructed."
   },
   {
     "code": "LIT501",

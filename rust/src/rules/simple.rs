@@ -55,7 +55,7 @@ fn could_be_adapter_construction(
 pub(super) fn check(
     file: &FileContext<'_>,
     policy: &Policy,
-    parsed_all: Option<&(Node, symbols::Symbols)>,
+    view: &annotations::View,
     out: &mut Vec<Finding>,
     deferred: &mut DeferredLocal,
 ) {
@@ -404,10 +404,10 @@ pub(super) fn check(
         }
     }
     if core {
-        boolean_policy(file, policy, parsed_all, out);
+        boolean_policy(file, policy, view, out);
     }
     if inner {
-        frozen_values(file, out);
+        frozen_values(file, view, out);
     }
 }
 
@@ -472,17 +472,10 @@ pub(super) fn check_deferred(file: &Source, w: &Workspace, out: &mut Vec<Finding
 fn boolean_policy(
     file: &FileContext<'_>,
     policy: &Policy,
-    parsed_all: Option<&(Node, symbols::Symbols)>,
+    view: &annotations::View,
     out: &mut Vec<Finding>,
 ) {
-    let owned_nodes;
-    let (nodes, syms): (&[&Node], &symbols::Symbols) = match parsed_all {
-        Some((tree, syms)) => {
-            owned_nodes = walk(tree);
-            (&owned_nodes, syms)
-        }
-        None => (file.nodes, file.symbols),
-    };
+    let (nodes, syms, aliases) = (view.nodes, view.syms, &view.aliases);
     for &n in nodes {
         let k = kind(n);
         if (k != "FunctionDef" && k != "AsyncFunctionDef") || s(n, "name").starts_with('_') {
@@ -490,7 +483,7 @@ fn boolean_policy(
         }
         for a in parameters(n) {
             let arg_name = s(a, "arg");
-            if arg_name != "self" && arg_name != "cls" && has_bool(child(a, "annotation"), syms) {
+            if aliases.has_bool(child(a, "annotation"), syms) {
                 add(
                     out,
                     file,
@@ -500,7 +493,7 @@ fn boolean_policy(
                 );
             }
         }
-        if has_bool(child(n, "returns"), syms)
+        if aliases.has_bool(child(n, "returns"), syms)
             && !policy
                 .predicate_prefixes
                 .iter()
@@ -516,64 +509,6 @@ fn boolean_policy(
                     s(n, "name")
                 ),
             );
-        }
-    }
-}
-
-fn has_bool(n: &Node, syms: &symbols::Symbols) -> bool {
-    if n.is_null() {
-        return false;
-    }
-    match kind(n) {
-        "BinOp" if kind(child(n, "op")) == "BitOr" => {
-            has_bool(child(n, "left"), syms) || has_bool(child(n, "right"), syms)
-        }
-        "Subscript" => {
-            let v = child(n, "value");
-            let ident = if kind(v) == "Name" {
-                s(v, "id")
-            } else {
-                s(v, "attr")
-            };
-            if ident == "Annotated"
-                || syms.any(v, |r| {
-                    r == "typing.Annotated" || r == "typing_extensions.Annotated"
-                })
-            {
-                let sl = child(n, "slice");
-                let first = if kind(sl) == "Tuple" {
-                    items(sl, "elts").first().unwrap_or(sl)
-                } else {
-                    sl
-                };
-                return has_bool(first, syms);
-            }
-            if matches!(ident, "Union" | "Optional")
-                || syms.any(v, |r| {
-                    matches!(
-                        r,
-                        "typing.Union"
-                            | "typing.Optional"
-                            | "typing_extensions.Union"
-                            | "typing_extensions.Optional"
-                    )
-                })
-            {
-                let sl = child(n, "slice");
-                if kind(sl) == "Tuple" {
-                    items(sl, "elts").iter().any(|e| has_bool(e, syms))
-                } else {
-                    has_bool(sl, syms)
-                }
-            } else {
-                false
-            }
-        }
-        _ => {
-            if syms.contains(n, "builtins.bool") {
-                return true;
-            }
-            kind(n) == "Name" && s(n, "id") == "bool"
         }
     }
 }
@@ -642,7 +577,7 @@ const MUTABLE_TYPES: &[&str] = &[
 ];
 
 #[inline]
-fn mutable(syms: &symbols::Symbols, n: &Node) -> bool {
+pub(super) fn mutable(syms: &symbols::Symbols, n: &Node) -> bool {
     syms.any(n, |v| MUTABLE_TYPES.contains(&v))
 }
 
@@ -651,31 +586,23 @@ fn mutable_factory(syms: &symbols::Symbols, v: &Node) -> bool {
         && syms.only(child(v, "func"), "dataclasses.field")
         && items(v, "keywords").iter().any(|kw| {
             let f = child(kw, "value");
-            s(kw, "arg") == "default_factory"
-                && (mutable(syms, f)
-                    || (kind(f) == "Lambda"
-                        && matches!(
-                            kind(child(f, "body")),
-                            "List" | "Dict" | "Set" | "ListComp" | "DictComp" | "SetComp"
-                        )))
+            if s(kw, "arg") != "default_factory" {
+                return false;
+            }
+            if kind(f) != "Lambda" {
+                return mutable(syms, f);
+            }
+            let body = child(f, "body");
+            match kind(body) {
+                "List" | "Dict" | "Set" | "ListComp" | "DictComp" | "SetComp" => true,
+                "Call" => mutable(syms, child(body, "func")),
+                _ => false,
+            }
         })
 }
 
-fn collect_ids(n: &Node, out: &mut HashSet<usize>) {
-    out.insert(ast::id(n));
-    for_each_child(n, |c| collect_ids(c, out));
-}
-
-fn frozen_values(file: &FileContext<'_>, out: &mut Vec<Finding>) {
-    let parsed = capabilities::parsed_annotations(file.tree, file.nodes, file.package, "AnnAssign");
-    let owned_nodes;
-    let (nodes, syms): (&[&Node], &symbols::Symbols) = match &parsed {
-        Some((tree, syms)) => {
-            owned_nodes = walk(tree);
-            (&owned_nodes, syms)
-        }
-        None => (file.nodes, file.symbols),
-    };
+fn frozen_values(file: &FileContext<'_>, view: &annotations::View, out: &mut Vec<Finding>) {
+    let (nodes, syms, aliases) = (view.nodes, view.syms, &view.aliases);
     let mut initializing: Option<HashSet<usize>> = None;
     for &n in nodes {
         let k = kind(n);
@@ -683,15 +610,8 @@ fn frozen_values(file: &FileContext<'_>, out: &mut Vec<Finding>) {
             let func = child(n, "func");
             let is_setattr = syms.only(func, "builtins.object.__setattr__");
             if is_setattr || syms.only(func, "builtins.object.__delattr__") {
-                let init_set = initializing.get_or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    for &m in nodes {
-                        if kind(m) == "FunctionDef" && s(m, "name") == "__post_init__" {
-                            collect_ids(m, &mut set);
-                        }
-                    }
-                    set
-                });
+                let init_set =
+                    initializing.get_or_insert_with(|| strict::post_init_nodes(nodes, "Call"));
                 let is_self_init = is_setattr
                     && init_set.contains(&ast::id(n))
                     && items(n, "args")
@@ -708,12 +628,18 @@ fn frozen_values(file: &FileContext<'_>, out: &mut Vec<Finding>) {
                 }
             }
         } else if k == "ClassDef" {
-            frozen(file, syms, n, out);
+            frozen(file, syms, aliases, n, out);
         }
     }
 }
 
-fn frozen(file: &FileContext<'_>, syms: &symbols::Symbols, n: &Node, out: &mut Vec<Finding>) {
+fn frozen(
+    file: &FileContext<'_>,
+    syms: &symbols::Symbols,
+    aliases: &annotations::Aliases,
+    n: &Node,
+    out: &mut Vec<Finding>,
+) {
     let mut has_dataclass = false;
     let mut is_frozen = false;
     for d in items(n, "decorator_list") {
@@ -759,7 +685,7 @@ fn frozen(file: &FileContext<'_>, syms: &symbols::Symbols, n: &Node, out: &mut V
             continue;
         }
         let mut has_mut = false;
-        capabilities::visit_annotation_nodes(a, syms, &mut |node| {
+        aliases.visit_data(a, syms, &mut |node| {
             if !has_mut && mutable(syms, node) {
                 has_mut = true;
             }

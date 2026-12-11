@@ -35,7 +35,7 @@ def test_lit401_rejects_boolean_policy_types(project: Project, source: str) -> N
         "def is_allowed(amount: int) -> bool: ...",
         "def has_funds(amount: int) -> bool: ...",
         "def _helper(flag: bool) -> bool: ...",
-        "def plan(self, cls) -> object: ...",
+        "def plan(self: int, cls: int) -> object: ...",
     ],
 )
 def test_lit401_allows_predicates_and_private_helpers(project: Project, source: str) -> None:

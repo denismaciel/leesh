@@ -373,10 +373,26 @@ pub fn parse(source: &str) -> Result<Node, ParseFailure> {
     })?;
     drop(parser_span);
     let _span = crate::profile::span("ast_adapter");
+    // Keep only blanket suppressions. Ruff distinguishes comments from string contents.
+    let mut ignores = Vec::new();
+    if source.contains("ignore") {
+        for token in parsed.tokens().iter().filter(|t| t.kind().is_comment()) {
+            let text = source[token.range()].trim_start_matches('#').trim();
+            if let Some(tail) = text
+                .strip_prefix("type:")
+                .map(str::trim_start)
+                .and_then(|v| v.strip_prefix("ignore"))
+                && !tail.trim_start().starts_with('[')
+                && !tail.starts_with(char::is_alphanumeric)
+            {
+                ignores.push(adapter.node("TypeIgnore", token.range(), vec![]));
+            }
+        }
+    }
     Ok(adapter.node(
         "Module",
         parsed.syntax().range,
-        node_fields!({"body":adapter.stmts(&parsed.syntax().body),"type_ignores":Vec::<Node>::new()}),
+        node_fields!({"body":adapter.stmts(&parsed.syntax().body),"type_ignores":ignores}),
     ))
 }
 pub fn parse_expression(source: &str) -> Option<Node> {

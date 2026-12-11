@@ -1,10 +1,79 @@
 use super::*;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Origin<'a> {
     borrowed: Option<&'a str>,
     members: Option<&'a str>,
     kind: Option<&'a str>,
+    member_annotation: Option<&'a Node>,
+}
+
+impl Origin<'_> {
+    // Mapping iteration yields keys. The value annotation only describes
+    // subscripts, get() and values().
+    fn iterated(mut self) -> Self {
+        if matches!(
+            self.kind,
+            Some("builtins.dict" | "typing.Mapping" | "collections.abc.Mapping")
+        ) {
+            self.member_annotation = None;
+        }
+        self
+    }
+}
+
+fn annotated<'a>(syms: &'a symbols::Symbols, ann: &'a Node) -> Origin<'a> {
+    let k = if !ann.is_null() {
+        syms.only_str(ann).map(|name| match name {
+            "builtins.list"
+            | "typing.List"
+            | "typing.MutableSequence"
+            | "collections.abc.MutableSequence" => "builtins.list",
+            "builtins.dict"
+            | "typing.Dict"
+            | "typing.MutableMapping"
+            | "collections.abc.MutableMapping"
+            | "collections.Counter"
+            | "collections.OrderedDict"
+            | "collections.defaultdict"
+            | "typing.Counter"
+            | "typing.DefaultDict"
+            | "typing.OrderedDict" => "builtins.dict",
+            "builtins.set" | "typing.Set" | "typing.MutableSet" | "collections.abc.MutableSet" => {
+                "builtins.set"
+            }
+            "collections.deque" | "typing.Deque" => "collections.deque",
+            other => other,
+        })
+    } else {
+        None
+    };
+
+    let member_annotation = if kind(ann) == "Subscript" {
+        let slice = child(ann, "slice");
+        match k {
+            Some(
+                "builtins.list"
+                | "collections.deque"
+                | "typing.Sequence"
+                | "collections.abc.Sequence",
+            ) => Some(slice),
+            Some("builtins.dict" | "typing.Mapping" | "collections.abc.Mapping") => {
+                items(slice, "elts").get(1)
+            }
+            Some("builtins.tuple" | "typing.Tuple") if matches!(items(slice, "elts"), [_, last] if matches!(child(last, "value"), Node::Ellipsis)) => {
+                items(slice, "elts").first()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Origin {
+        kind: k,
+        member_annotation,
+        ..Origin::default()
+    }
 }
 
 fn mutators(k: &str) -> &'static [&'static str] {
@@ -52,6 +121,53 @@ fn any_mutator(attr: &str) -> bool {
     .any(|k| mutators(k).contains(&attr))
 }
 
+// A bound method and its unbound descriptor can resolve to the same symbol.
+// Require an explicit class receiver before treating argument zero as self.
+fn mutating_argument<'a>(syms: &symbols::Symbols, call: &'a Node) -> Option<&'a Node> {
+    let f = child(call, "func");
+    let name = syms.only_str(f)?;
+    let first = items(call, "args").first();
+    match name {
+        "builtins.setattr"
+        | "builtins.delattr"
+        | "builtins.object.__setattr__"
+        | "builtins.object.__delattr__"
+        | "operator.setitem"
+        | "operator.delitem"
+        | "heapq.heapify"
+        | "heapq.heappush"
+        | "heapq.heappop"
+        | "heapq.heappushpop"
+        | "heapq.heapreplace"
+        | "heapq.heapify_max"
+        | "heapq.heappush_max"
+        | "heapq.heappop_max"
+        | "heapq.heappushpop_max"
+        | "heapq.heapreplace_max" => first,
+        "bisect.insort" | "bisect.insort_left" | "bisect.insort_right" => first.or_else(|| {
+            items(call, "keywords")
+                .iter()
+                .find(|kw| s(kw, "arg") == "a")
+                .map(|kw| child(kw, "value"))
+        }),
+        _ if kind(f) == "Attribute" => {
+            let (class, method) = name.rsplit_once('.')?;
+            let receiver = child(f, "value");
+            let class_name = class.rsplit('.').next()?;
+            if !mutators(class).is_empty()
+                && (s(receiver, "id") == class_name || s(receiver, "attr") == class_name)
+                && (mutators(class).contains(&method)
+                    || matches!(method, "__setitem__" | "__delitem__"))
+            {
+                first
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 const SHALLOW_COPIES: &[&str] = &["copy.copy", "dataclasses.replace"];
 const ELEMENT_VIEWS: &[&str] = &[
     "builtins.enumerate",
@@ -89,6 +205,16 @@ impl<'a> Visitor<'a, '_> {
         }
     }
 
+    fn member(&self, source: Origin<'a>) -> Origin<'a> {
+        Origin {
+            borrowed: source.borrowed.or(source.members),
+            ..source
+                .member_annotation
+                .map(|ann| annotated(self.file.symbols, ann))
+                .unwrap_or_default()
+        }
+    }
+
     fn origin(&self, n: &'a Node) -> Origin<'a> {
         match kind(n) {
             "Name" => self.aliases.get(s(n, "id")).copied().unwrap_or_default(),
@@ -99,8 +225,11 @@ impl<'a> Visitor<'a, '_> {
                     Origin {
                         members: root,
                         kind: b.kind,
+                        member_annotation: b.member_annotation,
                         ..Origin::default()
                     }
+                } else if kind(n) == "Subscript" {
+                    self.member(b)
                 } else {
                     Origin {
                         borrowed: root,
@@ -142,15 +271,15 @@ impl<'a> Visitor<'a, '_> {
                 let first = items(n, "args").first();
                 if !mutators(name).is_empty() {
                     let source = first.map(|n| self.origin(n)).unwrap_or_default();
-                    let kind_static = match name {
-                        "builtins.list" => "builtins.list",
-                        "builtins.dict" => "builtins.dict",
-                        "builtins.set" => "builtins.set",
-                        _ => "collections.deque",
+                    let source = if name == "builtins.dict" {
+                        source
+                    } else {
+                        source.iterated()
                     };
                     Origin {
                         members: source.borrowed.or(source.members),
-                        kind: Some(kind_static),
+                        kind: Some(name),
+                        member_annotation: source.member_annotation,
                         ..Origin::default()
                     }
                 } else if SHALLOW_COPIES.contains(&name)
@@ -160,6 +289,7 @@ impl<'a> Visitor<'a, '_> {
                     Origin {
                         members: source.borrowed.or(source.members),
                         kind: source.kind,
+                        member_annotation: source.member_annotation,
                         ..Origin::default()
                     }
                 } else if ELEMENT_VIEWS.contains(&name) {
@@ -189,17 +319,20 @@ impl<'a> Visitor<'a, '_> {
                     match s(f, "attr") {
                         "copy" => Origin {
                             members: root,
+                            member_annotation: source.member_annotation,
                             kind: if known { source.kind } else { None },
                             ..Origin::default()
                         },
-                        "items" | "values" => Origin {
+                        "values" => Origin {
+                            members: root,
+                            member_annotation: source.member_annotation,
+                            ..Origin::default()
+                        },
+                        "items" => Origin {
                             members: root,
                             ..Origin::default()
                         },
-                        "get" => Origin {
-                            borrowed: root,
-                            ..Origin::default()
-                        },
+                        "get" => self.member(source),
                         _ => Origin::default(),
                     }
                 } else {
@@ -368,27 +501,15 @@ impl<'a> Visitor<'a, '_> {
                         self.report(n, o);
                     }
                 }
-                if self.file.symbols.only_str(f).is_some_and(|name| {
-                    matches!(
-                        name,
-                        "builtins.setattr" | "builtins.delattr" | "builtins.object.__setattr__"
-                    )
-                }) && let Some(a) = items(n, "args").first()
-                {
+                if let Some(a) = mutating_argument(self.file.symbols, n) {
                     self.report(n, self.origin(a));
                 }
                 for_each_child(n, |c| self.visit(c));
             }
             "For" => {
                 self.visit(child(n, "iter"));
-                let o = self.origin(child(n, "iter"));
-                self.bind(
-                    child(n, "target"),
-                    Origin {
-                        borrowed: o.borrowed.or(o.members),
-                        ..Origin::default()
-                    },
-                );
+                let source = self.origin(child(n, "iter"));
+                self.bind(child(n, "target"), self.member(source.iterated()));
                 self.branches(vec![vec![], items(n, "body").iter().collect()]);
                 self.body(items(n, "orelse"));
             }
@@ -420,14 +541,8 @@ impl<'a> Visitor<'a, '_> {
                 let mark = self.undo.len();
                 for g in items(n, "generators") {
                     self.visit(child(g, "iter"));
-                    let o = self.origin(child(g, "iter"));
-                    self.bind(
-                        child(g, "target"),
-                        Origin {
-                            borrowed: o.borrowed.or(o.members),
-                            ..Origin::default()
-                        },
-                    );
+                    let source = self.origin(child(g, "iter"));
+                    self.bind(child(g, "target"), self.member(source.iterated()));
                     self.body(items(g, "ifs"));
                 }
                 if kind(n) == "DictComp" {
@@ -472,38 +587,11 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
                 continue;
             }
             let ann = child(a, "annotation");
-            let k = if !ann.is_null() {
-                file.symbols.only_str(ann).map(|name| match name {
-                    "builtins.list"
-                    | "typing.List"
-                    | "typing.MutableSequence"
-                    | "collections.abc.MutableSequence" => "builtins.list",
-                    "builtins.dict"
-                    | "typing.Dict"
-                    | "typing.MutableMapping"
-                    | "collections.abc.MutableMapping"
-                    | "collections.Counter"
-                    | "collections.OrderedDict"
-                    | "collections.defaultdict"
-                    | "typing.Counter"
-                    | "typing.DefaultDict"
-                    | "typing.OrderedDict" => "builtins.dict",
-                    "builtins.set"
-                    | "typing.Set"
-                    | "typing.MutableSet"
-                    | "collections.abc.MutableSet" => "builtins.set",
-                    "collections.deque" | "typing.Deque" => "collections.deque",
-                    other => other,
-                })
-            } else {
-                None
-            };
             aliases.insert(
                 arg_name,
                 Origin {
                     borrowed: Some(arg_name),
-                    kind: k,
-                    ..Origin::default()
+                    ..annotated(file.symbols, ann)
                 },
             );
         }

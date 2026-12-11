@@ -10,10 +10,13 @@ use crate::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod ambient;
+mod annotations;
 mod capabilities;
+mod contracts;
 mod dead_code_local;
 mod defaults;
 mod effects;
+mod flow;
 mod mutation;
 mod simple;
 mod strict;
@@ -196,16 +199,34 @@ pub fn check_local(
         }
     }
 
-    // Share one parsed-annotations tree between boolean_policy (LIT401) and check_untyped_core (LIT209).
+    // Rewritten annotations have new node IDs. Keep their tree, bindings and aliases together.
     let parsed_all = if inner {
         capabilities::parsed_all_annotations(file.tree, file.nodes, file.package)
     } else {
         None
     };
 
+    let expanded;
+    let (tree, nodes, syms) = if let Some((tree, syms)) = &parsed_all {
+        expanded = walk(tree);
+        (tree, expanded.as_slice(), syms)
+    } else {
+        (file.tree, file.nodes, file.symbols)
+    };
+    let annotations = annotations::View {
+        tree,
+        nodes,
+        syms,
+        aliases: if inner {
+            annotations::Aliases::new(tree)
+        } else {
+            Default::default()
+        },
+    };
+
     {
         let _span = crate::profile::span("rule_simple");
-        simple::check(file, policy, parsed_all.as_ref(), &mut out, &mut deferred);
+        simple::check(file, policy, &annotations, &mut out, &mut deferred);
     }
     {
         let _span = crate::profile::span("rule_defaults");
@@ -221,7 +242,7 @@ pub fn check_local(
     }
     {
         let _span = crate::profile::span("rule_capabilities");
-        capabilities::check(file, policy, &mut out);
+        capabilities::check(file, policy, &annotations, &mut out);
     }
     let (top_defs, classes) = {
         let _span = crate::profile::span("rule_subclass");
@@ -229,7 +250,14 @@ pub fn check_local(
     };
     {
         let _span = crate::profile::span("rule_strict");
-        strict::check(file, policy, strict_mode, parsed_all.as_ref(), &mut out);
+        strict::check(file, policy, strict_mode, &annotations, &mut out);
+    }
+    if policy.typing || policy.immutable_signatures || policy.domain_modeling || policy.record_style
+    {
+        contracts::check(file, policy, &annotations, &mut out);
+    }
+    if policy.python_quality {
+        flow::check(file, &mut out);
     }
     let dead_code = if dead_code_mode {
         Some(Box::new(dead_code_local::check_and_extract(

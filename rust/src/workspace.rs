@@ -54,6 +54,12 @@ pub struct AllowedDependency {
 }
 #[derive(Debug, Clone)]
 pub struct Policy {
+    pub typing: bool,
+    pub domain_modeling: bool,
+    pub python_quality: bool,
+    pub immutable_signatures: bool,
+    pub record_style: bool,
+
     pub layer_dependencies: BTreeMap<String, BTreeSet<String>>,
     pub forbidden_imports: BTreeMap<String, BTreeSet<String>>,
     pub forbidden_calls: BTreeMap<String, BTreeSet<String>>,
@@ -625,7 +631,19 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
     for n in domains.keys() {
         visit(n, &domains, &mut vec![], &mut done)?
     }
+    let enabled = |key: &str| {
+        w.get(key).map_or(Ok(false), |v| {
+            v.as_bool()
+                .ok_or_else(|| format!("workspace.{key} must be true or false"))
+        })
+    };
     Ok(Policy {
+        typing: enabled("strict_typing")?,
+        domain_modeling: enabled("domain_modeling")?,
+        python_quality: enabled("python_quality")?,
+        immutable_signatures: enabled("immutable_signatures")?,
+        record_style: enabled("record_style")?,
+
         layer_dependencies: maps.remove(0),
         forbidden_imports: maps.remove(0),
         forbidden_calls: maps.remove(0),
@@ -1348,6 +1366,11 @@ fn load_impl(
             "dependency_override_budget",
             "baseline",
             "strict",
+            "strict_typing",
+            "domain_modeling",
+            "python_quality",
+            "record_style",
+            "immutable_signatures",
             "dead_code",
         ],
         "workspace",

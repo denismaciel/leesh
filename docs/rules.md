@@ -22,6 +22,14 @@
 | [LIT207](#lit207) | `effectful-capability` | A core function takes a parameter that can perform effects. |
 | [LIT208](#lit208) | `dynamic-code` | Core or port code runs code or loads modules chosen at run time. |
 | [LIT209](#lit209) | `untyped-core` | Core or port code omits type annotations or uses untyped escape hatches. |
+| [LIT210](#lit210) | `type-suppression` | Core or port code disables type checking. |
+| [LIT211](#lit211) | `local-any` | A core or port annotation introduces dynamic typing. |
+| [LIT212](#lit212) | `open-callable` | A core or port signature accepts arbitrary arguments. |
+| [LIT213](#lit213) | `opaque-payload` | A public core API exposes a string-keyed object bag. |
+| [LIT214](#lit214) | `mutable-input` | A public core parameter requires a mutable collection. |
+| [LIT215](#lit215) | `mutable-output` | A public core return type exposes a mutable collection. |
+| [LIT216](#lit216) | `union-match` | A match on a closed local union hides a variant. |
+| [LIT217](#lit217) | `untyped-api` | A public shell or adapter API lacks annotations. |
 | [LIT301](#lit301) | `environment-access` | Code outside the edges reads environment variables. |
 | [LIT302](#lit302) | `transaction-boundary` | Code outside a transaction boundary calls `commit()` or `rollback()`. |
 | [LIT303](#lit303) | `router-construction` | A router or shell constructs its own infrastructure. |
@@ -31,12 +39,23 @@
 | [LIT307](#lit307) | `broad-except` | Code outside the edges swallows broad exceptions. |
 | [LIT308](#lit308) | `defensive-duck-typing` | Core or shell code uses duck-typing or type-cast workarounds. |
 | [LIT309](#lit309) | `test-hygiene` | Tests sleep on real time, or (in strict mode) unit tests import adapters. |
+| [LIT310](#lit310) | `exception-chain` | A translated exception omits its cause. |
+| [LIT311](#lit311) | `zip-length` | A zip call omits an explicit length policy. |
+| [LIT312](#lit312) | `implicit-return` | A value-returning function can fall through. |
+| [LIT313](#lit313) | `import-io` | Module initialization performs I/O. |
 | [LIT401](#lit401) | `boolean-policy` | A public core function takes a boolean, or returns one without a predicate name. |
 | [LIT402](#lit402) | `expected-outcome` | Core code raises or catches an expected outcome. |
 | [LIT403](#lit403) | `restricted-subclassing` | A class extends a base that is not on the allowlist. |
 | [LIT404](#lit404) | `core-classes` | Core code defines plain behavior classes, or (in strict mode) methods on records. |
 | [LIT405](#lit405) | `core-exceptions` | Core code raises exceptions outside `__post_init__` (opt-in via `workspace.strict`). |
 | [LIT406](#lit406) | `explicit-arguments` | Public core/port signatures or records define defaults (opt-in via `workspace.strict`). |
+| [LIT407](#lit407) | `ambiguous-arguments` | A public core function takes interchangeable positional arguments. |
+| [LIT408](#lit408) | `positional-record` | A core dataclass exposes positional fields. |
+| [LIT409](#lit409) | `flagged-result` | A public core function returns a boolean paired with an optional value. |
+| [LIT410](#lit410) | `unslotted-record` | A core dataclass omits slots. |
+| [LIT411](#lit411) | `enum-string` | Core code compares an enum parameter to a string. |
+| [LIT412](#lit412) | `shell-flag` | A public shell function branches directly on a boolean parameter. |
+| [LIT413](#lit413) | `ambiguous-result` | A core record combines a success flag with optional failure information. |
 | [LIT501](#lit501) | `opaque-dispatch` | Non-boundary code uses dynamic lookup or reflection that defeats static reachability (opt-in via `workspace.dead_code`). |
 | [LIT502](#lit502) | `opaque-exports` | Code uses wildcard imports or a non-static `__all__` (opt-in via `workspace.dead_code`). |
 | [LIT503](#lit503) | `untyped-receiver` | A parameter whose attributes or methods are accessed lacks a type annotation (opt-in via `workspace.dead_code`). |
@@ -255,12 +274,60 @@ is reported like `os.environ`.
 
 `untyped-core`: Core or port code omits type annotations or uses untyped escape hatches.
 
-Every parameter (except `self` and `cls`) and return type in core and port
+Every parameter (except method receivers) and return type in core and port
 modules must be annotated, because unannotated signatures hide capabilities
 (LIT207) and boolean flags (LIT401). `Any`, unparameterized containers
 (`dict`, `list`, `set`, `tuple`, `frozenset`, `Mapping`, `Sequence`), and
 `TypedDict` classes are also reported: parse external data into typed
-frozen dataclasses at a boundary.
+frozen dataclasses at a boundary. Local type aliases and protocol fields are checked too.
+
+### LIT210
+
+`type-suppression`: Core or port code disables type checking.
+
+Opt in with `workspace.strict_typing`. Remove no_type_check or use a narrow diagnostic code instead of a blanket type ignore.
+
+### LIT211
+
+`local-any`: A core or port annotation introduces dynamic typing.
+
+Opt in with `workspace.strict_typing`. Give function-local annotations concrete types.
+
+### LIT212
+
+`open-callable`: A core or port signature accepts arbitrary arguments.
+
+Opt in with `workspace.strict_typing`. Spell out the callable parameters or define a callback protocol.
+
+### LIT213
+
+`opaque-payload`: A public core API exposes a string-keyed object bag.
+
+Opt in with `workspace.immutable_signatures`. Parse dict[str, object] and equivalent Mapping payloads into typed records at the boundary.
+
+### LIT214
+
+`mutable-input`: A public core parameter requires a mutable collection.
+
+Opt in with `workspace.immutable_signatures`. Use a read-only interface such as Sequence or Mapping. Annotations describe capabilities, not runtime immutability.
+
+### LIT215
+
+`mutable-output`: A public core return type exposes a mutable collection.
+
+Opt in with `workspace.immutable_signatures`. Return tuples, frozensets or immutable records.
+
+### LIT216
+
+`union-match`: A match on a closed local union hides a variant.
+
+Opt in with `workspace.strict_typing`. Match each local class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage.
+
+### LIT217
+
+`untyped-api`: A public shell or adapter API lacks annotations.
+
+Opt in with `workspace.strict_typing`. Annotate parameters and the return type of public functions and methods.
 
 ## Edges
 
@@ -337,8 +404,7 @@ unless it has its own.
 Bare `except:`, `except BaseException:`, and `except Exception:` hide bugs
 and turn failures into silent wrong behavior. Outside boundary, router and
 test modules, catch specific exception types or handle broad failures at
-the edge. Handlers whose final statement is a `raise` (cleanup and re-raise
-or error translation) are allowed.
+the edge. Handlers that propagate or translate failures on all paths are allowed. Broad contextlib.suppress calls are also reported with `workspace.python_quality`.
 
 ### LIT308
 
@@ -358,6 +424,30 @@ explicitly. With `workspace.strict = true`, unit tests (layer `test`) may
 not import concrete adapter modules; integration, contract, e2e, and
 adapter tests belong in the `integration_test` layer (configurable via
 `[layouts.<name>]`).
+
+### LIT310
+
+`exception-chain`: A translated exception omits its cause.
+
+Opt in with `workspace.python_quality`. Use raise ... from exc to retain the cause or from None to suppress it deliberately.
+
+### LIT311
+
+`zip-length`: A zip call omits an explicit length policy.
+
+Opt in with `workspace.python_quality`. Choose strict=True for aligned inputs or strict=False for intentional truncation.
+
+### LIT312
+
+`implicit-return`: A value-returning function can fall through.
+
+Opt in with `workspace.python_quality`. Return a value or raise explicitly on every path.
+
+### LIT313
+
+`import-io`: Module initialization performs I/O.
+
+Opt in with `workspace.python_quality`. Move work into a function or an explicit entrypoint.
 
 ## Conventions
 
@@ -434,6 +524,48 @@ every argument on public core and port functions and every core/port record
 field explicitly. Private helpers, lambdas, Protocol methods, exception
 `__init__` methods, `ClassVar` attributes, and `field(init=False)` fields
 are exempt.
+
+### LIT407
+
+`ambiguous-arguments`: A public core function takes interchangeable positional arguments.
+
+Opt in with `workspace.domain_modeling`. Use keyword-only arguments for repeated simple parameter types so swapping values is visible.
+
+### LIT408
+
+`positional-record`: A core dataclass exposes positional fields.
+
+Opt in with `workspace.record_style`. Use dataclass(kw_only=True) or mark individual fields keyword-only.
+
+### LIT409
+
+`flagged-result`: A public core function returns a boolean paired with an optional value.
+
+Opt in with `workspace.domain_modeling`. Replace tuple[bool, T | None] with distinct variants that carry only the data available in each case.
+
+### LIT410
+
+`unslotted-record`: A core dataclass omits slots.
+
+Opt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary.
+
+### LIT411
+
+`enum-string`: Core code compares an enum parameter to a string.
+
+Opt in with `workspace.domain_modeling`. Compare against a member of the local enum.
+
+### LIT412
+
+`shell-flag`: A public shell function branches directly on a boolean parameter.
+
+Opt in with `workspace.domain_modeling`. Split the actions or pass an explicit policy enum.
+
+### LIT413
+
+`ambiguous-result`: A core record combines a success flag with optional failure information.
+
+Opt in with `workspace.domain_modeling`. Use distinct success and failure variants so inconsistent outcomes cannot be constructed.
 
 ## Dead code
 

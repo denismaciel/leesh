@@ -58,15 +58,6 @@ fn normalize(n: &mut Node) {
     for_each_nested_mut(n, &mut normalize);
 }
 
-fn rewrite(n: &mut Node, owner: &str) {
-    if kind(n) == owner
-        && let Some(a) = n.get_mut("annotation")
-    {
-        normalize(a);
-    }
-    for_each_nested_mut(n, &mut |child| rewrite(child, owner));
-}
-
 fn reid(n: &mut Node, c: &mut usize) {
     if n.is_node() {
         n.set_id(*c);
@@ -106,90 +97,55 @@ pub(super) fn parsed_all_annotations(
     nodes: &[&Node],
     package: Option<&str>,
 ) -> Option<(Node, symbols::Symbols)> {
-    let has_strings = nodes.iter().any(|&n| {
-        let ann = match kind(n) {
-            "arg" | "AnnAssign" => child(n, "annotation"),
-            "FunctionDef" | "AsyncFunctionDef" => child(n, "returns"),
-            _ => return false,
-        };
-        !ann.is_null() && has_string_constant(ann)
-    });
+    // Alias bodies can contain forward references such as tuple["Any", ...].
+    let alias_strings = items(tree, "body")
+        .iter()
+        .any(|stmt| is_alias_candidate(stmt) && has_string_constant(child(stmt, "value")));
+    let has_strings = alias_strings
+        || nodes.iter().any(|&n| {
+            let ann = match kind(n) {
+                "arg" | "AnnAssign" => child(n, "annotation"),
+                "FunctionDef" | "AsyncFunctionDef" => child(n, "returns"),
+                _ => return false,
+            };
+            !ann.is_null() && has_string_constant(ann)
+        });
     if !has_strings {
         return None;
     }
     let mut cloned = tree.clone();
+    if alias_strings && let Some(Node::List(body)) = cloned.get_mut("body") {
+        for stmt in body.iter_mut().filter(|stmt| is_alias_candidate(stmt)) {
+            if let Some(value) = stmt.get_mut("value") {
+                normalize(value);
+            }
+        }
+    }
     rewrite_all(&mut cloned);
     reid(&mut cloned, &mut 1);
     let resolved = symbols::resolve(&cloned, package);
     Some((cloned, resolved))
 }
 
-/// A private tree with the forward annotations of `owner` nodes parsed, if there are any.
-pub(super) fn parsed_annotations(
-    tree: &Node,
-    nodes: &[&Node],
-    package: Option<&str>,
-    owner: &str,
-) -> Option<(Node, symbols::Symbols)> {
-    let has_strings = nodes.iter().any(|&n| {
-        kind(n) == owner && {
-            let ann = child(n, "annotation");
-            !ann.is_null() && has_string_constant(ann)
-        }
-    });
-    if !has_strings {
-        return None;
+fn is_alias_candidate(stmt: &Node) -> bool {
+    match kind(stmt) {
+        "TypeAlias" => true,
+        "AnnAssign" => annotations::is_alias_annotation(stmt),
+        "Assign" => matches!(kind(child(stmt, "value")), "Subscript" | "BinOp"),
+        _ => false,
     }
-    let mut cloned = tree.clone();
-    rewrite(&mut cloned, owner);
-    reid(&mut cloned, &mut 1);
-    let resolved = symbols::resolve(&cloned, package);
-    Some((cloned, resolved))
 }
 
-/// Visits type expressions in an annotation: skips `Literal` values and `Annotated` metadata.
-pub(super) fn visit_annotation_nodes<'a>(
-    n: &'a Node,
-    symbols: &symbols::Symbols,
-    f: &mut impl FnMut(&'a Node),
+pub(super) fn check(
+    file: &FileContext<'_>,
+    policy: &Policy,
+    view: &annotations::View,
+    out: &mut Vec<Finding>,
 ) {
-    f(n);
-    if kind(n) == "Subscript" {
-        let val = child(n, "value");
-        if symbols.any(val, |s| {
-            s == "typing.Literal" || s == "typing_extensions.Literal"
-        }) {
-            return;
-        }
-        if symbols.any(val, |s| {
-            s == "typing.Annotated" || s == "typing_extensions.Annotated"
-        }) {
-            let sl = child(n, "slice");
-            let first = if kind(sl) == "Tuple" {
-                items(sl, "elts").first().unwrap_or(sl)
-            } else {
-                sl
-            };
-            visit_annotation_nodes(first, symbols, f);
-            return;
-        }
-    }
-    for_each_child(n, |c| visit_annotation_nodes(c, symbols, f));
-}
-
-pub(super) fn check(file: &FileContext<'_>, policy: &Policy, out: &mut Vec<Finding>) {
     if !file.has_layer(&["core"]) {
         return;
     }
-    let parsed = parsed_annotations(file.tree, file.nodes, file.package, "arg");
-    let owned_nodes;
-    let (nodes, syms): (&[&Node], &symbols::Symbols) = match &parsed {
-        Some((tree, syms)) => {
-            owned_nodes = walk(tree);
-            (&owned_nodes, syms)
-        }
-        None => (file.nodes, file.symbols),
-    };
+    let (nodes, syms, aliases) = (view.nodes, view.syms, &view.aliases);
     let mut matched = BTreeSet::new();
     for &a in nodes {
         if kind(a) != "arg" {
@@ -200,7 +156,7 @@ pub(super) fn check(file: &FileContext<'_>, policy: &Policy, out: &mut Vec<Findi
             continue;
         }
         matched.clear();
-        visit_annotation_nodes(ann, syms, &mut |n| {
+        aliases.visit(ann, syms, &mut |n| {
             if !syms.is_unknown(n)
                 && syms.all(n, |s| {
                     EFFECTFUL.contains(&s) || policy.effectful_types.contains(s)

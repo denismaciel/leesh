@@ -6,17 +6,55 @@ const UNPARAMETERIZED: &[&str] = &[
     "builtins.list",
     "builtins.set",
     "builtins.tuple",
+    "collections.abc.AsyncGenerator",
+    "collections.abc.AsyncIterable",
+    "collections.abc.AsyncIterator",
+    "collections.abc.Awaitable",
+    "collections.abc.Callable",
+    "collections.abc.Collection",
+    "collections.abc.Container",
+    "collections.abc.Coroutine",
+    "collections.abc.Generator",
+    "collections.abc.ItemsView",
+    "collections.abc.Iterable",
+    "collections.abc.Iterator",
+    "collections.abc.KeysView",
     "collections.abc.Mapping",
+    "collections.abc.MappingView",
     "collections.abc.MutableMapping",
     "collections.abc.MutableSequence",
+    "collections.abc.MutableSet",
+    "collections.abc.Reversible",
     "collections.abc.Sequence",
+    "collections.abc.Set",
+    "collections.abc.ValuesView",
+    "typing.AbstractSet",
+    "typing.AsyncGenerator",
+    "typing.AsyncIterable",
+    "typing.AsyncIterator",
+    "typing.Awaitable",
+    "typing.Callable",
+    "typing.Collection",
+    "typing.Container",
+    "typing.Coroutine",
     "typing.Dict",
     "typing.FrozenSet",
+    "typing.Generator",
+    "typing.ItemsView",
+    "typing.Iterable",
+    "typing.Iterator",
+    "typing.KeysView",
     "typing.List",
     "typing.Mapping",
+    "typing.MappingView",
+    "typing.MutableMapping",
+    "typing.MutableSequence",
+    "typing.MutableSet",
+    "typing.Reversible",
     "typing.Sequence",
     "typing.Set",
     "typing.Tuple",
+    "typing.ValuesView",
 ];
 const PLAIN_BASES: &[&str] = &[
     "builtins.object",
@@ -43,16 +81,37 @@ const ALLOWED_METHOD_DECORATORS: &[&str] = &[
     "functools.cached_property",
 ];
 
-fn collect_ids(n: &Node, out: &mut HashSet<usize>) {
-    out.insert(ast::id(n));
-    for_each_child(n, |c| collect_ids(c, out));
+pub(super) fn post_init_nodes(nodes: &[&Node], wanted: &str) -> HashSet<usize> {
+    fn collect(n: &Node, wanted: &str, out: &mut HashSet<usize>) {
+        if matches!(
+            kind(n),
+            "FunctionDef" | "AsyncFunctionDef" | "ClassDef" | "Lambda" | "GeneratorExp"
+        ) {
+            return;
+        }
+        if kind(n) == wanted {
+            out.insert(ast::id(n));
+        }
+        for_each_child(n, |c| collect(c, wanted, out));
+    }
+    let mut result = HashSet::new();
+    for cls in nodes.iter().filter(|n| kind(n) == "ClassDef") {
+        for method in items(cls, "body") {
+            if kind(method) == "FunctionDef" && s(method, "name") == "__post_init__" {
+                for stmt in items(method, "body") {
+                    collect(stmt, wanted, &mut result);
+                }
+            }
+        }
+    }
+    result
 }
 
 pub(super) fn check(
     file: &FileContext<'_>,
     policy: &Policy,
     strict_mode: bool,
-    parsed_all: Option<&(Node, symbols::Symbols)>,
+    view: &annotations::View,
     out: &mut Vec<Finding>,
 ) {
     if file.layer().is_empty() {
@@ -69,7 +128,7 @@ pub(super) fn check(
 
     // LIT209: untyped-core
     if inner {
-        check_untyped_core(file, parsed_all, out);
+        check_untyped_core(file, view, policy.typing, out);
     }
 
     let check_broad_except = !file.has_layer(&["boundary", "router", "test", "marker"]);
@@ -88,7 +147,7 @@ pub(super) fn check(
             if check_broad_except
                 && k == "ExceptHandler"
                 && is_broad_except(child(n, "type"), file.symbols)
-                && !ends_with_raise(items(n, "body"))
+                && flow::can_swallow(items(n, "body"))
             {
                 add(
                     out,
@@ -97,6 +156,26 @@ pub(super) fn check(
                     "LIT307",
                     "broad exception catch swallows failures; catch specific exceptions or handle at a boundary",
                 );
+            }
+
+            if check_broad_except && policy.python_quality && k == "withitem" {
+                let call = child(n, "context_expr");
+                if kind(call) == "Call"
+                    && file
+                        .symbols
+                        .only(child(call, "func"), "contextlib.suppress")
+                    && items(call, "args")
+                        .iter()
+                        .any(|arg| is_broad_except(arg, file.symbols))
+                {
+                    add(
+                        out,
+                        file,
+                        call,
+                        "LIT307",
+                        "broad contextlib.suppress hides failures; suppress specific exceptions",
+                    );
+                }
             }
 
             // LIT308: defensive-duck-typing
@@ -194,20 +273,8 @@ pub(super) fn check(
                 if simple::has_exempt_exception(exc, &policy.outcome_suffixes) {
                     continue;
                 }
-                let post_init_set = post_init.get_or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    for &m in file.nodes {
-                        if kind(m) == "ClassDef" {
-                            for stmt in items(m, "body") {
-                                if kind(stmt) == "FunctionDef" && s(stmt, "name") == "__post_init__"
-                                {
-                                    collect_ids(stmt, &mut set);
-                                }
-                            }
-                        }
-                    }
-                    set
-                });
+                let post_init_set =
+                    post_init.get_or_insert_with(|| post_init_nodes(file.nodes, "Raise"));
                 if !post_init_set.contains(&ast::id(n)) {
                     add(
                         out,
@@ -321,115 +388,92 @@ fn is_type_checking(file: &FileContext<'_>, test: &Node) -> bool {
     kind(test) == "Name" && s(test, "id") == "TYPE_CHECKING"
 }
 
-fn parameterized_aliases(tree: &Node) -> HashSet<&str> {
-    let mut aliases = HashSet::new();
-    let body = items(tree, "body");
-    for stmt in body {
-        let k = kind(stmt);
-        if k == "Assign" && kind(child(stmt, "value")) == "Subscript" {
-            for target in items(stmt, "targets") {
-                if kind(target) == "Name" {
-                    aliases.insert(s(target, "id"));
-                }
-            }
-        } else if k == "AnnAssign"
-            && kind(child(stmt, "target")) == "Name"
-            && kind(child(stmt, "value")) == "Subscript"
-        {
-            aliases.insert(s(child(stmt, "target"), "id"));
-        }
-    }
-    if aliases.is_empty() {
-        return aliases;
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for stmt in body {
-            let k = kind(stmt);
-            let value = child(stmt, "value");
-            if k == "Assign" && kind(value) == "Name" && aliases.contains(s(value, "id")) {
-                for target in items(stmt, "targets") {
-                    if kind(target) == "Name" && aliases.insert(s(target, "id")) {
-                        changed = true;
-                    }
-                }
-            } else if k == "AnnAssign"
-                && kind(child(stmt, "target")) == "Name"
-                && kind(value) == "Name"
-                && aliases.contains(s(value, "id"))
-                && aliases.insert(s(child(stmt, "target"), "id"))
+pub(super) fn method_receivers(nodes: &[&Node], syms: &symbols::Symbols) -> HashSet<usize> {
+    let mut receivers = HashSet::new();
+    for class in nodes.iter().filter(|n| kind(n) == "ClassDef") {
+        for method in items(class, "body") {
+            if !matches!(kind(method), "FunctionDef" | "AsyncFunctionDef")
+                || items(method, "decorator_list")
+                    .iter()
+                    .any(|d| syms.only(d, "builtins.staticmethod"))
             {
-                changed = true;
+                continue;
+            }
+            let args = child(method, "args");
+            if let Some(first) = items(args, "posonlyargs")
+                .first()
+                .or_else(|| items(args, "args").first())
+                && matches!(s(first, "arg"), "self" | "cls")
+            {
+                receivers.insert(ast::id(first));
             }
         }
     }
-    aliases
+    receivers
 }
 
-fn scan_annotation(
-    node: &Node,
-    syms: &symbols::Symbols,
-    param_aliases: &HashSet<&str>,
-) -> (bool, bool) {
-    if node.is_null() {
-        return (false, false);
+fn visit_locals<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    match kind(node) {
+        "ClassDef" | "FunctionDef" | "AsyncFunctionDef" => (),
+        "AnnAssign" if kind(child(node, "target")) == "Name" => f(node),
+        _ => for_each_child(node, |nested| visit_locals(nested, f)),
     }
-    if kind(node) == "Subscript" {
-        let val = child(node, "value");
-        if syms.any(val, |v| {
-            v == "typing.Literal" || v == "typing_extensions.Literal"
-        }) {
-            return (false, false);
-        }
-        if syms.any(val, |v| {
-            v == "typing.Annotated" || v == "typing_extensions.Annotated"
-        }) {
-            let sl = child(node, "slice");
-            let first = if kind(sl) == "Tuple" {
-                items(sl, "elts").first().unwrap_or(sl)
-            } else {
-                sl
-            };
-            return scan_annotation(first, syms, param_aliases);
-        }
-        return scan_annotation(child(node, "slice"), syms, param_aliases);
-    }
-    let mut has_any = syms.any(node, |v| v == "typing.Any" || v == "typing_extensions.Any");
-    let is_param_alias = kind(node) == "Name" && param_aliases.contains(s(node, "id"));
-    let mut has_bare = !is_param_alias && syms.any(node, |v| UNPARAMETERIZED.contains(&v));
-    for_each_child(node, |c| {
-        if !(has_any && has_bare) {
-            let (ca, cb) = scan_annotation(c, syms, param_aliases);
-            has_any |= ca;
-            has_bare |= cb;
-        }
-    });
-    (has_any, has_bare)
+}
+
+fn open_callable(node: &Node, syms: &symbols::Symbols) -> bool {
+    kind(node) == "Subscript"
+        && syms.any(child(node, "value"), |v| {
+            matches!(v, "typing.Callable" | "collections.abc.Callable")
+        })
+        && items(child(node, "slice"), "elts")
+            .first()
+            .is_some_and(|first| matches!(child(first, "value"), Node::Ellipsis))
 }
 
 fn check_untyped_core(
     file: &FileContext<'_>,
-    parsed_all: Option<&(Node, symbols::Symbols)>,
+    view: &annotations::View,
+    strict_typing: bool,
     out: &mut Vec<Finding>,
 ) {
-    let owned_nodes;
-    let (tree, nodes, syms): (&Node, &[&Node], &symbols::Symbols) = match parsed_all {
-        Some((tree, syms)) => {
-            owned_nodes = walk(tree);
-            (tree, &owned_nodes, syms)
-        }
-        None => (file.tree, file.nodes, file.symbols),
-    };
-    let param_aliases = parameterized_aliases(tree);
+    let (nodes, syms, aliases) = (view.nodes, view.syms, &view.aliases);
+    let receivers = method_receivers(nodes, syms);
     let layer = if file.layer_name().is_empty() {
         "core"
     } else {
         file.layer_name()
     };
-    let check_expr = |owner: &Node, expr: &Node, out: &mut Vec<Finding>| {
-        let (has_any, has_bare) = scan_annotation(expr, syms, &param_aliases);
-        if has_any {
+    let check_expr = |owner: &Node, expr: &Node, local: bool, out: &mut Vec<Finding>| {
+        let mut has_any = false;
+        let mut has_bare = false;
+        let mut has_open_callable = false;
+        aliases.visit(expr, syms, &mut |node| {
+            has_any |= syms.any(node, |v| {
+                matches!(v, "typing.Any" | "typing_extensions.Any")
+            });
+            has_bare |= !local
+                && kind(node) != "Subscript"
+                && syms.any(node, |v| UNPARAMETERIZED.contains(&v));
+            has_open_callable |= strict_typing && open_callable(node, syms);
+        });
+        if has_open_callable {
+            add(
+                out,
+                file,
+                owner,
+                "LIT212",
+                "Callable[..., T] leaves arguments unchecked; specify the parameters or use a callback Protocol",
+            );
+        }
+        if has_any && local {
+            add(
+                out,
+                file,
+                owner,
+                "LIT211",
+                "local Any erases type information; narrow the value or use a concrete type",
+            );
+        } else if has_any {
             add(
                 out,
                 file,
@@ -467,7 +511,12 @@ fn check_untyped_core(
                     ),
                 );
             }
-            if is_dataclass(node, syms) || is_named_tuple(node, syms) {
+            if is_dataclass(node, syms)
+                || is_named_tuple(node, syms)
+                || items(node, "bases")
+                    .iter()
+                    .any(|base| is_protocol_base(base, syms))
+            {
                 for stmt in items(node, "body") {
                     if kind(stmt) != "AnnAssign" {
                         continue;
@@ -477,7 +526,7 @@ fn check_untyped_core(
                     {
                         continue;
                     }
-                    check_expr(stmt, ann, out);
+                    check_expr(stmt, ann, false, out);
                 }
             }
         } else if k == "FunctionDef" || k == "AsyncFunctionDef" {
@@ -492,10 +541,10 @@ fn check_untyped_core(
                 .chain(std::iter::once(kwarg).filter(|n| !n.is_null()))
             {
                 let name = s(arg, "arg");
-                if name == "self" || name == "cls" {
+                let ann = child(arg, "annotation");
+                if ann.is_null() && receivers.contains(&ast::id(arg)) {
                     continue;
                 }
-                let ann = child(arg, "annotation");
                 if ann.is_null() {
                     add(
                         out,
@@ -507,7 +556,14 @@ fn check_untyped_core(
                         ),
                     );
                 } else {
-                    check_expr(arg, ann, out);
+                    check_expr(arg, ann, false, out);
+                }
+            }
+            if strict_typing {
+                for stmt in items(node, "body") {
+                    visit_locals(stmt, &mut |local| {
+                        check_expr(local, child(local, "annotation"), true, out)
+                    });
                 }
             }
             let ret = child(node, "returns");
@@ -523,7 +579,7 @@ fn check_untyped_core(
                     ),
                 );
             } else {
-                check_expr(node, ret, out);
+                check_expr(node, ret, false, out);
             }
         }
     }
@@ -546,10 +602,6 @@ fn is_broad_except(handler_type: &Node, syms: &symbols::Symbols) -> bool {
         return true;
     }
     kind(handler_type) == "Name" && matches!(s(handler_type, "id"), "Exception" | "BaseException")
-}
-
-fn ends_with_raise(body: &[Node]) -> bool {
-    body.last().is_some_and(|st| kind(st) == "Raise")
 }
 
 fn is_dataclass(node: &Node, syms: &symbols::Symbols) -> bool {

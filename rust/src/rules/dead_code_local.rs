@@ -2546,7 +2546,7 @@ fn collect_pattern_names<'a>(node: &'a Node, out: &mut HashSet<&'a str>) {
     for_each_child(node, |c| collect_pattern_names(c, out));
 }
 
-fn is_main_guard(node: &Node) -> bool {
+pub(super) fn is_main_guard(node: &Node) -> bool {
     if kind(node) != "If" {
         return false;
     }
