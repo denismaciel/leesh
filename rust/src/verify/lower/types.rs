@@ -133,7 +133,7 @@ impl Lowerer {
                         ResolvedSymbol::Class {
                             module: def_mod,
                             stmt_idx,
-                        } => self.register_class_type(&def_mod, stmt_idx),
+                        } => self.register_class_with_args(&def_mod, stmt_idx, Some(Vec::new())),
                         ResolvedSymbol::Stdlib(fqn) => {
                             self.lower_stdlib_type(module, &fqn, &attr_name, expr.range())
                         }
@@ -208,7 +208,7 @@ impl Lowerer {
                     Some(ResolvedSymbol::Class {
                         module: def_mod,
                         stmt_idx,
-                    }) => self.register_class_type(&def_mod, stmt_idx),
+                    }) => self.register_class_with_args(&def_mod, stmt_idx, Some(Vec::new())),
                     Some(ResolvedSymbol::TypeAlias {
                         module: def_mod,
                         stmt_idx,
@@ -429,7 +429,22 @@ impl Lowerer {
                                 module: def_mod,
                                 stmt_idx,
                             }) => {
-                                return self.register_class_type(&def_mod, stmt_idx);
+                                let args = unpack_subscript_tuple(&sub.slice)
+                                    .into_iter()
+                                    .map(|arg| self.lower_type(module, arg))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                if args.is_empty() {
+                                    return Err(self.err_node(
+                                        module,
+                                        expr.range(),
+                                        "empty class type argument list",
+                                    ));
+                                }
+                                return self.register_class_with_args(
+                                    &def_mod,
+                                    stmt_idx,
+                                    Some(args),
+                                );
                             }
                             _ => {}
                         }
@@ -1055,6 +1070,7 @@ impl Lowerer {
         self.dataclass_meta.insert(
             name.clone(),
             DataclassMeta {
+                type_args: Vec::new(),
                 module: String::new(),
                 class_stmt_idx: 0,
                 fields: fields_meta,

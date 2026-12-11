@@ -4,6 +4,66 @@ use super::*;
 
 pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
 
+/// Recognize a zero-based unit-stride loop in lowered range/while code.
+/// Dafny still checks both initialization and preservation of this invariant.
+fn counter_bounds(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
+    fn bare(stmt: &Stmt) -> &Stmt {
+        if let Stmt::Located(_, inner) = stmt {
+            inner
+        } else {
+            stmt
+        }
+    }
+
+    let Expr::BinOp {
+        op: BinOp::Lt,
+        left,
+        right,
+    } = cond
+    else {
+        return None;
+    };
+    let Expr::Var(index) = left.as_ref() else {
+        return None;
+    };
+    let (bound, upper) = match right.as_ref() {
+        // Negative stops produce empty ranges, with the index still at zero.
+        Expr::Var(stop) => (stop, format!("(if {stop} < 0 then 0 else {stop})")),
+        Expr::Len(seq) if let Expr::Var(name) = seq.as_ref() => (name, format!("|{name}|")),
+        _ => return None,
+    };
+    if !matches!(bare(before.last()?), Stmt::VarDecl { var, val: Expr::IntLit(0), .. }
+        | Stmt::Assign { var, val: Expr::IntLit(0) } if var == index)
+    {
+        return None;
+    }
+    let (step, prefix) = body.split_last()?;
+    let Stmt::Assign {
+        var,
+        val:
+            Expr::BinOp {
+                op: BinOp::Add,
+                left: lhs,
+                right: rhs,
+            },
+    } = bare(step)
+    else {
+        return None;
+    };
+    if var != index || lhs != left || **rhs != Expr::IntLit(1) || index == bound {
+        return None;
+    }
+    // Decline complex control flow and writes to the index or bound.
+    prefix
+        .iter()
+        .all(|stmt| match bare(stmt) {
+            Stmt::VarDecl { var, .. } | Stmt::Assign { var, .. } => var != index && var != bound,
+            Stmt::Assert(_) => true,
+            _ => false,
+        })
+        .then(|| format!("0 <= {index} <= {upper}"))
+}
+
 impl Lowerer {
     // -------------------------------------------------------------------------
     // Imperative method statement lowering (`FnBody::Stmts`)
@@ -56,7 +116,27 @@ impl Lowerer {
             let stmt_loc = self.loc_at(module, stmt_line);
             let start_len = out.len();
 
+            if self.is_assert_never_stmt(module, stmt, env) {
+                out.push(Stmt::Located(
+                    stmt_loc,
+                    Box::new(Stmt::Assert("false".into())),
+                ));
+                return Ok(out);
+            }
+
             match stmt {
+                py::Stmt::Assert(a) => {
+                    let (condition, next) = self.lower_python_assert(module, &a.test, env)?;
+                    *env = next;
+                    let name = self.fresh_local_name(env, &format!("assert_test_{stmt_line}"));
+                    env.declared_in_method.insert(name.clone());
+                    out.push(Stmt::VarDecl {
+                        var: name.clone(),
+                        ty: Some(Type::Bool),
+                        val: condition,
+                    });
+                    out.push(Stmt::Assert(name));
+                }
                 py::Stmt::Return(ret) => {
                     if let Some(value) = ret.value.as_deref()
                         && let Some((receiver, callee, args, call_ret_ty)) =
@@ -583,10 +663,8 @@ impl Lowerer {
                     });
                 }
                 py::Stmt::Expr(e) => {
-                    if matches!(e.value.as_ref(), py::Expr::StringLiteral(_))
-                        || is_assert_never_expr(&e.value)
-                    {
-                        // Skip docstring / assert_never
+                    if matches!(e.value.as_ref(), py::Expr::StringLiteral(_)) {
+                        // Skip docstring
                     } else if let py::Expr::Call(call) = e.value.as_ref()
                         && let py::Expr::Attribute(attr) = call.func.as_ref()
                         && attr.attr.as_str() == "append"
@@ -768,7 +846,14 @@ impl Lowerer {
                                 });
                             }
                             Type::Unit => {
-                                // Pure Unit call statement -> no-op.
+                                // Calling a validator must discharge its preconditions.
+                                let var = self.fresh_local_name(env, "unit_r");
+                                env.declared_in_method.insert(var.clone());
+                                out.push(Stmt::VarDecl {
+                                    var,
+                                    ty: None,
+                                    val: call_expr,
+                                });
                             }
                             other => {
                                 return Err(self.err_node(
@@ -1158,7 +1243,13 @@ impl Lowerer {
                     .line_index
                     .line_of(case.range().end().to_usize());
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
-                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                // Dafny checks exhaustiveness of native matches and rejects
+                // redundant wildcards. Retain the obligation for partial matches.
+                if is_wildcard_pattern(&case.pattern)
+                    && body_stmts.len() == 1
+                    && self.is_assert_never_stmt(module, body_stmts[0], env)
+                    && arms.len() == self.enums[self.enum_indices[enum_name]].members.len()
+                {
                     continue;
                 }
                 let pats = self.lower_enum_match_patterns(enum_name, &case.pattern)?;
@@ -1200,7 +1291,13 @@ impl Lowerer {
                     .line_index
                     .line_of(case.range().end().to_usize());
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
-                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                // Dafny checks exhaustiveness of native matches and rejects
+                // redundant wildcards. Retain the obligation for partial matches.
+                if is_wildcard_pattern(&case.pattern)
+                    && body_stmts.len() == 1
+                    && self.is_assert_never_stmt(module, body_stmts[0], env)
+                    && arms.len() == self.enums[self.enum_indices[enum_name]].members.len() + 1
+                {
                     continue;
                 }
                 let pats = self.lower_option_enum_match_patterns(enum_name, &case.pattern)?;
@@ -1490,11 +1587,7 @@ impl Lowerer {
         )?;
         arm_stmts.extend(lowered_body);
 
-        let tail_is_unreachable = (tail.len() == 1
-            && is_wildcard_pattern(&tail[0].pattern)
-            && tail[0].guard.is_none()
-            && is_assert_never_body(&tail[0].body.iter().collect::<Vec<_>>()))
-            || (tail.is_empty() && exhaustive_union);
+        let tail_is_unreachable = tail.is_empty() && exhaustive_union;
 
         if full_cond.is_none() || (tail_is_unreachable && first.guard.is_none()) {
             return Ok(arm_stmts);
@@ -1873,12 +1966,19 @@ impl Lowerer {
                 decreases_locs.push(Some(self.loc_at(module, stmt_line)));
             }
 
+            let cond = Expr::BinOp {
+                op: BinOp::Lt,
+                left: Box::new(Expr::Var(idx_var)),
+                right: Box::new(stop_bound),
+            };
+            if let Some(bounds) = counter_bounds(out, &cond, &body)
+                && !user_invariants.iter().any(|inv| inv.trim() == bounds)
+            {
+                user_invariants.push(bounds);
+                user_inv_locs.push(Some(self.loc_at(module, stmt_line)));
+            }
             out.push(Stmt::While {
-                cond: Expr::BinOp {
-                    op: BinOp::Lt,
-                    left: Box::new(Expr::Var(idx_var)),
-                    right: Box::new(stop_bound),
-                },
+                cond,
                 invariants: user_invariants,
                 invariant_locs: user_inv_locs,
                 decreases,
@@ -2617,6 +2717,12 @@ impl Lowerer {
             stmt_end_line,
             true,
         )?;
+        if let Some(bounds) = counter_bounds(out, &cond, &body)
+            && !invariants.iter().any(|inv| inv.trim() == bounds)
+        {
+            invariants.push(bounds);
+            invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+        }
         out.push(Stmt::While {
             cond,
             invariants,

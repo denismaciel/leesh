@@ -1369,35 +1369,7 @@ impl Lowerer {
             if self.enum_indices.contains_key(cls_name) {
                 return self.lower_enum_cast_call(module, cls_name, call, env, line);
             }
-            let meta = self.dataclass_meta[cls_name].clone();
-            let args = self.lower_bound_call_args(
-                module,
-                &meta.module,
-                cls_name,
-                &meta
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        (
-                            f.py_name.clone(),
-                            f.ty.clone(),
-                            f.default_expr.clone(),
-                            f.init,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                &call.arguments,
-                env,
-                line,
-            )?;
-            return Ok((
-                Expr::DataclassCtor {
-                    type_name: cls_name.clone(),
-                    qualified: false,
-                    args,
-                },
-                Type::Dataclass(cls_name.clone()),
-            ));
+            return self.lower_record_ctor(module, line, env, cls_name, &call.arguments);
         }
 
         // Lifted nested functions (e.g. `normalize` inside `conversation_mode`).
@@ -2145,35 +2117,7 @@ impl Lowerer {
                         "line {line}: cannot call non-dataclass type `{callee_name}`"
                     )));
                 };
-                let meta = self.dataclass_meta[&dc_name].clone();
-                let args = self.lower_bound_call_args(
-                    module,
-                    &meta.module,
-                    &dc_name,
-                    &meta
-                        .fields
-                        .iter()
-                        .map(|f| {
-                            (
-                                f.py_name.clone(),
-                                f.ty.clone(),
-                                f.default_expr.clone(),
-                                f.init,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    &call.arguments,
-                    env,
-                    line,
-                )?;
-                Ok((
-                    Expr::DataclassCtor {
-                        type_name: dc_name.clone(),
-                        qualified: false,
-                        args,
-                    },
-                    Type::Dataclass(dc_name),
-                ))
+                self.lower_record_ctor(module, line, env, &dc_name, &call.arguments)
             }
             Some(ResolvedSymbol::Function {
                 module: def_mod,
@@ -3260,6 +3204,56 @@ impl Lowerer {
         ))
     }
 
+    fn lower_record_ctor(
+        &mut self,
+        module: &str,
+        line: usize,
+        env: &LocalEnv,
+        name: &str,
+        arguments: &py::Arguments,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let meta = self.dataclass_meta[name].clone();
+        if self.python_mode
+            && arguments.keywords.iter().any(|kw| {
+                meta.fields
+                    .iter()
+                    .take(arguments.args.len())
+                    .any(|field| Some(field.py_name.as_str()) == kw.arg.as_deref())
+            })
+        {
+            return Err(self.err_at(module, line, "duplicate dataclass constructor argument"));
+        }
+        let args = self.lower_bound_call_args(
+            module,
+            &meta.module,
+            name,
+            &meta
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        f.py_name.clone(),
+                        f.ty.clone(),
+                        f.default_expr.clone(),
+                        f.init,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            arguments,
+            env,
+            line,
+        )?;
+        let value = Expr::DataclassCtor {
+            type_name: name.to_string(),
+            qualified: false,
+            args,
+        };
+        Ok((
+            self.checked_construction(module, line, env, &meta, value)?,
+            Type::Dataclass(name.to_string()),
+        ))
+    }
+
     pub(super) fn lower_dataclasses_replace(
         &mut self,
         module: &str,
@@ -3307,11 +3301,12 @@ impl Lowerer {
             let val_e = self.coerce_expr(val_e, &val_ty, &field_meta.ty, line)?;
             updates.push((field_meta.name.clone(), val_e));
         }
+        let value = Expr::DatatypeUpdate {
+            target: Box::new(target_expr),
+            updates,
+        };
         Ok((
-            Expr::DatatypeUpdate {
-                target: Box::new(target_expr),
-                updates,
-            },
+            self.checked_construction(module, line, env, &meta, value)?,
             target_ty,
         ))
     }

@@ -10,6 +10,16 @@ impl Lowerer {
         module: &str,
         stmt_idx: usize,
     ) -> Result<Type, VerifyError> {
+        // Constructor/method references reuse the specialization selected by annotations.
+        self.register_class_with_args(module, stmt_idx, None)
+    }
+
+    pub(super) fn register_class_with_args(
+        &mut self,
+        module: &str,
+        stmt_idx: usize,
+        args: Option<Vec<Type>>,
+    ) -> Result<Type, VerifyError> {
         let (class_def, class_line) = {
             let pm = self.loader.get(module);
             let c = match &pm.stmts[stmt_idx] {
@@ -25,9 +35,22 @@ impl Lowerer {
         if self.enum_indices.contains_key(&name) {
             return Ok(Type::Enum(name));
         }
-        if self.dataclass_meta.contains_key(&name) {
+        if let Some(meta) = self.dataclass_meta.get(&name) {
+            // The IR has a single constructor per class. Never silently reuse its fields
+            // for a different specialization, including a bare annotation.
+            if meta.module != module
+                || meta.class_stmt_idx != stmt_idx
+                || args.as_ref().is_some_and(|types| *types != meta.type_args)
+            {
+                return Err(self.err_at(
+                    module,
+                    class_line,
+                    format!("conflicting dataclass specializations for `{name}`; only one definition and one set of type arguments are supported per verification unit"),
+                ));
+            }
             return Ok(Type::Dataclass(name));
         }
+        let type_args = args.unwrap_or_default();
 
         if let Some(enum_kind) = enum_class_kind(&class_def) {
             let mut members = Vec::new();
@@ -214,12 +237,68 @@ impl Lowerer {
         let is_proto = is_protocol_class(&class_def);
         let is_pydantic = is_pydantic_model(&class_def);
         if is_dc || is_proto || is_pydantic {
-            let saved_tps = self.push_type_params(module, class_def.type_params.as_deref())?;
+            let saved_tps = if type_args.is_empty() {
+                self.push_type_params(module, class_def.type_params.as_deref())?
+            } else {
+                // Methods require a separate binding environment at each call site.
+                // Restrict specialization to records whose fields fully describe them.
+                let params = class_def
+                    .type_params
+                    .as_deref()
+                    .map(|p| p.type_params.as_slice())
+                    .unwrap_or_default();
+                if params.len() != type_args.len() {
+                    return Err(self.err_at(
+                        module,
+                        class_line,
+                        format!(
+                            "class `{name}` expects {} type argument(s), got {}",
+                            params.len(),
+                            type_args.len()
+                        ),
+                    ));
+                }
+                if !is_dc
+                    || class_def.arguments.is_some()
+                    || class_def.body.iter().any(|stmt| {
+                        !matches!(stmt, py::Stmt::AnnAssign(_) | py::Stmt::Pass(_))
+                            && !is_docstring_stmt(stmt)
+                    })
+                {
+                    return Err(self.err_at(
+                        module,
+                        class_line,
+                        format!("specializing `{name}` requires a field-only dataclass without base classes"),
+                    ));
+                }
+                let mut bindings = HashMap::new();
+                for (param, arg) in params.iter().zip(&type_args) {
+                    let py::TypeParam::TypeVar(tv) = param else {
+                        return Err(self.err_at(
+                            module,
+                            class_line,
+                            "variadic dataclass type parameters are unsupported",
+                        ));
+                    };
+                    if let Some(bound) = tv.bound.as_deref()
+                        && self.lower_type(module, bound)? != *arg
+                    {
+                        return Err(self.err_at(
+                            module,
+                            class_line,
+                            "dataclass type arguments must match their declared bounds exactly",
+                        ));
+                    }
+                    bindings.insert(tv.name.as_str().to_string(), arg.clone());
+                }
+                std::mem::replace(&mut self.type_param_bounds, bindings)
+            };
             let saved_cls = self.current_class_name.replace(name.clone());
             // Insert placeholder first to avoid infinite recursion on self-referential types.
             self.dataclass_meta.insert(
                 name.clone(),
                 DataclassMeta {
+                    type_args: type_args.clone(),
                     module: module.to_string(),
                     class_stmt_idx: stmt_idx,
                     fields: Vec::new(),
@@ -342,6 +421,7 @@ impl Lowerer {
             self.dataclass_meta.insert(
                 name.clone(),
                 DataclassMeta {
+                    type_args,
                     module: module.to_string(),
                     class_stmt_idx: stmt_idx,
                     fields: fields_meta,
@@ -1303,5 +1383,134 @@ impl Lowerer {
             loc: const_loc,
         });
         Ok((dafny_name, final_ty))
+    }
+}
+
+/// Only recognize the exact rejection path we can prove is unreachable.
+fn nonnegative_guard(hook: &py::StmtFunctionDef) -> Option<&str> {
+    let params = &hook.parameters;
+    let [param] = params.args.as_slice() else {
+        return None;
+    };
+    if hook.is_async
+        || !hook.decorator_list.is_empty()
+        || param.parameter.name.as_str() != "self"
+        || !params.posonlyargs.is_empty()
+        || !params.kwonlyargs.is_empty()
+        || params.vararg.is_some()
+        || params.kwarg.is_some()
+    {
+        return None;
+    }
+    let body = if hook.body.first().is_some_and(is_docstring_stmt) {
+        &hook.body[1..]
+    } else {
+        &hook.body[..]
+    };
+    let [py::Stmt::If(branch)] = body else {
+        return None;
+    };
+    let py::Expr::Compare(test) = branch.test.as_ref() else {
+        return None;
+    };
+    let py::Expr::Attribute(field) = &test.operands[0] else {
+        return None;
+    };
+    if !branch.elif_else_clauses.is_empty()
+        || !matches!(field.value.as_ref(), py::Expr::Name(n) if n.id.as_str()=="self")
+        || test.ops.len() != 1
+        || test.ops[0] != py::CmpOp::Lt
+        || !matches!(test.comparators().first(), Some(py::Expr::NumberLiteral(n)) if matches!(&n.value, py::Number::Int(i) if i.to_string()=="0"))
+    {
+        return None;
+    }
+    let [py::Stmt::Raise(raise)] = branch.body.as_ref() else {
+        return None;
+    };
+    let py::Expr::Call(call) = raise.exc.as_deref()? else {
+        return None;
+    };
+    if raise.cause.is_some()
+        || !matches!(call.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="ValueError")
+        || !call.arguments.keywords.is_empty()
+        || !matches!(
+            call.arguments.args.as_ref(),
+            [] | [py::Expr::StringLiteral(_)]
+        )
+    {
+        return None;
+    }
+    Some(field.attr.as_str())
+}
+
+impl Lowerer {
+    /// Check the completed record once. Replacement calls also run __post_init__,
+    /// including when the guarded field comes from the original instance.
+    pub(super) fn checked_construction(
+        &self,
+        module: &str,
+        line: usize,
+        env: &LocalEnv,
+        meta: &DataclassMeta,
+        value: Expr,
+    ) -> Result<Expr, VerifyError> {
+        if !self.python_mode {
+            return Ok(value);
+        }
+        let unsupported = |what: &str| {
+            self.err_at(
+                module,
+                line,
+                format!("unsupported Python dataclass construction: {what}"),
+            )
+        };
+        let Some(py::Stmt::ClassDef(class)) = self
+            .loader
+            .modules
+            .get(&meta.module)
+            .and_then(|pm| pm.stmts.get(meta.class_stmt_idx))
+        else {
+            return Err(unsupported("missing class definition"));
+        };
+        if !is_dataclass(class) || class.decorator_list.len() != 1 || class.arguments.is_some() {
+            return Err(unsupported(
+                "expected a dataclass without base classes or extra decorators",
+            ));
+        }
+        let disabled = matches!(&class.decorator_list[0].expression,py::Expr::Call(dec) if dec.arguments.keywords.iter().any(|kw| kw.arg.is_none() ||
+                kw.arg.as_deref()==Some("init") && !matches!(&kw.value,py::Expr::BooleanLiteral(b) if b.value)));
+        if disabled || meta.fields.iter().any(|field| !field.init) {
+            return Err(unsupported("custom or disabled __init__"));
+        }
+        let mut guard = None;
+        for stmt in &class.body {
+            match stmt {
+                py::Stmt::FunctionDef(f) if f.name.as_str()=="__post_init__" && guard.is_none() => {
+                    let field = nonnegative_guard(f)
+                        .and_then(|name| meta.fields.iter().find(|field| field.py_name==name && field.ty==Type::Int))
+                        .ok_or_else(||unsupported("unrecognized __post_init__ guard"))?;
+                    guard = Some(&field.name);
+                }
+                py::Stmt::FunctionDef(f) if matches!(f.name.as_str(),"__init__"|"__post_init__"|"__new__"|"__setattr__"|"__getattribute__") => return Err(unsupported(f.name.as_str())),
+                py::Stmt::FunctionDef(_) | py::Stmt::Pass(_) => (),
+                py::Stmt::AnnAssign(a) if matches!(a.target.as_ref(),py::Expr::Name(n) if !n.id.as_str().starts_with("__")) => (),
+                py::Stmt::Assign(a) if a.targets.iter().all(|target|matches!(target,py::Expr::Name(n) if !n.id.as_str().starts_with("__"))) => (),
+                _ if is_docstring_stmt(stmt) => (),
+                _ => return Err(unsupported("dynamic class body or assigned hook")),
+            }
+        }
+        let Some(field) = guard else {
+            return Ok(value);
+        };
+        let name = self.fresh_local_name(env, "post_init_value");
+        Ok(Expr::Let {
+            var: name.clone(),
+            val: Box::new(value),
+            body: Box::new(Expr::Assert {
+                expr: format!("{name}.{field} >= 0"),
+                loc: Some(self.loc_at(module, line)),
+                body: Box::new(Expr::Var(name)),
+            }),
+        })
     }
 }

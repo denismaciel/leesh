@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Added experimental [Python proof modes](docs/verify.md#prove-existing-python)
+  for core functions and ordinary tests, including bounded Hypothesis integers,
+  booleans and replayable candidate counterexamples.
+- Verification now checks Python assertions and unreachable branches, infers
+  simple loop bounds, and translates field-only generic dataclasses and
+  filtered union projections. The new modes also check simple constructor guards.
+
 ## 0.29.0
 
 - Added 20 opt-in rules across five independent workspace settings. See

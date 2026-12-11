@@ -11,6 +11,7 @@ pub mod runner;
 pub mod setup;
 pub mod spec;
 pub mod spec_dsl;
+mod strategies;
 pub mod trust;
 
 pub use mutate::{MutateOptions, run_mutate};
@@ -819,19 +820,39 @@ fn lower_and_emit_unit(
     out_dir: &Path,
     fallback_companion_root: Option<&Path>,
 ) -> Result<(runner::GeneratedUnit, lower::LowerReport), VerifyError> {
+    lower_selected_unit(
+        py_path,
+        resolved_root,
+        src_roots,
+        out_dir,
+        fallback_companion_root,
+        lower::Selection::Contracts,
+        &[],
+    )
+}
+
+fn lower_selected_unit(
+    py_path: &Path,
+    resolved_root: &Path,
+    src_roots: &[PathBuf],
+    out_dir: &Path,
+    fallback_companion_root: Option<&Path>,
+    mode: lower::Selection,
+    names: &[String],
+) -> Result<(runner::GeneratedUnit, lower::LowerReport), VerifyError> {
     let (rel_module_no_ext, source_rel_path) =
         compute_module_paths(py_path, resolved_root, src_roots);
     let cache_rel_no_ext =
         compute_cache_rel_path(py_path, resolved_root, src_roots, &rel_module_no_ext);
-    let report = lower::lower_file_with_report(
+    let report = lower::lower_selected(
         py_path,
         &rel_module_no_ext,
         &source_rel_path,
         src_roots.to_vec(),
-        Some(resolved_root),
+        Some(resolved_root), mode, names,
     )
     .map_err(|err| {
-        if !lower::file_has_verify_markers(py_path) {
+        if mode == lower::Selection::Contracts && !lower::file_has_verify_markers(py_path) {
             VerifyError::new(format!(
                 "{}\ntip: `{source_rel_path}` has no `#@ verify` markers (all top-level functions are lowered). Add `#@ verify` above specific functions/methods for selective mode, or run `leesh verify inspect {source_rel_path}` to see which callables are READY vs BLOCKED.",
                 err.message
@@ -840,16 +861,37 @@ fn lower_and_emit_unit(
             err
         }
     })?;
+    let cache_rel_no_ext = if mode == lower::Selection::Contracts {
+        cache_rel_no_ext
+    } else {
+        format!("__python__/{cache_rel_no_ext}/{}", names[0])
+    };
     let emitted = emit_dafny::emit_module_with_map(&report.ir);
+    let label = if mode == lower::Selection::Contracts {
+        rel_module_no_ext
+    } else {
+        if let Some(line) = emitted.code.lines().find(|line| line.contains("{:axiom}")) {
+            return Err(VerifyError::new(format!(
+                "trusted axiom in Python proof: {}",
+                line.trim()
+            )));
+        }
+        format!("{rel_module_no_ext}::{}", names[0])
+    };
     let unit = runner::write_generated_dfy_with_cache_key(
         out_dir,
         fallback_companion_root,
-        &rel_module_no_ext,
+        &label,
         &cache_rel_no_ext,
         py_path,
         &emitted.code,
         emitted.source_map,
     )?;
+    if mode != lower::Selection::Contracts && unit.companion_path.is_some() {
+        return Err(VerifyError::new(
+            "automatic verification requires the generated file, not a companion".to_owned(),
+        ));
+    }
     Ok((unit, report))
 }
 
@@ -1317,10 +1359,36 @@ pub(crate) fn check_dead_branches_for_report(
 /// Generate `.dfy.gen` files and formally verify each target with `dafny verify` in parallel.
 /// Returns exit code: `0` if all verified, `1` if verification failed, `Err` (-> exit 2) on tool/parse error.
 pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
+    run_selected_check(opts, lower::Selection::Contracts, &[])
+}
+
+pub fn run_selected_check(
+    opts: &VerifyOptions,
+    mode: lower::Selection,
+    names: &[String],
+) -> Result<u8, String> {
+    use lower::Selection;
     let resolved_root =
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
-    let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+    if mode != Selection::Contracts && opts.changed.is_some() {
+        return Err("--changed only supports contract verification".into());
+    }
+    let mut targets = Vec::new();
+    let py_files = if mode == Selection::Contracts {
+        if !names.is_empty() {
+            return Err("--function requires --auto or --python-tests".into());
+        }
+        collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?
+    } else {
+        targets = python_targets(&opts.paths, &resolved_root, mode, names)?;
+        targets
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
     let (py_files, changed_sidecars) =
         apply_changed_filter_with_sidecars(py_files, &resolved_root, &opts.changed)?;
 
@@ -1374,7 +1442,7 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
     let timeout_seconds = opts.timeout_seconds.or(verify_cfg.timeout_seconds);
     let forbid_auto_axioms =
         opts.forbid_auto_axioms || verify_cfg.forbid_auto_axioms.unwrap_or(false);
-    let forbid_all_axioms = opts.forbid_all_axioms;
+    let forbid_all_axioms = opts.forbid_all_axioms || mode != Selection::Contracts;
     let extract_counterexamples = opts
         .counterexamples
         .or(verify_cfg.counterexamples)
@@ -1396,16 +1464,21 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         dead_branch_warnings: Vec<String>,
     }
 
+    if mode == Selection::Contracts {
+        targets.extend(py_files.into_iter().map(|path| (path, Vec::new())));
+    }
     let results: Vec<Result<CheckUnitResult, VerifyError>> = pool.install(|| {
-        py_files
+        targets
             .par_iter()
-            .map(|py_path| {
-                let (unit, report) = lower_and_emit_unit(
+            .map(|(py_path, names)| {
+                let (unit, report) = lower_selected_unit(
                     py_path,
                     &resolved_root,
                     &src_roots,
                     &out_dir,
                     fallback_companion_root.as_deref(),
+                    mode,
+                    names,
                 )?;
                 let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
                 let verified_without_errors = outcome.passed
@@ -1428,28 +1501,54 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
 
     let mut all_passed = true;
     let mut passed_modules = 0usize;
+    let mut without_obligations = 0usize;
     let mut total_verified_obligations = 0usize;
     let mut total_errors = 0usize;
     let mut collected_reports: Vec<(lower::LowerReport, String)> =
         Vec::with_capacity(results.len());
 
-    for res in results {
+    for ((path, names), res) in targets.iter().zip(results) {
         let CheckUnitResult {
             outcome,
             report,
             dead_branch_warnings,
-        } = res.map_err(|e| e.message)?;
+        } = match res {
+            Ok(unit) => unit,
+            Err(e) if mode != Selection::Contracts => {
+                all_passed = false;
+                eprintln!("BLOCKED {}::{} {}", path.display(), names[0], e.message);
+                continue;
+            }
+            Err(e) => return Err(e.message),
+        };
         let rel_mod = outcome.unit.rel_module_no_ext.clone();
-        print_transparency_notes(&report.ir.source_rel_path, &report);
+        if mode == Selection::Contracts {
+            print_transparency_notes(&report.ir.source_rel_path, &report);
+        }
 
         let (v_cnt, e_cnt) = parse_dafny_counts(&outcome.summary);
+        if mode != Selection::Contracts
+            && !outcome.passed
+            && !outcome.summary.contains("Dafny program verifier finished")
+        {
+            all_passed = false;
+            eprintln!("BLOCKED {rel_mod}\n{}", outcome.output.trim_end());
+            continue;
+        }
         total_verified_obligations += v_cnt;
         total_errors += e_cnt;
 
         let trust_info = trust::extract_module_trust(&report, &rel_mod, Some(&resolved_root));
         let auto_axiom_violation = forbid_auto_axioms && !trust_info.auto_axioms.is_empty();
         let all_axiom_violation = forbid_all_axioms && trust_info.total_axioms() > 0;
-        if outcome.passed && !auto_axiom_violation && !all_axiom_violation {
+        let empty_test = mode == Selection::PythonTests && v_cnt == 0;
+        if empty_test && outcome.passed {
+            eprintln!("FAIL {rel_mod}: no verified proof obligations for Python tests");
+        }
+        if mode == Selection::Automatic && outcome.passed && v_cnt == 0 && !all_axiom_violation {
+            without_obligations += 1;
+            println!("NO OBLIGATIONS {rel_mod}");
+        } else if outcome.passed && !empty_test && !auto_axiom_violation && !all_axiom_violation {
             passed_modules += 1;
             let suffix = if outcome.summary.is_empty() {
                 String::new()
@@ -1500,6 +1599,17 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
                 );
                 if !outcome.output.trim().is_empty() {
                     eprintln!("{}", outcome.output.trim_end());
+                    if mode == Selection::PythonTests
+                        && let Ok(source) = std::fs::read_to_string(path)
+                    {
+                        for call in counterexample::regression_calls(
+                            &outcome.output,
+                            &source,
+                            &report.ir.source_rel_path,
+                        ) {
+                            eprintln!("  Candidate regression: {call}");
+                        }
+                    }
                 }
                 for w in &dead_branch_warnings {
                     eprintln!("  {w}");
@@ -1513,6 +1623,18 @@ pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
         .iter()
         .map(|(r, m)| (r, m.clone()))
         .collect();
+    if mode != Selection::Contracts {
+        let checked = collected_reports.len();
+        println!(
+            "Python verification: {passed_modules} passed, {} failed, {} blocked, {without_obligations} without obligations ({} targets, {total_verified_obligations} Dafny obligations verified, {total_errors} errors)",
+            checked - passed_modules - without_obligations,
+            targets.len() - checked,
+            targets.len()
+        );
+        if !opts.summary {
+            return Ok(u8::from(!all_passed));
+        }
+    }
     if opts.summary {
         println!();
         print_trust_table(&report_refs, Some(&resolved_root));
@@ -2130,6 +2252,78 @@ pub(crate) fn collect_verify_targets(
         }
     }
     Ok(files.into_iter().collect())
+}
+
+// Keep each root independent. An unsupported sibling must not hide a failing test,
+// and generic dataclasses may have different specializations in different proofs.
+fn python_targets(
+    paths: &[PathBuf],
+    root: &Path,
+    mode: lower::Selection,
+    names: &[String],
+) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+    let workspace = if mode == lower::Selection::Automatic {
+        Some(workspace::load_metadata(root)?)
+    } else {
+        None
+    };
+    let mut files = BTreeSet::new();
+    let roots = if paths.is_empty() {
+        vec![root.to_path_buf()]
+    } else {
+        paths.to_vec()
+    };
+    for raw in roots {
+        let path = resolve_input_path(&raw, root).map_err(|e| e.message)?;
+        if path.is_file() {
+            files.insert(path);
+            continue;
+        }
+        for py in walk_py_files(&path, false, root).map_err(|e| e.message)? {
+            let stem = py.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if let Some(ws) = &workspace {
+                if !ws.classify(&py).is_some_and(|c| c.layer == "core") {
+                    continue;
+                }
+            } else if !(stem.starts_with("test_") || stem.ends_with("_test")) {
+                continue;
+            }
+            files.insert(py);
+        }
+    }
+    if !names.is_empty() && files.len() != 1 {
+        return Err("--function requires a single Python file".into());
+    }
+    let mut targets = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let parsed = ruff_python_parser::parse_module(&source)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut found = BTreeSet::new();
+        for stmt in &parsed.syntax().body {
+            let py::Stmt::FunctionDef(f) = stmt else {
+                continue;
+            };
+            let name = f.name.as_str().to_string();
+            if mode == lower::Selection::PythonTests && !name.starts_with("test_") {
+                continue;
+            }
+            if names.is_empty() || names.contains(&name) {
+                found.insert(name);
+            }
+        }
+        if let Some(name) = names.iter().find(|name| !found.contains(*name)) {
+            return Err(format!(
+                "{}: no matching top-level target '{name}'",
+                file.display()
+            ));
+        }
+        targets.extend(found.into_iter().map(|name| (file.clone(), vec![name])));
+    }
+    if targets.is_empty() {
+        return Err("no matching Python verification targets found".into());
+    }
+    Ok(targets)
 }
 
 fn collect_inspect_targets(paths: &[PathBuf], root: &Path) -> Result<Vec<PathBuf>, VerifyError> {

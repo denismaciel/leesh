@@ -421,20 +421,82 @@ pub(super) fn simple_empty_class_pattern_name(pat: &py::Pattern) -> Option<Strin
     None
 }
 
-pub(super) fn is_assert_never_expr(expr: &py::Expr) -> bool {
-    if let py::Expr::Call(call) = expr {
+/// Recognize a resolved typing helper rather than any matching method name.
+impl super::Lowerer {
+    pub(super) fn is_assert_never_stmt(
+        &self,
+        module: &str,
+        stmt: &py::Stmt,
+        env: &super::LocalEnv,
+    ) -> bool {
+        let expr = match stmt {
+            py::Stmt::Expr(e) => e.value.as_ref(),
+            py::Stmt::Return(r) => match r.value.as_deref() {
+                Some(e) => e,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let py::Expr::Call(call) = expr else {
+            return false;
+        };
+        if call.arguments.args.len() != 1 || !call.arguments.keywords.is_empty() {
+            return false;
+        }
+        let pm = self.loader.get(module);
+        let unshadowed = |name: &str| {
+            !env.vars.contains_key(name)
+                && !env.local_fns.contains_key(name)
+                && !pm.functions.contains_key(name)
+                && !pm.classes.contains_key(name)
+                && !pm.constants.contains_key(name)
+        };
+        let typing = |name: &str| matches!(name, "typing" | "typing_extensions");
         match call.func.as_ref() {
-            py::Expr::Name(n) => n.id.as_str() == "assert_never",
-            py::Expr::Attribute(a) => a.attr.as_str() == "assert_never",
+            py::Expr::Name(n) if unshadowed(n.id.as_str()) => pm
+                .imports
+                .get(n.id.as_str())
+                .is_some_and(|target| target.name == "assert_never" && typing(&target.module)),
+            py::Expr::Attribute(a) if a.attr.as_str() == "assert_never" => {
+                matches!(a.value.as_ref(), py::Expr::Name(n) if unshadowed(n.id.as_str())
+                    && pm.module_imports.get(n.id.as_str()).is_some_and(|name| typing(name)))
+            }
             _ => false,
         }
-    } else {
-        false
     }
-}
 
-pub(super) fn is_assert_never_body(stmts: &[&py::Stmt]) -> bool {
-    stmts.len() == 1 && matches!(stmts[0], py::Stmt::Expr(e) if is_assert_never_expr(&e.value))
+    /// Keep a typed IR expression for the assertion test, so prelude discovery,
+    /// capture substitution and union rewrites still see its dependencies.
+    pub(super) fn lower_python_assert(
+        &mut self,
+        module: &str,
+        test: &py::Expr,
+        env: &super::LocalEnv,
+    ) -> Result<(Expr, super::LocalEnv), VerifyError> {
+        let (value, ty) = self.lower_expr(module, test, env, Some(&Type::Bool))?;
+        if matches!(ty, Type::Result(..) | Type::Unit) {
+            return Err(self.err_node(
+                module,
+                test.range(),
+                "assertion test must produce a value without raising",
+            ));
+        }
+        let condition = if ty == Type::Bool {
+            value
+        } else {
+            // Bind before coercion: even an always-truthy value can have a
+            // precondition or an index access that must be checked.
+            let name = self.fresh_local_name(env, "assert_value");
+            Expr::Let {
+                var: name.clone(),
+                val: Box::new(value),
+                body: Box::new(self.truthy_to_bool(Expr::Var(name), &ty)),
+            }
+        };
+        let mut next = env.with_narrowed(&extract_positive_some(test));
+        self.apply_isinstance_narrowing(module, test, env, &mut next)?;
+        Ok((condition, next))
+    }
 }
 
 pub(super) fn extract_positive_some(expr: &py::Expr) -> HashSet<String> {
@@ -543,7 +605,7 @@ pub(super) fn branch_definitely_returns(stmts: &[&py::Stmt]) -> bool {
                 if has_wildcard
                     && m.cases.iter().all(|c| {
                         let b: Vec<&py::Stmt> = c.body.iter().collect();
-                        branch_definitely_returns(&b) || is_assert_never_body(&b)
+                        branch_definitely_returns(&b)
                     })
                 {
                     return true;
@@ -683,6 +745,7 @@ pub(super) fn collect_direct_callees_in_stmts(stmts: &[py::Stmt], out: &mut Vec<
                 }
             }
             py::Stmt::AugAssign(a) => collect_direct_callees_in_expr(&a.value, out),
+            py::Stmt::Assert(a) => collect_direct_callees_in_expr(&a.test, out),
             py::Stmt::Expr(e) => collect_direct_callees_in_expr(&e.value, out),
             py::Stmt::If(i) => {
                 collect_direct_callees_in_expr(&i.test, out);
@@ -1192,7 +1255,9 @@ pub(super) fn rewrite_ident_in_spec(text: &str, from: &str, to: &str) -> String 
 pub(super) fn stmts_are_pure_python_candidate(stmts: &[py::Stmt]) -> bool {
     for stmt in stmts {
         match stmt {
-            py::Stmt::Global(_)
+            // Imported assertion-bearing helpers must not fall back to axioms.
+            py::Stmt::Assert(_)
+            | py::Stmt::Global(_)
             | py::Stmt::Nonlocal(_)
             | py::Stmt::With(_)
             | py::Stmt::Delete(_) => return false,
@@ -1716,6 +1781,7 @@ pub(super) fn collect_attr_calls_in_stmts(
                 }
             }
             py::Stmt::AugAssign(a) => collect_attr_calls_in_expr(&a.value, out),
+            py::Stmt::Assert(a) => collect_attr_calls_in_expr(&a.test, out),
             py::Stmt::Expr(e) => collect_attr_calls_in_expr(&e.value, out),
             py::Stmt::If(i) => {
                 collect_attr_calls_in_expr(&i.test, out);

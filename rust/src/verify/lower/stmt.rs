@@ -765,7 +765,38 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        if self.is_assert_never_stmt(module, stmt, env)
+            || matches!(stmt, py::Stmt::Assert(a)
+                if matches!(a.test.as_ref(), py::Expr::BooleanLiteral(b) if !b.value))
+        {
+            // The false obligation must be discharged before this expression
+            // can be evaluated. Empty indexing gives a polymorphic bottom
+            // with its own impossible bounds check, never an assumed value.
+            return Ok(Expr::Assert {
+                expr: "false".into(),
+                body: Box::new(Expr::Index {
+                    target: Box::new(Expr::SeqLit(Vec::new())),
+                    index: Box::new(Expr::IntLit(0)),
+                }),
+                loc: Some(self.loc_at(module, stmt_line)),
+            });
+        }
         match stmt {
+            py::Stmt::Assert(a) => {
+                let (condition, next) = self.lower_python_assert(module, &a.test, env)?;
+                let name = self.fresh_local_name(env, &format!("assert_test_{stmt_line}"));
+                let body =
+                    self.lower_stmts(module, rest, &next, ret_ty, inline_asserts, stmt_line)?;
+                Ok(Expr::Let {
+                    var: name.clone(),
+                    val: Box::new(condition),
+                    body: Box::new(Expr::Assert {
+                        expr: name,
+                        body: Box::new(body),
+                        loc: Some(self.loc_at(module, stmt_line)),
+                    }),
+                })
+            }
             py::Stmt::Return(ret) => {
                 self.lower_return_value(module, ret.value.as_deref(), env, ret_ty, stmt_line)
             }
@@ -1068,7 +1099,7 @@ impl Lowerer {
                 }
                 // Bare validator/guard call statement (`foo(...)`):
                 // - `Result<Unit, E>` -> early-return error propagation
-                // - `Unit` -> pure no-op
+                // - `Unit` -> keep the call to check its preconditions
                 let (call_expr, call_ty) = self.lower_expr(module, &e.value, env, None)?;
                 match call_ty {
                     Type::Result(ref ok_ty, _) if **ok_ty == Type::Unit => {
@@ -1118,11 +1149,15 @@ impl Lowerer {
                         })
                     }
                     Type::Unit => {
-                        if rest.is_empty() {
-                            self.coerce_expr(Expr::UnitLit, &Type::Unit, ret_ty, stmt_line)
-                        } else {
-                            self.lower_stmts(module, rest, env, ret_ty, inline_asserts, stmt_line)
+                        if rest.is_empty() && *ret_ty == Type::Unit {
+                            return Ok(call_expr);
                         }
+                        let body = self.lower_stmts(module, rest, env, ret_ty, inline_asserts, stmt_line)?;
+                        Ok(Expr::Let {
+                            var: self.fresh_local_name(env, "unit_r"),
+                            val: Box::new(call_expr),
+                            body: Box::new(body),
+                        })
                     }
                     other => Err(self.err_node(
                         module,
@@ -1418,7 +1453,13 @@ impl Lowerer {
                     })
                     .unwrap_or(match_end_line);
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
-                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                // Dafny checks exhaustiveness of native matches and rejects
+                // redundant wildcards. Retain the obligation for partial matches.
+                if is_wildcard_pattern(&case.pattern)
+                    && body_stmts.len() == 1
+                    && self.is_assert_never_stmt(module, body_stmts[0], env)
+                    && arms.len() == self.enums[self.enum_indices[enum_name]].members.len()
+                {
                     continue;
                 }
                 let pats = self.lower_enum_match_patterns(enum_name, &case.pattern)?;
@@ -1471,7 +1512,13 @@ impl Lowerer {
                     })
                     .unwrap_or(match_end_line);
                 let body_stmts: Vec<&py::Stmt> = case.body.iter().collect();
-                if is_wildcard_pattern(&case.pattern) && is_assert_never_body(&body_stmts) {
+                // Dafny checks exhaustiveness of native matches and rejects
+                // redundant wildcards. Retain the obligation for partial matches.
+                if is_wildcard_pattern(&case.pattern)
+                    && body_stmts.len() == 1
+                    && self.is_assert_never_stmt(module, body_stmts[0], env)
+                    && arms.len() == self.enums[self.enum_indices[enum_name]].members.len() + 1
+                {
                     continue;
                 }
                 let pats = self.lower_option_enum_match_patterns(enum_name, &case.pattern)?;
@@ -1709,12 +1756,7 @@ impl Lowerer {
                     group_end_line,
                     match_end_line,
                 )?;
-                let after_group_unreachable = (after_group.len() == 1
-                    && is_wildcard_pattern(&after_group[0].pattern)
-                    && after_group[0].guard.is_none()
-                    && is_assert_never_body(&after_group[0].body.iter().collect::<Vec<_>>()))
-                    || (after_group.is_empty() && rest.is_empty() && exhaustive_union);
-                if after_group_unreachable {
+                if after_group.is_empty() && rest.is_empty() && exhaustive_union {
                     return Ok(inner_expr);
                 }
                 let else_expr = self.lower_match_cases_expr(
@@ -1738,13 +1780,9 @@ impl Lowerer {
             }
         }
 
-        // Check if tail is solely `case _: assert_never(...)`, or if this is the final
-        // unguarded arm of an exhaustive union match.
-        let tail_is_unreachable = (tail.len() == 1
-            && is_wildcard_pattern(&tail[0].pattern)
-            && tail[0].guard.is_none()
-            && is_assert_never_body(&tail[0].body.iter().collect::<Vec<_>>()))
-            || (tail.is_empty() && rest.is_empty() && exhaustive_union);
+        // A trailing assert_never is a proof obligation, not evidence that
+        // this arm is exhaustive.
+        let tail_is_unreachable = tail.is_empty() && rest.is_empty() && exhaustive_union;
 
         let (pat_cond, branch_env, pat_bindings) = self.lower_match_pattern(
             module,

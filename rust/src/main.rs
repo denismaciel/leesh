@@ -132,6 +132,15 @@ enum VerifyCommand {
     /// Generate `.dfy.gen` files and verify them with `dafny verify` (source-mapped diagnostics).
     Check {
         paths: Vec<PathBuf>,
+        /// Discover unmarked top-level core functions, or check an explicit Python file.
+        #[arg(long, conflicts_with = "python_tests")]
+        auto: bool,
+        /// Prove top-level test_* assertions in Python test files. Typed arguments are symbolic.
+        #[arg(long)]
+        python_tests: bool,
+        /// Limit --auto or --python-tests to a top-level function in one file. Repeatable.
+        #[arg(long = "function")]
+        functions: Vec<String>,
         #[arg(long)]
         root: Option<PathBuf>,
         #[arg(long)]
@@ -583,6 +592,9 @@ fn execute(command: Command) -> Result<u8, String> {
                 analyze_proofs: false,
             }),
             VerifyCommand::Check {
+                auto,
+                python_tests,
+                functions,
                 paths,
                 root,
                 out,
@@ -596,25 +608,35 @@ fn execute(command: Command) -> Result<u8, String> {
                 no_counterexamples,
                 summary,
                 analyze_proofs,
-            } => verify::run_check(&verify::VerifyOptions {
-                paths,
-                root,
-                out,
-                dafny,
-                jobs: jobs.map(usize::from),
-                timeout_seconds: timeout,
-                forbid_auto_axioms,
-                forbid_all_axioms,
-                changed,
-                auto_setup,
-                counterexamples: if no_counterexamples {
-                    Some(false)
-                } else {
-                    None
+            } => verify::run_selected_check(
+                &verify::VerifyOptions {
+                    paths,
+                    root,
+                    out,
+                    dafny,
+                    jobs: jobs.map(usize::from),
+                    timeout_seconds: timeout,
+                    forbid_auto_axioms,
+                    forbid_all_axioms,
+                    changed,
+                    auto_setup,
+                    counterexamples: if no_counterexamples {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    summary,
+                    analyze_proofs,
                 },
-                summary,
-                analyze_proofs,
-            }),
+                if python_tests {
+                    verify::lower::Selection::PythonTests
+                } else if auto {
+                    verify::lower::Selection::Automatic
+                } else {
+                    verify::lower::Selection::Contracts
+                },
+                &functions,
+            ),
             VerifyCommand::Inspect { paths, root } => {
                 verify::run_inspect(&verify::InspectOptions { paths, root })
             }

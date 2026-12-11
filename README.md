@@ -66,6 +66,8 @@ leesh verify inspect src      # check formal-verification readiness (experimenta
 leesh verify summary          # show verified callables, sidecars, and trusted axioms
 leesh verify lint             # meta-lint sidecars and specs for proof escapes/drift
 leesh verify stub src/mod.py  # print lowered Dafny interface for .verify.dfy authoring
+leesh verify check --auto     # check supported core functions without proof markers
+leesh verify check --python-tests tests/  # prove Python assertions and supported Hypothesis tests
 leesh verify check            # formally verify # @ / #@ specs with Dafny (experimental)
 ```
 

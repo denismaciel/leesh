@@ -51,6 +51,8 @@ mod helpers;
 mod imports;
 mod inspect;
 mod method_stmt;
+mod selection;
+pub use selection::Selection;
 mod stmt;
 mod types;
 
@@ -71,6 +73,7 @@ struct DataclassMethodMeta {
 
 #[derive(Debug, Clone)]
 struct DataclassMeta {
+    type_args: Vec<Type>,
     module: String,
     class_stmt_idx: usize,
     fields: Vec<DataclassFieldMeta>,
@@ -204,6 +207,7 @@ pub struct LowerReport {
 }
 
 struct Lowerer {
+    python_mode: bool,
     loader: ModuleLoader,
     target_module: String,
     enums: Vec<EnumDecl>,
@@ -238,6 +242,7 @@ struct Lowerer {
     current_class_name: Option<String>,
     error_types: HashSet<String>,
     helper_functions: Vec<FunctionDecl>,
+    filter_specs: HashMap<String, comprehensions::FilterSpec>,
     sum_field_helpers: HashMap<(Type, String), String>,
     max_by_helpers: HashMap<(Type, String, bool), String>,
     used_helper_names: HashSet<String>,
@@ -251,6 +256,7 @@ struct Lowerer {
 impl Lowerer {
     fn new(loader: ModuleLoader, target_module: String) -> Self {
         Self {
+            python_mode: false,
             loader,
             target_module,
             enums: Vec::new(),
@@ -285,6 +291,7 @@ impl Lowerer {
             current_class_name: None,
             error_types: HashSet::new(),
             helper_functions: Vec::new(),
+            filter_specs: HashMap::new(),
             sum_field_helpers: HashMap::new(),
             max_by_helpers: HashMap::new(),
             used_helper_names: HashSet::new(),
@@ -593,11 +600,50 @@ pub fn lower_file_with_report(
     src_roots: Vec<PathBuf>,
     workspace_root: Option<&Path>,
 ) -> Result<LowerReport, VerifyError> {
+    lower_selected(
+        target_path,
+        rel_module_no_ext,
+        source_rel_path,
+        src_roots,
+        workspace_root,
+        Selection::Contracts,
+        &[],
+    )
+}
+
+pub(super) fn lower_selected(
+    target_path: &Path,
+    rel_module_no_ext: &str,
+    source_rel_path: &str,
+    src_roots: Vec<PathBuf>,
+    workspace_root: Option<&Path>,
+    mode: Selection,
+    names: &[String],
+) -> Result<LowerReport, VerifyError> {
     let target_module = rel_module_no_ext.replace(['/', '\\'], ".");
     let mut loader = ModuleLoader::new(src_roots, workspace_root.map(Path::to_path_buf));
     loader.load_file(&target_module, target_path)?;
-    let lowerer = Lowerer::new(loader, target_module);
-    lowerer.run(rel_module_no_ext, source_rel_path)
+    let targets = if mode == Selection::Contracts {
+        vec![]
+    } else {
+        selection::select(loader.modules.get_mut(&target_module).unwrap(), mode, names)?
+    };
+    let mut lowerer = Lowerer::new(loader, target_module);
+    lowerer.python_mode = mode != Selection::Contracts;
+    let mut report = lowerer.run(rel_module_no_ext, source_rel_path)?;
+    for name in targets {
+        let f = report
+            .ir
+            .functions
+            .iter_mut()
+            .find(|f| f.name == sanitize_ident(&name) && !f.assume_pure)
+            .ok_or_else(|| VerifyError::new(format!("{name} has no executable proof body")))?;
+        if mode == Selection::PythonTests && matches!(f.ret_ty, Type::Result(..)) {
+            f.ensures.push("result.Ok?".into());
+            f.ensures_locs.push(f.loc.clone());
+        }
+    }
+    Ok(report)
 }
 
 impl Lowerer {
@@ -2150,6 +2196,12 @@ impl Lowerer {
             (func, fn_spec, specs, def_line, fn_end)
         };
 
+        if self.python_mode && (!func.decorator_list.is_empty() || func.is_async) {
+            return Err(VerifyError::new(format!(
+                "{}:{def_line}: decorated and async callables are unsupported in Python proofs",
+                meta.module
+            )));
+        }
         let spec_ctx = self.build_spec_ctx(&meta.params, &meta.ret_ty, None);
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
 
@@ -2311,6 +2363,8 @@ impl Lowerer {
                     )
                 {
                     stmts.push(Stmt::Return(Expr::Ok(Box::new(Expr::UnitLit))));
+                } else if meta.ret_ty == Type::Unit {
+                    stmts.push(Stmt::Return(Expr::UnitLit));
                 }
                 FunctionDecl {
                     name: meta.name.clone(),
@@ -2550,6 +2604,12 @@ impl Lowerer {
         // 4. Rewrite expressions/statements for merged unions, UnionUnwraps & constructor qualification.
         for f in &mut self.functions {
             rewrite_union_fn(f, &merged_variants, &ambiguous, &type_names);
+            if let Some(mut spec) = self.filter_specs.remove(&f.name) {
+                for expr in [&mut spec.cond, &mut spec.elt] {
+                    rewrite_union_expr(expr, &merged_variants, &ambiguous, &type_names);
+                }
+                f.ensures = spec.render();
+            }
         }
         for e in &mut self.enums {
             for m in &mut e.methods {

@@ -72,6 +72,94 @@ pub fn format_counterexamples_in_output(
     out
 }
 
+/// Return candidate calls for source-mapped Python assertion failures only.
+/// The diagnostic formatter is deliberately lossy, so accept only complete
+/// scalar inputs and never interpolate arbitrary model expressions.
+pub(super) fn regression_calls(output: &str, source: &str, source_path: &str) -> Vec<String> {
+    use ruff_python_ast::Stmt;
+    use ruff_text_size::Ranged;
+
+    let Ok(module) = ruff_python_parser::parse_module(source) else {
+        return Vec::new();
+    };
+    let lines = super::spec::LineIndex::new(source);
+    let diagnostics: Vec<_> = output.lines().collect();
+    diagnostics
+        .windows(3)
+        .filter_map(|block| {
+            let [diagnostic, "  Counterexample (best-effort):", inputs] = block else {
+                return None;
+            };
+            let (line, _) = diagnostic
+                .strip_prefix(source_path)?
+                .strip_prefix(':')?
+                .strip_suffix("]: Error: assertion might not hold")?
+                .split_once(" [")?;
+            let line = line.parse::<usize>().ok()?;
+            let inputs = inputs.strip_prefix("    inputs: ")?;
+            let function = module.syntax().body.iter().find_map(|stmt| {
+                let Stmt::FunctionDef(f) = stmt else {
+                    return None;
+                };
+                f.body
+                    .iter()
+                    .any(|s| {
+                        matches!(s, Stmt::Assert(_))
+                            && lines.line_of(s.range().start().to_usize()) == line
+                    })
+                    .then_some(f)
+            })?;
+            regression_call(source, function, inputs)
+        })
+        .collect()
+}
+
+fn regression_call(
+    source: &str,
+    f: &ruff_python_ast::StmtFunctionDef,
+    inputs: &str,
+) -> Option<String> {
+    let name = f.name.as_str();
+    let params = &f.parameters;
+    if !name.starts_with("test_")
+        || !is_plain_ident(name)
+        || f.is_async
+        || params.args.is_empty()
+        || params.args.len() != params.len()
+    {
+        return None;
+    }
+    let suffix = if super::strategies::domains(source, f).ok()?.is_some() {
+        ".hypothesis.inner_test"
+    } else {
+        ""
+    };
+    let mut bindings = HashMap::new();
+    for item in inputs.split(", ") {
+        let (key, value) = item.split_once(" = ")?;
+        if bindings.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    let mut args = Vec::new();
+    for p in &params.args {
+        let arg = p.name().as_str();
+        if !is_plain_ident(arg) {
+            return None;
+        }
+        let raw = bindings.remove(super::ir::sanitize_ident(arg).as_str())?;
+        let value = match p.annotation()?.as_name_expr()?.id.as_str() {
+            "bool" if matches!(raw, "True" | "False") => raw.to_owned(),
+            "int" => raw.parse::<i64>().ok()?.to_string(),
+            _ => return None,
+        };
+        args.push(format!("{arg}={value}"));
+    }
+    bindings
+        .is_empty()
+        .then(|| format!("{name}{suffix}({})", args.join(", ")))
+}
+
 fn render_counterexample(ce: &Counterexample, out_lines: &mut Vec<String>) {
     if ce.states.is_empty() {
         return;
@@ -1469,6 +1557,57 @@ mod tests {
             path: path.to_string(),
             line,
         })
+    }
+
+    #[test]
+    fn regression_calls_use_only_the_failing_assertions_initial_inputs() {
+        let source = "from hypothesis import given, strategies as st
+@given(n=st.integers(min_value=0))
+def test_next(n: int):
+    assert n != 1236
+
+def test_simple(n: int, flag: bool):
+    assert n != -3 or flag
+";
+        let output = "test.py:4 [/tmp/test.dfy.gen:73,4]: Error: assertion might not hold
+  Counterexample (best-effort):
+    inputs: n = 1236
+test.py:7 [/tmp/test.dfy.gen:80,4]: Error: assertion might not hold
+  Counterexample (best-effort):
+    inputs: flag = False, n = -3
+    at test.py:7: n = 7
+";
+        assert_eq!(
+            regression_calls(output, source, "test.py"),
+            [
+                "test_next.hypothesis.inner_test(n=1236)",
+                "test_simple(n=-3, flag=False)"
+            ]
+        );
+        assert!(regression_calls(output, source, "other.py").is_empty());
+    }
+
+    #[test]
+    fn regression_calls_skip_ambiguous_or_unsafe_models() {
+        let source = "def test_simple(n: int, flag: bool):\n    assert flag";
+        for inputs in [
+            "n = 1",
+            "n = 1, n = 2, flag = False",
+            "n > 1, flag = False",
+            "n = True, flag = False",
+            "n = 0, flag = 1",
+            "n = f(), flag = False",
+            "n = 0, flag = True); run()",
+            "n = 0, flag = True, extra = 1",
+        ] {
+            let output = format!(
+                "test.py:2 [test.dfy.gen:5,1]: Error: assertion might not hold\n  Counterexample (best-effort):\n    inputs: {inputs}"
+            );
+            assert!(
+                regression_calls(&output, source, "test.py").is_empty(),
+                "{inputs}"
+            );
+        }
     }
 
     #[test]

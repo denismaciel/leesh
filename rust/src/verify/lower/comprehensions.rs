@@ -4,6 +4,40 @@ use super::*;
 
 pub(super) type LoweredGeneratorClauses = (Expr, Type, String, Option<Expr>, Expr, Type);
 
+pub(super) struct FilterSpec {
+    i_name: String,
+    k_name: String,
+    xs_name: String,
+    pub cond: Expr,
+    pub elt: Expr,
+}
+
+impl FilterSpec {
+    pub fn render(&self) -> Vec<String> {
+        let Self {
+            i_name,
+            k_name,
+            xs_name,
+            cond,
+            elt,
+        } = self;
+        let cond_i_str = format_expr_for_spec(cond);
+        let elt_i_str = format_expr_for_spec(elt);
+        vec![
+            format!("|result| <= |{xs_name}|"),
+            format!(
+                "|result| == 0 <==> (forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> !({cond_i_str}))"
+            ),
+            format!(
+                "forall {k_name} :: 0 <= {k_name} < |result| ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {elt_i_str} == result[{k_name}]"
+            ),
+            format!(
+                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {elt_i_str} in result"
+            ),
+        ]
+    }
+}
+
 impl Lowerer {
     // -------------------------------------------------------------------------
     // Comprehensions & generator helpers (set, seq/tuple, next, sum, any, all)
@@ -1205,28 +1239,25 @@ impl Lowerer {
             target: Box::new(xs_var),
             index: Box::new(Expr::Var(i_name.clone())),
         };
-        let cond_i_str = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_i));
-        let elt_i_str = format_expr_for_spec(&subst_expr(&elt_clean, &loop_var, &xs_i));
-        let ensures = vec![
-            format!("|result| <= |{xs_name}|"),
-            format!(
-                "|result| == 0 <==> (forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> !({cond_i_str}))"
-            ),
-            format!(
-                "forall {k_name} :: 0 <= {k_name} < |result| ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {elt_i_str} == result[{k_name}]"
-            ),
-            format!(
-                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {elt_i_str} in result"
-            ),
-        ];
-
+        // A union projection can be direct or wrapped. Its field path is
+        // unknown until finalize_unions has seen every standalone use.
+        self.filter_specs.insert(
+            helper_name.clone(),
+            FilterSpec {
+                i_name,
+                k_name,
+                xs_name,
+                cond: subst_expr(&cond_clean, &loop_var, &xs_i),
+                elt: subst_expr(&elt_clean, &loop_var, &xs_i),
+            },
+        );
         self.helper_functions.push(FunctionDecl {
             name: helper_name.clone(),
             params,
             ret_ty: ret_ty.clone(),
             requires: Vec::new(),
             requires_locs: Vec::new(),
-            ensures,
+            ensures: Vec::new(),
             ensures_locs: Vec::new(),
             decreases: Vec::new(),
             decreases_locs: Vec::new(),
