@@ -494,7 +494,11 @@ fn check_untyped_core(
     };
     for &node in nodes {
         let k = kind(node);
-        if k == "ClassDef" {
+        if strict_typing
+            && (k == "TypeAlias" || (k == "AnnAssign" && annotations::is_alias_annotation(node)))
+        {
+            check_expr(node, child(node, "value"), true, out);
+        } else if k == "ClassDef" {
             if items(node, "bases").iter().any(|b| {
                 syms.any(b, |v| {
                     v == "typing.TypedDict" || v == "typing_extensions.TypedDict"

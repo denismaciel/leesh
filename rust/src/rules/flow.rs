@@ -113,7 +113,11 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
     if file.layer().is_empty() || file.has_layer(&["marker", "test"]) {
         return;
     }
+    let edge = file.has_layer(&["boundary", "router", "adapter"]);
     for &node in file.nodes {
+        if edge && matches!(kind(node), "FunctionDef" | "AsyncFunctionDef") {
+            check_input_assertion(file, node, out);
+        }
         match kind(node) {
             "ExceptHandler" => {
                 for stmt in items(node, "body") {
@@ -337,5 +341,48 @@ fn eager_io(name: &str) -> bool {
                 | "os.replace"
                 | "os.rename"
         ),
+    }
+}
+
+// Only inspect the first executable statement. Assertions on already-parsed
+// values further into the function may be legitimate internal invariants.
+fn check_input_assertion(file: &FileContext<'_>, func: &Node, out: &mut Vec<Finding>) {
+    let Some(stmt) = items(func, "body")
+        .iter()
+        .find(|stmt| !(kind(stmt) == "Expr" && child(stmt, "value")["value"].is_string()))
+    else {
+        return;
+    };
+    if kind(stmt) != "Assert" {
+        return;
+    }
+    let test = child(stmt, "test");
+    if !file
+        .symbols
+        .only(child(test, "func"), "builtins.isinstance")
+    {
+        return;
+    }
+    let [value, _] = items(test, "args") else {
+        return;
+    };
+    if kind(value) == "Name"
+        && parameters(func).iter().any(|a| {
+            s(a, "arg") == s(value, "id")
+                && file.symbols.any(child(a, "annotation"), |v| {
+                    matches!(
+                        v,
+                        "builtins.object" | "typing.Any" | "typing_extensions.Any"
+                    )
+                })
+        })
+    {
+        add(
+            out,
+            file,
+            stmt,
+            "LIT314",
+            "assertions can be disabled; parse the input or reject it explicitly",
+        );
     }
 }

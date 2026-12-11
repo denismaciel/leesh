@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Added 20 opt-in rules across five independent workspace settings. See
+  [Choosing stricter Python checks](docs/configuration.md#choosing-stricter-python-checks).
+- Existing checks can now report borrowed mutations through standard library
+  functions, mutable fields hidden by aliases and factories, bare generic
+  interfaces, untyped protocol attributes, and broad handlers that return on
+  only some paths. The constructor exemption ends at nested scopes.
+- Boolean policy checks distinguish optional booleans from mixed scalar
+  unions. Review stale baselines after upgrading.
+
 ## 0.28.0
 
 ### Soundness Hardening, Trust Ledger, Spec Mutation Testing, Transitive `--changed`, & Differential Fuzzer

@@ -377,7 +377,7 @@ pub fn parse(source: &str) -> Result<Node, ParseFailure> {
     let mut ignores = Vec::new();
     if source.contains("ignore") {
         for token in parsed.tokens().iter().filter(|t| t.kind().is_comment()) {
-            let text = source[token.range()].trim_start_matches('#').trim();
+            let text = source[token.range()][1..].trim_start();
             if let Some(tail) = text
                 .strip_prefix("type:")
                 .map(str::trim_start)

@@ -43,6 +43,7 @@
 | [LIT311](#lit311) | `zip-length` | A zip call omits an explicit length policy. |
 | [LIT312](#lit312) | `implicit-return` | A value-returning function can fall through. |
 | [LIT313](#lit313) | `import-io` | Module initialization performs I/O. |
+| [LIT314](#lit314) | `input-assertion` | An entrypoint relies on an assertion to check an input type. |
 | [LIT401](#lit401) | `boolean-policy` | A public core function takes a boolean, or returns one without a predicate name. |
 | [LIT402](#lit402) | `expected-outcome` | Core code raises or catches an expected outcome. |
 | [LIT403](#lit403) | `restricted-subclassing` | A class extends a base that is not on the allowlist. |
@@ -216,7 +217,8 @@ LIT301.
 
 Tracks parameters, and aliases of them, through assignment, item and
 attribute stores, `del`, augmented assignment, and mutating methods of
-lists, dicts, sets and deques. Elements stay borrowed through loops,
+lists, dicts, sets and deques. Also checks known mutators from `heapq`,
+`bisect`, `operator` and explicit unbound methods such as `list.append`. Elements stay borrowed through loops,
 `enumerate`, `zip`, `sorted`, `.values()`, `.items()`, `.get()`, and shallow
 copies (`copy.copy`, `dataclasses.replace`, `.copy()`). On a value of unknown
 type, a mutator such as `append` or `update` counts when its result is
@@ -231,7 +233,7 @@ Dataclasses must be declared with `frozen=True`. Their fields, and those
 of a `NamedTuple`, may not be annotated with mutable collections (`list`,
 `dict`, `set`, `bytearray`, `deque`, `defaultdict`, `OrderedDict`,
 `Counter`, `ChainMap`, or the `typing` and `collections.abc` mutable
-protocols), in string annotations too, or built by a `default_factory`
+protocols), including quoted annotations and local aliases, or built by a `default_factory`
 that returns one. `object.__setattr__` and `object.__delattr__` write to
 frozen records and are reported everywhere except
 `object.__setattr__(self, ...)` inside `__post_init__`, where it sets
@@ -291,7 +293,7 @@ Opt in with `workspace.strict_typing`. Remove no_type_check or use a narrow diag
 
 `local-any`: A core or port annotation introduces dynamic typing.
 
-Opt in with `workspace.strict_typing`. Give function-local annotations concrete types.
+Opt in with `workspace.strict_typing`. Give local annotations and explicit type aliases concrete types.
 
 ### LIT212
 
@@ -321,7 +323,7 @@ Opt in with `workspace.immutable_signatures`. Return tuples, frozensets or immut
 
 `union-match`: A match on a closed local union hides a variant.
 
-Opt in with `workspace.strict_typing`. Match each local class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage.
+Opt in with `workspace.strict_typing`. For a leading match on a parameter typed as a union of local classes, handle each class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage.
 
 ### LIT217
 
@@ -441,13 +443,19 @@ Opt in with `workspace.python_quality`. Choose strict=True for aligned inputs or
 
 `implicit-return`: A value-returning function can fall through.
 
-Opt in with `workspace.python_quality`. Return a value or raise explicitly on every path.
+Opt in with `workspace.python_quality`. Checks simple final if branches with a non-nullable builtin return annotation. Return a value or raise explicitly on every path.
 
 ### LIT313
 
 `import-io`: Module initialization performs I/O.
 
 Opt in with `workspace.python_quality`. Move work into a function or an explicit entrypoint.
+
+### LIT314
+
+`input-assertion`: An entrypoint relies on an assertion to check an input type.
+
+Opt in with `workspace.python_quality`. A leading assert isinstance on an object or Any parameter disappears under python -O. Parse or explicitly reject the input in boundary, router and adapter code.
 
 ## Conventions
 
@@ -461,7 +469,7 @@ A `bool` parameter is a hidden mode switch; replace it with an enum or a
 named value type. A function returning `bool` must be named as a question,
 with one of the prefixes in `conventions.predicate_prefixes` (default `is_`,
 `has_`, `can_`, `should_`, `allows_`, `contains_`, `matches_`). String
-annotations, `Annotated`, unions, and local aliases are resolved. Private
+annotations, `Annotated`, optional booleans, and local aliases are resolved. Private
 functions are exempt.
 
 ### LIT402

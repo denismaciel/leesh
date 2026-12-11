@@ -1131,6 +1131,7 @@ const BUILTINS_MAP: &[(&str, &str)] = &[
     ("hasattr", "builtins.hasattr"),
     ("input", "builtins.input"),
     ("int", "builtins.int"),
+    ("isinstance", "builtins.isinstance"),
     ("iter", "builtins.iter"),
     ("list", "builtins.list"),
     ("locals", "builtins.locals"),

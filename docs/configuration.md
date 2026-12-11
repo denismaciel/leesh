@@ -17,6 +17,11 @@ findings.
 kind = "server"            # default kind for every package
 layout = "domains"         # default layout for every package
 strict = false             # opt-in strict rules (LIT309 unit-test adapter imports, LIT404 record methods, LIT405, LIT406)
+strict_typing = false      # LIT210–212, LIT216–217
+python_quality = false     # broad suppressions under LIT307 and LIT310–314
+immutable_signatures = false # LIT213–215
+domain_modeling = false    # LIT407, LIT409, LIT411–413
+record_style = false       # LIT408, LIT410
 dead_code = false          # opt-in static analyzability & deterministic dead-code rules (LIT501-LIT514)
 override_budget = 0        # files that may use [[overrides]]
 dependency_override_budget = 0
@@ -41,6 +46,31 @@ Kinds:
 - `client`: code shipped to consumers, such as an SDK. May not import server
   modules (LIT103).
 - `library`: anything else.
+
+## Choosing stricter Python checks
+
+The five switches below are independent. Each works with either value of
+`workspace.strict`. Enable one group at a time and inspect `leesh report`
+before recording a baseline.
+
+| Workspace key | What to review |
+| --- | --- |
+| `strict_typing` | Blanket type suppressions, explicit aliases and locals containing `Any`, callbacks with unchecked arguments, closed union matches, and missing shell or adapter API annotations. |
+| `python_quality` | Broad `contextlib.suppress`, missing exception causes, implicit zip truncation, simple return paths, import-time I/O and assertions used to validate raw inputs. |
+| `domain_modeling` | Interchangeable positional arguments, ambiguous result pairs and records, string comparisons with local enums and shell flags that select behavior. |
+| `immutable_signatures` | Mutable collections and string-keyed object bags in public module-level core functions. Read-only interfaces such as `Sequence` restrict what a function can do through the interface. They do not freeze the original data. |
+| `record_style` | Keyword-only fields and slots on module-level core dataclasses. Review callers before changing constructors. Slots can affect serialization and inheritance. |
+
+For example, `def transfer(source: AccountId, target: AccountId) -> Transfer`
+passes a type check even when a caller swaps the arguments. With
+`domain_modeling`, LIT407 asks for `def transfer(*, source: AccountId, target: AccountId) -> Transfer`.
+The rule compares simple annotation names in public module-level core functions.
+
+Leesh follows module-local alias chains and quoted annotations. It does not
+expand imported alias bodies or substitute generic type parameters. LIT216
+checks a leading match on a parameter whose union members are local classes.
+Use explicit cases and optionally finish with `case _ as rest: assert_never(rest)`.
+For more complex narrowing and inferred types, run a Python type checker as well.
 
 ## Layouts
 

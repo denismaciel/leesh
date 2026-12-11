@@ -62,12 +62,12 @@
   {
     "code": "LIT204",
     "name": "borrowed-mutation",
-    "documentation": "Core or port code mutates a value it received as an argument.\n\nTracks parameters, and aliases of them, through assignment, item and\nattribute stores, `del`, augmented assignment, and mutating methods of\nlists, dicts, sets and deques. Elements stay borrowed through loops,\n`enumerate`, `zip`, `sorted`, `.values()`, `.items()`, `.get()`, and shallow\ncopies (`copy.copy`, `dataclasses.replace`, `.copy()`). On a value of unknown\ntype, a mutator such as `append` or `update` counts when its result is\ndiscarded. Build and return a new value instead; the caller owns what it\npassed in."
+    "documentation": "Core or port code mutates a value it received as an argument.\n\nTracks parameters, and aliases of them, through assignment, item and\nattribute stores, `del`, augmented assignment, and mutating methods of\nlists, dicts, sets and deques. Also checks known mutators from `heapq`,\n`bisect`, `operator` and explicit unbound methods such as `list.append`. Elements stay borrowed through loops,\n`enumerate`, `zip`, `sorted`, `.values()`, `.items()`, `.get()`, and shallow\ncopies (`copy.copy`, `dataclasses.replace`, `.copy()`). On a value of unknown\ntype, a mutator such as `append` or `update` counts when its result is\ndiscarded. Build and return a new value instead; the caller owns what it\npassed in."
   },
   {
     "code": "LIT205",
     "name": "frozen-values",
-    "documentation": "A core or port record is mutable.\n\nDataclasses must be declared with `frozen=True`. Their fields, and those\nof a `NamedTuple`, may not be annotated with mutable collections (`list`,\n`dict`, `set`, `bytearray`, `deque`, `defaultdict`, `OrderedDict`,\n`Counter`, `ChainMap`, or the `typing` and `collections.abc` mutable\nprotocols), in string annotations too, or built by a `default_factory`\nthat returns one. `object.__setattr__` and `object.__delattr__` write to\nfrozen records and are reported everywhere except\n`object.__setattr__(self, ...)` inside `__post_init__`, where it sets\nderived fields. `ClassVar` fields are exempt. Use tuples, frozensets, or\nread-only `Mapping`/`Sequence` interfaces."
+    "documentation": "A core or port record is mutable.\n\nDataclasses must be declared with `frozen=True`. Their fields, and those\nof a `NamedTuple`, may not be annotated with mutable collections (`list`,\n`dict`, `set`, `bytearray`, `deque`, `defaultdict`, `OrderedDict`,\n`Counter`, `ChainMap`, or the `typing` and `collections.abc` mutable\nprotocols), including quoted annotations and local aliases, or built by a `default_factory`\nthat returns one. `object.__setattr__` and `object.__delattr__` write to\nfrozen records and are reported everywhere except\n`object.__setattr__(self, ...)` inside `__post_init__`, where it sets\nderived fields. `ClassVar` fields are exempt. Use tuples, frozensets, or\nread-only `Mapping`/`Sequence` interfaces."
   },
   {
     "code": "LIT206",
@@ -97,7 +97,7 @@
   {
     "code": "LIT211",
     "name": "local-any",
-    "documentation": "A core or port annotation introduces dynamic typing.\n\nOpt in with `workspace.strict_typing`. Give function-local annotations concrete types."
+    "documentation": "A core or port annotation introduces dynamic typing.\n\nOpt in with `workspace.strict_typing`. Give local annotations and explicit type aliases concrete types."
   },
   {
     "code": "LIT212",
@@ -122,7 +122,7 @@
   {
     "code": "LIT216",
     "name": "union-match",
-    "documentation": "A match on a closed local union hides a variant.\n\nOpt in with `workspace.strict_typing`. Match each local class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage."
+    "documentation": "A match on a closed local union hides a variant.\n\nOpt in with `workspace.strict_typing`. For a leading match on a parameter typed as a union of local classes, handle each class explicitly. A catch-all must call assert_never on the remaining value. Guards do not establish coverage."
   },
   {
     "code": "LIT217",
@@ -187,7 +187,7 @@
   {
     "code": "LIT312",
     "name": "implicit-return",
-    "documentation": "A value-returning function can fall through.\n\nOpt in with `workspace.python_quality`. Return a value or raise explicitly on every path."
+    "documentation": "A value-returning function can fall through.\n\nOpt in with `workspace.python_quality`. Checks simple final if branches with a non-nullable builtin return annotation. Return a value or raise explicitly on every path."
   },
   {
     "code": "LIT313",
@@ -195,9 +195,14 @@
     "documentation": "Module initialization performs I/O.\n\nOpt in with `workspace.python_quality`. Move work into a function or an explicit entrypoint."
   },
   {
+    "code": "LIT314",
+    "name": "input-assertion",
+    "documentation": "An entrypoint relies on an assertion to check an input type.\n\nOpt in with `workspace.python_quality`. A leading assert isinstance on an object or Any parameter disappears under python -O. Parse or explicitly reject the input in boundary, router and adapter code."
+  },
+  {
     "code": "LIT401",
     "name": "boolean-policy",
-    "documentation": "A public core function takes a boolean, or returns one without a predicate name.\n\nA `bool` parameter is a hidden mode switch; replace it with an enum or a\nnamed value type. A function returning `bool` must be named as a question,\nwith one of the prefixes in `conventions.predicate_prefixes` (default `is_`,\n`has_`, `can_`, `should_`, `allows_`, `contains_`, `matches_`). String\nannotations, `Annotated`, unions, and local aliases are resolved. Private\nfunctions are exempt."
+    "documentation": "A public core function takes a boolean, or returns one without a predicate name.\n\nA `bool` parameter is a hidden mode switch; replace it with an enum or a\nnamed value type. A function returning `bool` must be named as a question,\nwith one of the prefixes in `conventions.predicate_prefixes` (default `is_`,\n`has_`, `can_`, `should_`, `allows_`, `contains_`, `matches_`). String\nannotations, `Annotated`, optional booleans, and local aliases are resolved. Private\nfunctions are exempt."
   },
   {
     "code": "LIT402",

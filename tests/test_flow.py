@@ -172,3 +172,22 @@ def test_import_executed_calls(project: Project) -> None:
     project.manifest(QUALITY)
     assert project.lint(BOUNDARY, source) == ["LIT313"] * 4
     assert project.lint(CORE, "data = open('a')\n") == ["LIT202"]
+
+
+def test_boundary_input_assertion(project: Project) -> None:
+    project.manifest(QUALITY)
+    source = """
+        from typing import Any
+        def parse(value: object) -> str:
+            "Decode an input."
+            assert isinstance(value, str)
+            return value
+        def read(value: Any) -> int:
+            assert isinstance(value, int)
+            return value
+        def internal(value: int | None) -> int:
+            assert isinstance(value, int)
+            return value
+    """
+    assert project.lint(BOUNDARY, source) == ["LIT314", "LIT314"]
+    assert project.lint(SERVICE, source) == []

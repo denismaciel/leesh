@@ -87,7 +87,7 @@ def test_local_any_and_open_callback_are_opt_in(project: Project, layer: str) ->
     """
     assert project.lint(layer, source) == []
     project.manifest("[workspace]\nstrict_typing = true\n")
-    assert sorted(project.lint(layer, source)) == ["LIT211", "LIT212"]
+    assert sorted(project.lint(layer, source)) == ["LIT211", "LIT211", "LIT212", "LIT212"]
     assert project.lint(SHELL, source) == []
 
 
@@ -104,3 +104,15 @@ def test_callbacks_do_not_store_results_and_scalar_unions_are_not_flags(project:
         def convert(value: Scalar) -> Union[int, bool]: ...
     """
     assert project.lint(CORE, source) == []
+
+
+def test_explicit_alias_definitions_are_checked_even_without_local_users(project: Project) -> None:
+    project.manifest("[workspace]\nstrict_typing=true")
+    assert project.lint(
+        CORE,
+        """
+        from typing import Any, TypeAlias
+        type Payload = tuple[Any, ...]
+        Legacy: TypeAlias = "dict[str, Any]"
+    """,
+    ) == ["LIT211", "LIT211"]

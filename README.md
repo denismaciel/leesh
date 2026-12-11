@@ -109,6 +109,21 @@ Conventional modules can grow into packages of the same name (`domains/orders/co
 - `--no-baseline` — ignore the configured baseline file.
 - Exit status: `0` when clean, `1` when findings are reported, `2` on usage errors or invalid manifests.
 
+### Stricter Python checks
+
+Enable policy groups independently in the existing `[workspace]` table of
+`leesh.toml`. A starting point for an existing codebase is
+
+```toml
+[workspace]
+strict_typing = true
+python_quality = true
+```
+
+Add `domain_modeling`, `immutable_signatures` and `record_style` when you
+are ready to review changes to public APIs and dataclass constructors.
+See [Choosing stricter Python checks](docs/configuration.md#choosing-stricter-python-checks).
+
 ### Adopting on an existing codebase
 
 Describe your current layout before moving files: define a custom layout or custom layers in `leesh.toml`, then:
