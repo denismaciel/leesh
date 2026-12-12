@@ -1492,6 +1492,23 @@ impl Lowerer {
         ))
     }
 
+    pub(super) fn coerce_next_default(
+        &self,
+        value: Expr,
+        actual: &Type,
+        expected: &Type,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        // Optional lifting turns NoneOnly into a literal. Do not lose the
+        // proof obligations of an expression that computes None.
+        if self.python_mode && *actual == Type::NoneOnly && !matches!(value, Expr::NoneLit) {
+            return Err(VerifyError::new(format!(
+                "line {line}: unsupported computed None default for next"
+            )));
+        }
+        self.coerce_expr(value, actual, expected, line)
+    }
+
     pub(super) fn lower_next_call(
         &mut self,
         module: &str,
@@ -1500,6 +1517,9 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode {
+            self.check_builtin(module, "next", env, line)?;
+        }
         if gen_expr.generators.len() != 1 {
             return Err(VerifyError::new(format!(
                 "line {line}: multi-generator `next(...)` is not supported"
@@ -1524,16 +1544,35 @@ impl Lowerer {
         } else {
             elt_ty.clone()
         };
-        let def_coerced = self.coerce_expr(def_expr, &def_ty, &ret_ty, line)?;
+        let def_coerced = self.coerce_next_default(def_expr, &def_ty, &ret_ty, line)?;
         let elt_coerced = self.coerce_expr(elt_expr.clone(), &elt_ty, &ret_ty, line)?;
 
         let cond_expr = cond.unwrap_or(Expr::BoolLit(true));
-        let (cap_params, cap_args, narrowed_vars, self_param) =
-            self.collect_helper_captures(&[&cond_expr, &elt_coerced, &def_coerced], &loop_var, env);
+        // Python evaluates the default in the caller, even on an immediate
+        // match. A generated name cannot shadow a Python identifier.
+        let eager = self.python_mode && !is_none_default;
+        let mut captures = vec![&cond_expr, &elt_coerced];
+        if !eager {
+            captures.push(&def_coerced);
+        }
+        let (mut cap_params, mut cap_args, narrowed_vars, self_param) =
+            self.collect_helper_captures(&captures, &loop_var, env);
         let cond_clean = rewrite_captures(&cond_expr, &narrowed_vars, self_param.as_deref());
         let elt_clean = rewrite_captures(&elt_coerced, &narrowed_vars, self_param.as_deref());
         let raw_elt_clean = rewrite_captures(&elt_expr, &narrowed_vars, self_param.as_deref());
-        let def_clean = rewrite_captures(&def_coerced, &narrowed_vars, self_param.as_deref());
+        let fallback = "next'default";
+        let def_clean = if eager {
+            cap_params.push(Param {
+                name: fallback.into(),
+                py_name: fallback.into(),
+                ty: ret_ty.clone(),
+                default: None,
+            });
+            cap_args.push(def_coerced);
+            Expr::Var(fallback.into())
+        } else {
+            rewrite_captures(&def_coerced, &narrowed_vars, self_param.as_deref())
+        };
 
         let mut used_binders = HashSet::new();
         collect_binder_names(&cond_clean, &mut used_binders);
@@ -1608,6 +1647,18 @@ impl Lowerer {
         let requires = vec![format!("0 <= {idx_name} <= |{xs_name}|")];
         let decreases = vec![format!("|{xs_name}| - {idx_name}")];
         let mut ensures = Vec::new();
+        // Projected integers (including enumerate indices) come from an
+        // actual element or the supplied default. Prove this recursively;
+        // the caller knows whether its sequence implies any index bounds.
+        if eager
+            && ret_ty == Type::Int
+            && let Expr::TupleIndex { target, index } = &raw_elt_clean
+            && matches!(target.as_ref(), Expr::Var(v) if v == &loop_var)
+        {
+            ensures.push(format!(
+                "result == {fallback} || (exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && result == {xs_name}[{i_name}].{index})"
+            ));
+        }
         if is_none_default && !matches!(elt_ty, Type::Option(_)) {
             let xs_i = Expr::Index {
                 target: Box::new(xs_var.clone()),

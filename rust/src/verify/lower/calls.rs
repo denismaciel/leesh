@@ -2049,20 +2049,31 @@ impl Lowerer {
                     &res_ty,
                     line,
                 )?;
-                let def_c = self.coerce_expr(def_e, &def_t, &res_ty, line)?;
+                let def_c = self.coerce_next_default(def_e, &def_t, &res_ty, line)?;
+                let select = |fallback| Expr::If {
+                    cond: Box::new(Expr::BinOp {
+                        op: BinOp::Gt,
+                        left: Box::new(Expr::Len(Box::new(Expr::Var(tmp.clone())))),
+                        right: Box::new(Expr::IntLit(0)),
+                    }),
+                    then_br: Box::new(head),
+                    else_br: Box::new(fallback),
+                };
+                // The default is an argument, even when the iterator is nonempty.
+                let body = if self.python_mode && def_t != Type::NoneOnly {
+                    Expr::Let {
+                        var: "next'default".into(),
+                        val: Box::new(def_c),
+                        body: Box::new(select(Expr::Var("next'default".into()))),
+                    }
+                } else {
+                    select(def_c)
+                };
                 return Ok((
                     Expr::Let {
-                        var: tmp.clone(),
+                        var: tmp,
                         val: Box::new(seq_e),
-                        body: Box::new(Expr::If {
-                            cond: Box::new(Expr::BinOp {
-                                op: BinOp::Gt,
-                                left: Box::new(Expr::Len(Box::new(Expr::Var(tmp)))),
-                                right: Box::new(Expr::IntLit(0)),
-                            }),
-                            then_br: Box::new(head),
-                            else_br: Box::new(def_c),
-                        }),
+                        body: Box::new(body),
                     },
                     res_ty,
                 ));
