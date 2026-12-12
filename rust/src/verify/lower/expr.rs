@@ -3127,6 +3127,12 @@ impl Lowerer {
             (Type::Set(_) | Type::Seq(_), _) if is_empty_seq_or_set(&else_e) => then_ty.clone(),
             (_, Type::Map(_, _)) if is_empty_map(&then_e) => else_ty.clone(),
             (Type::Map(_, _), _) if is_empty_map(&else_e) => then_ty.clone(),
+            (Type::Dataclass(_), Type::Dataclass(_))
+                if self.python_mode && expected_ty.is_none() =>
+            {
+                self.paired_finilei_options(&then_ty, &else_ty)?
+                    .unwrap_or(then_ty.clone())
+            }
             _ => expected_ty.cloned().unwrap_or(then_ty.clone()),
         };
 

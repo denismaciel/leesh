@@ -168,6 +168,7 @@ impl Translator<'_> {
             (NativeId::TextStartsWith, [Code(text), Code(prefix)]) => {
                 format!("({text}).startswith({prefix})")
             }
+            (NativeId::IntPow, [Code(base), Code(exp)]) if base == "2" => self.model.pow_two(exp),
             (NativeId::TextParseInt, [Code(text)]) => self.model.parse_int(text),
             (NativeId::TextLength, [Code(s)]) => format!("len({s})"),
             (NativeId::TextChars, [Code(s)]) => return Ok(Chars(s.clone())),

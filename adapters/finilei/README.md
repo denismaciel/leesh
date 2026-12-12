@@ -116,6 +116,10 @@ Text operations include `starts_with`, `substring`, `split` and straight-line
 `split_once` calls. An empty separator produces a single element for `split`
 and `Nothing` for `split_once`. Substring indices clamp to the text bounds.
 
+For `std.int.pow(2, exponent)`, Finilei 0.6.0 checks the estimated size before
+computing the power. The adapter returns `Some(2 ** exponent)` for exponents
+from 0 through 6806 and `Nothing` outside that range. Other bases stay blocked.
+
 ## Coverage and trust
 
 The translator also supports positional scalar parameters, pure calls,

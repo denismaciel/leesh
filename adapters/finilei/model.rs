@@ -37,6 +37,27 @@ impl Model {
         name
     }
 
+    // Finilei 0.6 rejects negative exponents and estimates the result
+    // size *before* exponentiation. For 2, bits(base) = 2, so the last
+    // permitted exponent is floor((4096 + 2) * log2(10) / 2) = 6806.
+    // 2**6806 has 2049 digits, well within the final 4096-digit check.
+    pub fn pow_two(&mut self, exp: &str) -> String {
+        let some = self.wrapper("Some", "value", "int");
+        let none = self.wrapper("Nothing", "", "");
+        self.declarations
+            .entry("FiniFoldPowTwo".into())
+            .or_insert_with(|| {
+                format!(
+                    "def FiniFoldPowTwo(exp: int, /) -> {some} | {none}:
+    if exp < 0 or exp > 6806:
+        return {none}()
+    return {some}(2 ** exp)
+"
+                )
+            });
+        format!("FiniFoldPowTwo({exp})")
+    }
+
     // Finilei parses arbitrary-precision integers. Fold a strict prefix
     // and reserve -1 for an invalid *unsigned* magnitude. Reject a lone
     // minus before applying the sign, so a valid -1 remains distinguishable.

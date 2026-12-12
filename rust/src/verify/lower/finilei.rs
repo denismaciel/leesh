@@ -322,9 +322,13 @@ impl Lowerer {
             return Ok(None);
         };
         let attr = a.attr.as_str();
-        if !matches!(attr, "Some" | "Nothing" | "Ok" | "Err") {
-            return Ok(None);
-        }
+        let opposite = match attr {
+            "Some" => "FiniNothing",
+            "Nothing" => "FiniSome",
+            "Ok" => "FiniErr",
+            "Err" => "FiniOk",
+            _ => return Ok(None),
+        };
         let root = n.id.as_str();
         self.resolve_finilei(module, root)?;
         let pm = self.loader.get(module);
@@ -352,9 +356,15 @@ impl Lowerer {
                 && let Some(meta) = self.dataclass_meta.get(name)
                 && &meta.module == path
                 && let py::Stmt::ClassDef(class) = &self.loader.get(path).stmts[meta.class_stmt_idx]
-                && class.name.as_str().starts_with(&prefix)
             {
-                targets.push(ty.clone());
+                if class.name.as_str().starts_with(&prefix) {
+                    targets.push(ty.clone());
+                } else if members.len() == 1 && class.name.as_str().starts_with(opposite) {
+                    // A specialized caller can pass a single known wrapper.
+                    // An empty target set means false. Never infer that
+                    // from an open object parameter or a different module.
+                    return Ok(Some(vec![]));
+                }
             }
         }
         if targets.is_empty() {
