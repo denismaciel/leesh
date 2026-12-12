@@ -238,3 +238,32 @@ def test_text_error_propagates_through_enum(project: Project) -> None:
     assert "match parse(n)" in generated
     assert "case Err(" in generated and "=> Err(error'" in generated
     assert generated.count("parse(n)") == 1
+
+
+@pytest.mark.parametrize("duration", ["timedelta({}, 0)", "timedelta(seconds={})"])
+@pytest.mark.parametrize("offset", [True, False])
+@pytest.mark.parametrize("safe", [True, False])
+def test_duration_arguments(project: Project, duration: str, offset: bool, safe: bool) -> None:
+    arg = "positive(1)" if safe else "positive(n)"
+    expr = duration.format(arg)
+    result = "datetime" if offset else "timedelta"
+    status, output = verify(
+        project,
+        "from datetime import datetime, timedelta\n"
+        + HELPER
+        + f"def outer(n: int, now: datetime) -> {result}:\n"
+        + f"    return {'now + ' if offset else ''}{expr}\n",
+    )
+    assert (status == 0) == safe and "BLOCKED" not in output, output
+
+
+@pytest.mark.parametrize("expr", ["", "now + "])
+def test_duplicate_duration_argument(project: Project, expr: str) -> None:
+    status, output = verify(
+        project,
+        "from datetime import datetime, timedelta\n"
+        + HELPER
+        + f"def outer(n: int, now: datetime) -> {'datetime' if expr else 'timedelta'}:\n"
+        + f"    return {expr}timedelta(positive(n), days=1)\n",
+    )
+    assert status != 0 and "duplicate timedelta argument" in output, output

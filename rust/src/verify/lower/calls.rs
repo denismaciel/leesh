@@ -3633,6 +3633,30 @@ impl Lowerer {
         Ok((acc, Type::Str))
     }
 
+    fn check_duration_arguments(call: &py::ExprCall, line: usize) -> Result<(), VerifyError> {
+        let names = [
+            "days",
+            "seconds",
+            "microseconds",
+            "milliseconds",
+            "minutes",
+            "hours",
+            "weeks",
+        ];
+        let mut bound: std::collections::HashSet<_> =
+            names.into_iter().take(call.arguments.args.len()).collect();
+        for kw in &call.arguments.keywords {
+            if let Some(name) = kw.arg.as_deref()
+                && !bound.insert(name)
+            {
+                return Err(VerifyError::new(format!(
+                    "line {line}: duplicate timedelta argument {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn try_lower_timedelta_for(
         &mut self,
         module: &str,
@@ -3665,9 +3689,10 @@ impl Lowerer {
         let mut hours: Option<Expr> = None;
         let mut weeks: Option<Expr> = None;
 
+        Self::check_duration_arguments(call, line)?;
         // Positional args: timedelta(days=0, seconds=0, microseconds=0, milliseconds=0, minutes=0, hours=0, weeks=0)
         for (idx, arg) in call.arguments.args.iter().enumerate() {
-            let (e, ty) = self.lower_expr(module, arg, env, Some(&Type::Int))?;
+            let (e, ty) = self.lower_bound_value(module, arg, env, Some(&Type::Int), None)?;
             let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
             match idx {
                 0 => days = Some(e),
@@ -3688,7 +3713,7 @@ impl Lowerer {
                     "line {line}: `**kwargs` in `timedelta(...)` is not supported"
                 )));
             };
-            let (e, ty) = self.lower_expr(module, &kw.value, env, Some(&Type::Int))?;
+            let (e, ty) = self.lower_bound_value(module, &kw.value, env, Some(&Type::Int), None)?;
             let e = self.coerce_expr(e, &ty, &Type::Int, line)?;
             match arg_name.as_str() {
                 "days" => days = Some(e),
@@ -4677,7 +4702,7 @@ impl Lowerer {
         let mut microseconds: Option<TimeDeltaArg> = None;
 
         let lower_num = |this: &mut Self, expr: &py::Expr| -> Result<TimeDeltaArg, VerifyError> {
-            let (e, ty) = this.lower_expr(module, expr, env, None)?;
+            let (e, ty) = this.lower_bound_value(module, expr, env, None, None)?;
             match ty {
                 Type::Int => Ok(TimeDeltaArg {
                     expr: Box::new(e),
@@ -4698,6 +4723,7 @@ impl Lowerer {
             }
         };
 
+        Self::check_duration_arguments(call, line)?;
         // Positional order: timedelta(days=0, seconds=0, microseconds=0, milliseconds=0, minutes=0, hours=0, weeks=0)
         for (idx, arg) in call.arguments.args.iter().enumerate() {
             let td_arg = lower_num(self, arg)?;
