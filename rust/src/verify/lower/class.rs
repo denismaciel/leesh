@@ -115,8 +115,13 @@ impl Lowerer {
         if let Some(enum_kind) = enum_class_kind(&class_def) {
             let mut members = Vec::new();
             let mut methods = HashMap::new();
+            let boolean = BooleanMembers::detect(self, module, &class_def);
             let extract_enum_lit = |val: &py::Expr| -> Option<(String, bool)> {
                 match val {
+                    py::Expr::BooleanLiteral(b) if boolean.is_some() => {
+                        Some((if b.value { "True" } else { "False" }.into(), false))
+                    }
+                    py::Expr::NoneLiteral(_) if boolean.is_some() => Some(("None".into(), false)),
                     py::Expr::StringLiteral(s) => Some((s.value.to_str().to_string(), false)),
                     py::Expr::NumberLiteral(n) => match &n.value {
                         py::Number::Int(i) => Some((i.to_string(), true)),
@@ -285,6 +290,7 @@ impl Lowerer {
             self.enum_meta.insert(
                 name.clone(),
                 EnumMeta {
+                    boolean,
                     module: module.to_string(),
                     class_stmt_idx: stmt_idx,
                     methods,
@@ -1491,4 +1497,6 @@ impl Lowerer {
     }
 }
 
+mod boolean_enum;
+pub(super) use boolean_enum::BooleanMembers;
 mod constructor;

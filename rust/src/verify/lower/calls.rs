@@ -4100,6 +4100,18 @@ impl Lowerer {
         if arg_ty == Type::Enum(enum_name.to_string()) {
             return Ok((arg_e, Type::Enum(enum_name.to_string())));
         }
+        if let Some(boolean) = &self.enum_meta[enum_name].boolean {
+            let value = boolean
+                .construct(enum_name, arg_e, &arg_ty)
+                .ok_or_else(|| {
+                    self.err_at(
+                        module,
+                        line,
+                        "unsupported boolean enum constructor argument",
+                    )
+                })?;
+            return Ok((value, Type::Enum(enum_name.to_string())));
+        }
         let eidx = self.enum_indices[enum_name];
         self.enums[eidx].emit_parse_fn = true;
         let arg_e = self.coerce_expr(arg_e, &arg_ty, &Type::Str, line)?;

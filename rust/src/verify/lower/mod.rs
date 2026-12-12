@@ -94,6 +94,7 @@ struct DataclassMeta {
 
 #[derive(Debug, Clone)]
 struct EnumMeta {
+    boolean: Option<class::BooleanMembers>,
     module: String,
     class_stmt_idx: usize,
     methods: HashMap<String, DataclassMethodMeta>,
@@ -910,6 +911,21 @@ impl Lowerer {
 
         // 3. Recompute exact prelude needs across finalized IR.
         self.recompute_prelude(&unions, &spec_decls);
+        // Boolean enums use typed matches. Never route a payload through
+        // the string/int enum helpers (including try/except parsing).
+        for e in &self.enums {
+            if (e.emit_value_fn || e.emit_parse_fn)
+                && self
+                    .enum_meta
+                    .get(&e.name)
+                    .is_some_and(|m| m.boolean.is_some())
+            {
+                return Err(VerifyError::new(format!(
+                    "unsupported scalar conversion of boolean enum `{}`",
+                    e.name
+                )));
+            }
+        }
 
         let auto_axioms = self.auto_axioms;
         let mut finilei_modules: Vec<_> = self
@@ -1420,7 +1436,12 @@ impl Lowerer {
                     }) = self.loader.resolve_symbol(module, n.id.as_str())?
                 {
                     let enum_name_opt = match &self.loader.get(&def_mod).stmts[stmt_idx] {
-                        py::Stmt::ClassDef(cd) if is_enum_class(cd) => {
+                        // Closed boolean enums accept only total constructor calls.
+                        // Unsupported argument types are rejected by lower_enum_cast_call.
+                        py::Stmt::ClassDef(cd)
+                            if is_enum_class(cd)
+                                && class::BooleanMembers::detect(self, &def_mod, cd).is_none() =>
+                        {
                             Some(sanitize_ident(cd.name.as_str()))
                         }
                         _ => None,

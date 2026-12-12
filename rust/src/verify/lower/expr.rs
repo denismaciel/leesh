@@ -722,6 +722,9 @@ impl Lowerer {
                                 "Finilei variants have no enum value",
                             ));
                         }
+                        if let Some(boolean) = &self.enum_meta[enum_name].boolean {
+                            return Ok(boolean.value(base_expr));
+                        }
                         let eidx = self.enum_indices[enum_name];
                         self.enums[eidx].emit_value_fn = true;
                         let val_ty = if self.enums[eidx].kind == EnumKind::Int {
