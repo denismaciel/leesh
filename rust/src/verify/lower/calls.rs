@@ -8,6 +8,8 @@ mod hashlib;
 mod literal_args;
 #[path = "range.rs"]
 mod range;
+#[path = "search.rs"]
+mod search;
 
 impl Lowerer {
     // -------------------------------------------------------------------------
@@ -1132,6 +1134,14 @@ impl Lowerer {
 
             // Lower receiver for Date/DateTime/Map/Dataclass methods.
             let (recv_expr, recv_ty) = self.lower_expr(module, &attr.value, env, None)?;
+            if self.python_mode
+                && matches!(recv_ty, Type::Seq(_) | Type::Str)
+                && matches!(method, "find" | "rfind" | "index" | "rindex" | "count")
+            {
+                let result =
+                    self.search_call(module, call, env, (recv_expr, &recv_ty), method, line)?;
+                return Ok((result, Type::Int));
+            }
 
             if recv_ty == Type::Date {
                 if self.python_mode

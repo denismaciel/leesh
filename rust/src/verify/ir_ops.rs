@@ -2498,6 +2498,18 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             "Py'FlattenSet" => p.flatten_set = true,
             "Py'Sha256Hex" => p.sha256_hex = true,
             "PySlice" => p.slice_seq = true,
+            "Py'Find" | "Py'Found" => {
+                p.str_search = true;
+                p.slice_seq = true;
+                p.split_first = true;
+                p.rsplit_first = true;
+                p.contains_str = true;
+            }
+            "Py'StrCount" => {
+                p.str_count = true;
+                p.slice_seq = true;
+            }
+            "Py'Index" | "Py'Count" => p.sequence_search = true,
             "PyUtcDay" => {
                 p.utc_day = true;
                 p.datetime = true;

@@ -466,6 +466,7 @@ impl Emitter {
     fn has_prelude(&self, p: &PreludeNeeds) -> bool {
         p.unit
             || p.slice_seq
+            || p.sequence_search
             || p.sort_by
             || p.sort_ints
             || p.range
@@ -549,6 +550,9 @@ impl Emitter {
             (p.format_date_iso, include_str!("date.dfy")),
             (p.uuid_lt, include_str!("uuid_ord.dfy")),
             (p.slice_seq, include_str!("slice.dfy")),
+            (p.str_search, include_str!("strings/position.dfy")),
+            (p.str_count, include_str!("strings/count.dfy")),
+            (p.sequence_search, include_str!("sequence_search.dfy")),
             (p.sort_by, include_str!("sort_by.dfy")),
             (p.sort_ints, include_str!("sort_ints.dfy")),
             (p.range, include_str!("range.dfy")),
