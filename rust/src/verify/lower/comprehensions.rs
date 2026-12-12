@@ -19,6 +19,23 @@ pub(super) struct FilterSpec {
     pub elt: Expr,
 }
 
+fn quantified_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::Exists { .. } | Expr::Forall { .. } => true,
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr,
+        } => quantified_condition(expr),
+        Expr::BinOp {
+            op: BinOp::Or | BinOp::And,
+            left,
+            right,
+        } => quantified_condition(left) || quantified_condition(right),
+        Expr::Let { body, .. } => quantified_condition(body),
+        _ => false,
+    }
+}
+
 impl FilterSpec {
     pub fn render(&self) -> Vec<String> {
         let Self {
@@ -1544,6 +1561,51 @@ impl Lowerer {
             self.collect_helper_captures(&[&cond_expr, &elt_expr], &loop_var, env);
         let cond_clean = rewrite_captures(&cond_expr, &narrowed_vars, self_param.as_deref());
         let elt_clean = rewrite_captures(&elt_expr, &narrowed_vars, self_param.as_deref());
+
+        // A quantified predicate repeated inside every quantified postcondition
+        // can overwhelm the solver. Prove it separately and let the recursive
+        // filter establish its properties for an arbitrary predicate. Keep
+        // projections inline when they need facts supplied by the guard.
+        let cond_clean = if self.python_mode
+            && matches!(&elt_clean, Expr::Var(v) if v == &loop_var)
+            && matches!(
+                &cond_clean,
+                Expr::BinOp {
+                    op: BinOp::Or | BinOp::And,
+                    ..
+                }
+            )
+            && quantified_condition(&cond_clean)
+        {
+            let name = self.alloc_helper_name("filter'keep");
+            let mut params = vec![Param {
+                name: loop_var.clone(),
+                py_name: loop_var.clone(),
+                ty: (*elem_ty).clone(),
+                default: None,
+            }];
+            params.extend(cap_params.iter().cloned());
+            let args = params.iter().map(|p| Expr::Var(p.name.clone())).collect();
+            self.helper_functions.push(FunctionDecl {
+                name: name.clone(),
+                params,
+                ret_ty: Type::Bool,
+                requires: Vec::new(),
+                requires_locs: Vec::new(),
+                ensures: Vec::new(),
+                ensures_locs: Vec::new(),
+                decreases: Vec::new(),
+                decreases_locs: Vec::new(),
+                assume_pure: false,
+                is_method: false,
+                is_static: false,
+                body: Some(FnBody::Expr(cond_clean)),
+                loc: Some(self.loc_at(module, line)),
+            });
+            Expr::Call { callee: name, args }
+        } else {
+            cond_clean
+        };
 
         let mut used_binders = HashSet::new();
         collect_binder_names(&cond_clean, &mut used_binders);

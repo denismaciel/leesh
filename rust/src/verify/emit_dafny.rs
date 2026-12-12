@@ -1636,7 +1636,14 @@ impl Emitter {
         let pad = " ".repeat(indent);
         let param_pad = " ".repeat(indent + 2);
         let static_kw = if f.is_static { "static " } else { "" };
-        let kw = if f.is_method { "method" } else { "function" };
+        let kw = if f.is_method {
+            "method"
+        } else if f.name.starts_with("filter'keep_") {
+            // Generated filter predicates have verified, executable bodies.
+            "opaque function"
+        } else {
+            "function"
+        };
         let axiom = if f.assume_pure { " {:axiom}" } else { "" };
         let ret_sig = if f.is_method {
             format!(" returns (result: {})", f.ret_ty.dafny_name())

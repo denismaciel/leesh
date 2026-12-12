@@ -113,6 +113,12 @@ proves that the result is an index produced by the generator or the supplied
 default. Python evaluates the default even when the first item matches.
 An unsafe default such as `xs[0]` still needs a nonempty input.
 
+For filters such as `[x for x in xs if x > 0 or not any(y == x for y in ys)]`,
+Leesh can verify the condition as a separate Dafny function. Its body must
+pass verification, including any indexing checks. Dafny treats that function
+as opaque when proving the filter's properties. This limits what callers
+can infer about individual elements.
+
 ### Iterating over mappings and sets
 
 Leesh recognizes `groups.setdefault(key, []).append(value)` on a fresh
