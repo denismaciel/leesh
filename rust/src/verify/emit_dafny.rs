@@ -517,6 +517,7 @@ impl Emitter {
     // declaration signatures for hand-written proof sidecars in contract mode.
     fn emit_python_models(&mut self, p: &PreludeNeeds) {
         for (used, source) in [
+            (p.format_date_iso, include_str!("date.dfy")),
             (p.uuid_lt, include_str!("uuid_ord.dfy")),
             (p.slice_seq, include_str!("slice.dfy")),
             (p.sort_ints, include_str!("sort_ints.dfy")),
@@ -608,7 +609,11 @@ impl Emitter {
         }
         if p.date {
             sep(self);
-            self.emit_line("  type Date = int");
+            if p.python_proof && p.format_date_iso {
+                self.emit_line("  type Date = d: int | -719162 <= d <= 2932896");
+            } else {
+                self.emit_line("  type Date = int");
+            }
         }
         if p.datetime {
             sep(self);
@@ -655,7 +660,7 @@ impl Emitter {
             self.emit_line(format!("    dt / {day_units}"));
             self.emit_line("  }");
         }
-        if p.format_date_iso {
+        if p.format_date_iso && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} FormatDateIso(d: Date): string");
         }

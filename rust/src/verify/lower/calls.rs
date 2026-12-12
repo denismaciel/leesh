@@ -992,6 +992,25 @@ impl Lowerer {
             let (recv_expr, recv_ty) = self.lower_expr(module, &attr.value, env, None)?;
 
             if recv_ty == Type::Date {
+                if self.python_mode
+                    && method == "strftime"
+                    && call.arguments.keywords.is_empty()
+                    && let [py::Expr::StringLiteral(fmt)] = call.arguments.args.as_ref()
+                {
+                    let var = self.fresh_local_name(env, "iso_date");
+                    let body =
+                        Self::numeric_date_format(fmt.value.to_str(), &var).ok_or_else(|| {
+                            self.err_at(module, line, "unsupported numeric date format")
+                        })?;
+                    return Ok((
+                        Expr::Let {
+                            var,
+                            val: Box::new(Expr::FormatDateIso(Box::new(recv_expr))),
+                            body: Box::new(body),
+                        },
+                        Type::Str,
+                    ));
+                }
                 if method == "weekday"
                     && call.arguments.args.is_empty()
                     && call.arguments.keywords.is_empty()
@@ -2723,6 +2742,50 @@ impl Lowerer {
         Ok(())
     }
 
+    // Compile the portable numeric subset to slices of one ISO rendering.
+    // Avoid host locale, libc-specific flags and repeated receiver evaluation.
+    fn numeric_date_format(format: &str, iso: &str) -> Option<Expr> {
+        let mut chars = format.chars();
+        let mut literal = String::new();
+        let mut parts = Vec::new();
+        while let Some(c) = chars.next() {
+            if !c.is_ascii() || c.is_ascii_control() {
+                return None;
+            }
+            if c != '%' {
+                literal.push(c);
+                continue;
+            }
+            let (start, end) = match chars.next()? {
+                '%' => {
+                    literal.push('%');
+                    continue;
+                }
+                'Y' => (0, 4),
+                'y' => (2, 4),
+                'm' => (5, 7),
+                'd' => (8, 10),
+                _ => return None,
+            };
+            if !literal.is_empty() {
+                parts.push(Expr::StrLit(std::mem::take(&mut literal)));
+            }
+            parts.push(Expr::Slice {
+                target: Box::new(Expr::Var(iso.to_owned())),
+                start: Some(Box::new(Expr::IntLit(start))),
+                end: Some(Box::new(Expr::IntLit(end))),
+            });
+        }
+        if !literal.is_empty() || parts.is_empty() {
+            parts.push(Expr::StrLit(literal));
+        }
+        parts.into_iter().reduce(|left, right| Expr::BinOp {
+            op: BinOp::Add,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+    }
+
     pub(super) fn format_value_as_str(&self, expr: Expr, ty: &Type) -> Expr {
         match ty {
             Type::Str => expr,
@@ -2782,6 +2845,26 @@ impl Lowerer {
                             py::InterpolatedStringElement::Interpolation(interp) => {
                                 let (e, ty) =
                                     self.lower_expr(module, &interp.expression, env, None)?;
+                                let base_type = match &ty {
+                                    Type::Option(inner) => inner.as_ref(),
+                                    ty => ty,
+                                };
+                                if self.python_mode
+                                    && matches!(base_type, Type::Date | Type::DateTime)
+                                    && (*base_type == Type::DateTime
+                                        || interp.format_spec.is_some()
+                                        || interp.debug_text.is_some()
+                                        || !matches!(
+                                            interp.conversion,
+                                            py::ConversionFlag::None | py::ConversionFlag::Str
+                                        ))
+                                {
+                                    return Err(self.err_at(
+                                        module,
+                                        _line,
+                                        "unsupported date interpolation",
+                                    ));
+                                }
                                 parts.push(self.format_value_as_str(e, &ty));
                             }
                         }

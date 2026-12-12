@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) fn validate(report: &LowerReport, code: &str) -> Result<(), VerifyError> {
+    if report.ir.prelude.format_date_iso && report.ir.prelude.date_of {
+        return Err(VerifyError::new(
+            "date formatting cannot model datetime timezone conversion",
+        ));
+    }
     if report.sidecar_path.is_some() || !report.ir.spec_decls.is_empty() {
         return Err(VerifyError::new(
             "Python proofs do not accept raw proof declarations or sidecars",
@@ -84,6 +89,7 @@ pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result
         "assumptions":["Static annotations describe runtime inputs and imports resolve as written",
         "Pure values with no hidden mutation, monkey patching, I/O or concurrency",
         "Mathematical integers and reals, finite sequences and maps, modeled time and UUID values",
+        "Date formatting uses exact datetime.date values and CPython 3.14 numeric directives with four-digit years",
         "Unicode scalar strings with CPython 3.14 Unicode 16.0.0 mappings and character classes",
         "The Python translator, Dafny and its solver are trusted. Check the generated model against Python"],
         "targets":targets});

@@ -181,6 +181,15 @@ mapping can remain unproved. CI regenerates the data with
 checks for drift. Differential tests exercise the compiled tables, including
 context-sensitive Greek sigma and multi-character expansions.
 
+### Date formatting
+
+Python proofs model exact `datetime.date` values from years 1 through 9999.
+They support `isoformat()` and literal ASCII `strftime` formats using `%Y`,
+`%y`, `%m`, `%d` and `%%`. The model uses CPython 3.14 numeric formatting
+with four digits for `%Y`, even before year 1000. Older runtimes can omit
+leading zeros. Locale-dependent names, platform flags and formatting dates
+derived from `datetime` values are unsupported.
+
 ### Bounded schedules
 
 For retries, ordering, idempotency and deadlocks, use the Python CLI's
