@@ -21,6 +21,22 @@ fn enum_variants(p: &Program, id: usize) -> Check<&[finilei_ir::VariantMeta]> {
 }
 
 impl Model {
+    pub fn character_fold(&mut self, id: usize, ty: &str, step: &str) -> String {
+        let name = format!("FiniFold{id}");
+        self.declarations.entry(name.clone()).or_insert_with(|| {
+            format!(
+                "def {name}(text: str, initial: {ty}, /) -> {ty}:
+    if len(text) == 0:
+        return initial
+    state = {name}(text[:len(text) - 1], initial)
+    char = text[len(text) - 1]
+    return {step}
+"
+            )
+        });
+        name
+    }
+
     pub fn render(&self) -> String {
         let mut text = String::from(
             "from __future__ import annotations\nfrom dataclasses import dataclass\nfrom enum import Enum\n",
@@ -282,6 +298,9 @@ impl Model {
                     .collect::<Vec<_>>();
                 (cond, others)
             }
+            ListExact(n) => return Result::Ok(Option::Some(format!("len({subject}) == {n}"))),
+            ListAtLeast(0) => return Result::Ok(Option::None),
+            ListAtLeast(n) => return Result::Ok(Option::Some(format!("len({subject}) >= {n}"))),
             Some | Nothing => {
                 self.wrapper("Nothing", "", "");
                 let neg = if tag == Some { "not " } else { "" };

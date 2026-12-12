@@ -84,6 +84,37 @@ impl Translator<'_> {
         use Value::*;
         let item = format!("item{depth}");
         let expr = match (id, args.as_slice()) {
+            (NativeId::TextSubstring, [Code(text), Code(start), Code(end)]) => {
+                // Both indices clamp to [0, len]. A reversed interval is empty.
+                format!("({text})[(0 if {start} < 0 else {start}):(0 if {end} < 0 else {end})]")
+            }
+            (NativeId::TextSplit, [Code(text), Code(sep)]) => {
+                format!("(tuple([{text}]) if {sep} == '' else tuple(({text}).split({sep})))")
+            }
+            (NativeId::TextSplitOnce, [Code(text), Code(sep)]) => {
+                let decl = self
+                    .program
+                    .std_ids
+                    .text_split
+                    .ok_or("missing TextSplit declaration")?;
+                let record = self.model.record(self.program, decl)?;
+                let some = self.model.wrapper("Some", "value", &record);
+                let none = self.model.wrapper("Nothing", "", "");
+                let parts = format!("({text}).partition({sep})");
+                let split = format!(
+                    "({some}({record}({parts}[0], {parts}[2])) if {sep} != '' and {sep} in {text} else {none}())"
+                );
+                if !self.straight_line {
+                    return Err("split_once requires an eager binding".into());
+                }
+                let name = format!("temp{}", self.bindings.len());
+                self.bindings
+                    .push(format!("    {name}: {some} | {none} = {split}\n"));
+                return Ok(OptionalRecord(decl, name));
+            }
+            (NativeId::TextStartsWith, [Code(text), Code(prefix)]) => {
+                format!("({text}).startswith({prefix})")
+            }
             (NativeId::TextLength, [Code(s)]) => format!("len({s})"),
             (NativeId::TextChars, [Code(s)]) => return Ok(Chars(s.clone())),
             (NativeId::TextJoin, [xs, Code(sep)]) => {
@@ -112,14 +143,14 @@ impl Translator<'_> {
             (NativeId::Length, [xs]) => format!("len({})", xs.clone().code()?),
             (NativeId::Append, [xs, x]) => {
                 format!(
-                    "(tuple({}) + tuple([{}]))",
+                    "tuple(tuple({}) + tuple([{}]))",
                     xs.clone().code()?,
                     x.clone().code()?
                 )
             }
             (NativeId::Concat, [xs, ys]) => {
                 format!(
-                    "(tuple({}) + tuple({}))",
+                    "tuple(tuple({}) + tuple({}))",
                     xs.clone().code()?,
                     ys.clone().code()?
                 )
@@ -140,6 +171,37 @@ impl Translator<'_> {
                 } else {
                     format!("tuple({item} for {item} in {source} if {body})")
                 }
+            }
+            (NativeId::Fold, [Chars(text), initial, callback @ Closure(f, captures)])
+                if captures.is_empty() =>
+            {
+                // Fold left over Unicode scalar values. The recursive call
+                // consumes a strict prefix, then applies the checked step to
+                // the last character. Dafny must prove termination and bounds.
+                let func = &self.program.functions[*f].meta;
+                let [(_, accumulator), (_, Ty::Str)] = func.parameters.as_slice() else {
+                    return Err("unsupported character fold signature".into());
+                };
+                if !func.type_parameters.is_empty()
+                    || accumulator != &func.return_type
+                    || !matches!(accumulator, Ty::Int | Ty::Bool | Ty::Str | Ty::Named(..))
+                {
+                    return Err("unsupported character fold accumulator".into());
+                }
+                let ty = self.model.ty(self.program, accumulator)?;
+                let restore = self.straight_line;
+                self.straight_line = false;
+                let step = self
+                    .apply(
+                        callback,
+                        vec![Code("state".into()), Code("char".into())],
+                        depth + 1,
+                    )?
+                    .code()?;
+                self.straight_line = restore;
+                let name = self.model.character_fold(*f, &ty, &step);
+                let result = Code(format!("{name}({text}, {})", initial.clone().code()?));
+                return records::typed(self.program, accumulator, result);
             }
             (NativeId::Fold, [List(items), init, callback]) => {
                 let mut acc = init.clone();
@@ -420,14 +482,26 @@ impl Translator<'_> {
                     Value::List(items)
                 }
                 Op::ListElem(i) | Op::ListRest(i) => {
-                    let Some(Value::List(items)) = frame.stack.last() else {
-                        return Err("expected fixed list".into());
-                    };
-                    let i = i as usize;
-                    if matches!(op, Op::ListElem(_)) {
-                        items.get(i).ok_or("list index")?.clone()
+                    let top = frame.stack.last().ok_or("missing list")?;
+                    if let Value::List(items) = top {
+                        let i = i as usize;
+                        if matches!(op, Op::ListElem(_)) {
+                            items.get(i).ok_or("list index")?.clone()
+                        } else {
+                            Value::List(items.get(i..).ok_or("list slice")?.to_vec())
+                        }
                     } else {
-                        Value::List(items.get(i..).ok_or("list slice")?.to_vec())
+                        use finilei_ir::MatchTag::{ListAtLeast, ListExact};
+                        let subject = top.clone().code()?;
+                        let Some(ListExact(n) | ListAtLeast(n)) = frame.matched.get(&subject)
+                        else {
+                            return Err("unconfirmed list length".into());
+                        };
+                        match op {
+                            Op::ListElem(_) if i < *n => Code(format!("({subject})[{i}]")),
+                            Op::ListRest(_) if i <= *n => Code(format!("({subject})[{i}:]")),
+                            _ => return Err("unconfirmed list index".into()),
+                        }
                     }
                 }
                 Op::CallValue(argc) => {

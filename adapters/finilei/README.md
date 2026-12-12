@@ -15,7 +15,7 @@ edition 2024. From the Leesh source root, run
 mkdir -p "$HOME/.local/bin"
 adapters/finilei/build.sh /path/to/finilei "$HOME/.local/bin/leesh-finilei"
 export LEESH_FINILEI_ADAPTER="$HOME/.local/bin/leesh-finilei"
-uv run pytest -q tests/test_verify_finilei{,_structs,_lists}.py
+uv run pytest -q tests/test_verify_finilei{,_structs,_lists,_text}.py
 ```
 
 If the test interpreter has the Finilei 0.6.0 wheel installed, the suite
@@ -90,11 +90,19 @@ The adapter handles `length`, `append`, `concat`, `map`, `filter` and the bundle
 `std.list.any` and `std.list.all`. Callbacks must be statically resolved and
 pure. They may capture values the adapter can translate.
 
-For lists whose elements are known during translation, the adapter can
-unroll folds and follow exact or prefix patterns, including tail bindings.
-For other lists it recognizes boolean folds starting at `False` with
-`acc or predicate(item)` or at `True` with `acc and predicate(item)`. The
-predicate cannot depend on the accumulator. Other dynamic folds stay blocked.
+List patterns can check an exact length or match a prefix and bind the tail.
+The adapter unrolls folds over known elements. For dynamic lists it recognizes
+boolean folds starting at `False` with `acc or predicate(item)` or at `True`
+with `acc and predicate(item)`. The predicate cannot depend on the accumulator.
+
+For `fold(chars(text), initial, step)` the adapter can also model a pure,
+monomorphic step with no captures. It generates a recursive function on
+strictly shorter text prefixes. Dafny checks termination and index bounds.
+Other dynamic folds stay blocked.
+
+Text operations include `starts_with`, `substring`, `split` and straight-line
+`split_once` calls. An empty separator produces a single element for `split`
+and `Nothing` for `split_once`. Substring indices clamp to the text bounds.
 
 ## Coverage and trust
 
