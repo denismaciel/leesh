@@ -57,6 +57,7 @@ mod mutations;
 mod nested;
 mod order;
 mod patterns;
+mod results;
 mod selection;
 mod sort;
 mod specialize;
@@ -143,6 +144,7 @@ struct VariantNarrowing {
 
 #[derive(Clone, Default)]
 struct LocalEnv {
+    bound_arguments: Option<ruff_text_size::TextRange>,
     vars: HashMap<String, (String, Type)>, // py_name -> (dafny_name, type)
     narrowed_some: HashSet<String>,        // dotted py paths proven `is not None` / truthy
     narrowed_variant: HashMap<String, VariantNarrowing>, // dotted py paths narrowed to union variant

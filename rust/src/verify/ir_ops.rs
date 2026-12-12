@@ -18,6 +18,12 @@ pub fn collect_standalone_dataclasses(ty: &Type, out: &mut HashSet<String>) {
             collect_standalone_dataclasses(k, out);
             collect_standalone_dataclasses(v, out);
         }
+        Type::Callable { params, result, .. } => {
+            for param in params {
+                collect_standalone_dataclasses(param, out);
+            }
+            collect_standalone_dataclasses(result, out);
+        }
         Type::Tuple(elems) => {
             for e in elems {
                 collect_standalone_dataclasses(e, out);
@@ -2449,6 +2455,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             }
             "Py'SortValues" => p.sort_by = true,
             "PySortInts" => p.sort_ints = true,
+            "PyRange" => p.range = true,
             "PySlice" => p.slice_seq = true,
             "PyUtcDay" => {
                 p.utc_day = true;

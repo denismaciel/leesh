@@ -1,6 +1,7 @@
 //! Python type annotation lowering and IR expression/type coercion.
 
 use super::*;
+use crate::verify::ir::CallbackDomain;
 
 impl Lowerer {
     // -------------------------------------------------------------------------
@@ -308,6 +309,27 @@ impl Lowerer {
                     "typing.Union" | "Union" => {
                         let items = unpack_subscript_tuple(&sub.slice);
                         self.lower_union_type(module, &items, preferred_union_name)
+                    }
+                    "typing.Callable" | "collections.abc.Callable" if self.python_mode => {
+                        let items = unpack_subscript_tuple(&sub.slice);
+                        let [py::Expr::List(inputs), output] = items.as_slice() else {
+                            return Err(self.err_node(
+                                module,
+                                expr.range(),
+                                "Callable requires an explicit list of positional argument types",
+                            ));
+                        };
+                        let params = inputs
+                            .elts
+                            .iter()
+                            .map(|input| self.lower_type(module, input))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let result = self.lower_type(module, output)?;
+                        Ok(Type::Callable {
+                            params,
+                            result: Box::new(result),
+                            domain: CallbackDomain::Unknown,
+                        })
                     }
                     "collections.abc.Collection"
                     | "collections.abc.Sequence"
@@ -1265,6 +1287,124 @@ impl Lowerer {
         )
     }
 
+    /// Only a literal table whose every value is a checked function can
+    /// be looked up and invoked. An annotation on a parameter cannot promise
+    /// this. Refuse unpacking and indirect table construction.
+    pub(super) fn callback_table(
+        &mut self,
+        module: &str,
+        name: &str,
+        expr: &py::Expr,
+        expected: &mut Type,
+        line: usize,
+    ) -> Result<(), VerifyError> {
+        let Type::Map(_, value) = expected else {
+            return Ok(());
+        };
+        let Type::Callable { domain, .. } = value.as_mut() else {
+            return Ok(());
+        };
+        self.loader.get(module).require_unique(name)?;
+        let literal = match expr {
+            py::Expr::Call(c)
+                if matches!(c.func.as_ref(), py::Expr::Name(n) if n.id.as_str()=="frozendict")
+                    && c.arguments.keywords.is_empty()
+                    && c.arguments.args.len() == 1 =>
+            {
+                self.check_builtin(module, "frozendict", &LocalEnv::default(), line)?;
+                &c.arguments.args[0]
+            }
+            _ => expr,
+        };
+        if let py::Expr::Dict(d) = literal
+            && !d.items.is_empty()
+            && d.items
+                .iter()
+                .all(|i| i.key.is_some() && matches!(i.value, py::Expr::Name(_)))
+        {
+            // The name hook binds each value and enqueues the definition.
+            *domain = CallbackDomain::Checked;
+        }
+        Ok(())
+    }
+
+    /// Preserve the callback signature during specialization. A bare
+    /// annotation can describe a partial function, so only a named, checked
+    /// workspace definition can supply a total callback.
+    pub(super) fn bind_callback(
+        &mut self,
+        module: &str,
+        arg: &py::Expr,
+        env: &LocalEnv,
+        slot: &mut Type,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        let Type::Callable {
+            params,
+            result,
+            domain,
+        } = slot
+        else {
+            unreachable!()
+        };
+        let py::Expr::Name(n) = arg else {
+            return Err(self.err_at(module, line, "expected a named callback"));
+        };
+        let id = n.id.as_str();
+        if let Some((
+            name,
+            Type::Callable {
+                params: actual,
+                result: returned,
+                domain: known,
+            },
+        )) = env.vars.get(id)
+            && actual == params
+            && returned == result
+        {
+            *domain = *known;
+            return Ok(Expr::Var(name.clone()));
+        }
+        if env.vars.contains_key(id) || env.local_fns.contains_key(id) {
+            return Err(self.err_at(module, line, "incompatible local callback"));
+        }
+        self.loader.get(module).require_unique(id)?;
+        let Some(ResolvedSymbol::Function {
+            module: source,
+            stmt_idx,
+        }) = self.loader.resolve_symbol(module, id)?
+        else {
+            return Err(self.err_at(module, line, "expected a workspace callback function"));
+        };
+        let pm = self.loader.get(&source);
+        let f = Self::get_fn_def_stmt(pm, stmt_idx, None);
+        let name = f.name.as_str().to_owned();
+        pm.require_unique(&name)?;
+        if !f.parameters.kwonlyargs.is_empty()
+            || f.type_params.is_some()
+            || !f.decorator_list.is_empty()
+            || f.is_async
+        {
+            return Err(self.err_at(module, line, "unsupported callback signature"));
+        }
+        let meta = self.register_fn_sig(&source, &name, stmt_idx)?;
+        if meta.is_method
+            || env.has_dafny_name(&meta.name)
+            || meta.params.iter().any(|p| p.default_expr.is_some())
+            || !meta.params.iter().map(|p| &p.ty).eq(params.iter())
+            || meta.ret_ty != **result
+        {
+            return Err(self.err_at(
+                module,
+                line,
+                "expected a pure callback with matching positional signature",
+            ));
+        }
+        self.enqueue_fn((source, name));
+        *domain = CallbackDomain::Checked;
+        Ok(Expr::Var(meta.name))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_slots(
         &mut self,
@@ -1278,10 +1418,20 @@ impl Lowerer {
         binding: Binding,
     ) -> Result<Vec<Expr>, VerifyError> {
         let lower_argument = |this: &mut Self, arg: &py::Expr, ty: &mut Type| {
+            if matches!(binding, Binding::Specialize) && matches!(ty, Type::Callable { .. }) {
+                return this.bind_callback(call_module, arg, env, ty, line);
+            }
+            let argument = |this: &mut Self, expected: Option<&Type>| {
+                if env.bound_arguments == Some(arguments.range()) {
+                    this.lower_bound_value(call_module, arg, env, expected, None)
+                } else {
+                    this.lower_expr(call_module, arg, env, expected)
+                }
+            };
             if matches!(binding, Binding::Specialize)
                 && matches!(ty, Type::Opaque(n) if n == "PyObject")
             {
-                let (expr, actual) = this.lower_expr(call_module, arg, env, None)?;
+                let (expr, actual) = argument(this, None)?;
                 if matches!(actual, Type::Unit | Type::NoneOnly | Type::Real) {
                     return Err(this.err_at(
                         call_module,
@@ -1292,7 +1442,7 @@ impl Lowerer {
                 *ty = actual;
                 return Ok(expr);
             }
-            let (expr, actual) = this.lower_expr(call_module, arg, env, Some(ty))?;
+            let (expr, actual) = argument(this, Some(ty))?;
             this.coerce_expr_with_env(expr, &actual, ty, Some(arg), env, line)
         };
         let mut bound: Vec<Option<Expr>> = vec![None; params.len()];

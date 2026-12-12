@@ -172,6 +172,24 @@ values for the generic model. Ordering and stability for arbitrary key
 functions are tested against Python. The integer model additionally proves
 ordering. Unpacking a sequence requires a proof of its exact length.
 
+Python proofs expand `range` at iteration boundaries, including comprehensions
+and collection constructors. A variable step must be provably nonzero.
+`enumerate` can traverse strings and ranges. Leesh infers and checks length
+invariants for seeded lists grown by an unconditional append and for rolling
+rows in nested loops. Integer addition, subtraction and multiplication accept
+Boolean costs, such as `previous[j - 1] + (a != b)`.
+
+A named workspace function can fill a positional `Callable` parameter or a
+slot in a literal callback table. Dafny checks the function body and the
+conversion to a total function. Invoking a callback supplied only by an
+annotation stays blocked.
+
+For a pure helper that can raise, a caller can propagate a compatible error.
+Otherwise Leesh checks success before accessing the returned value in direct
+assignments, returns and their bound arguments. Bind the call before testing
+its result in a condition. Arbitrarily nested raising expressions remain
+unsupported.
+
 ### Audit a proof
 
 ```bash

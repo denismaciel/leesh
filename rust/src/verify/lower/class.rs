@@ -1373,10 +1373,15 @@ impl Lowerer {
         };
         let const_loc = Some(self.loc_at(module, const_line));
 
-        let expected = match ann_expr {
+        let mut expected = match ann_expr {
             Some(ref ann) => Some(self.lower_type(module, ann)?),
             None => None,
         };
+        if self.python_mode
+            && let Some(ty) = &mut expected
+        {
+            self.callback_table(module, py_name, &val_expr, ty, const_line)?;
+        }
         let empty_env = LocalEnv::default();
         let (ir_val, inferred_ty) = self
             .lower_expr(module, &val_expr, &empty_env, expected.as_ref())

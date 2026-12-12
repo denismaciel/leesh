@@ -17,6 +17,13 @@ impl Lowerer {
             return Ok(test);
         }
         let (e, ty) = self.lower_expr(module, expr, env, Some(&Type::Bool))?;
+        if self.python_mode && matches!(ty, Type::Result(..)) {
+            return Err(self.err_node(
+                module,
+                expr.range(),
+                "bind a raising call before testing its truth value",
+            ));
+        }
         Ok(self.truthy_to_bool(e, &ty))
     }
 
@@ -66,6 +73,7 @@ impl Lowerer {
             | Type::Map(_, _)
             | Type::Bytes
             | Type::Opaque(_)
+            | Type::Callable { .. }
             | Type::Option(_)
             | Type::NoneOnly => true,
             Type::Enum(name) => self.enum_may_be_falsy(name),
@@ -515,6 +523,18 @@ impl Lowerer {
                         ));
                     }
                     return Ok((Expr::Var(dafny_name.clone()), ty.clone()));
+                }
+                if self.python_mode
+                    && let Some(
+                        ty @ Type::Callable {
+                            domain: crate::verify::ir::CallbackDomain::Checked,
+                            ..
+                        },
+                    ) = expected_ty
+                {
+                    let mut ty = ty.clone();
+                    let callback = self.bind_callback(module, expr, env, &mut ty, line)?;
+                    return Ok((callback, ty));
                 }
                 match self.loader.resolve_symbol(module, id)? {
                     Some(ResolvedSymbol::Constant {
@@ -1619,6 +1639,7 @@ impl Lowerer {
         while let Some(t) = pending.pop() {
             match t {
                 Type::Opaque(name) if name == "PyObject" => return true,
+                Type::Callable { .. } => return true,
                 Type::Option(t) | Type::Seq(t) | Type::Set(t) => pending.push(t),
                 Type::Map(k, v) | Type::Result(k, v) => {
                     pending.push(k);
@@ -1700,6 +1721,12 @@ impl Lowerer {
                 rhs_ast
             };
             let (value, ty) = self.lower_un_narrowed_if_option(module, other, env)?;
+            if self.python_mode
+                && matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq)
+                && matches!(&ty, Type::Option(inner) if matches!(**inner, Type::Callable { .. }))
+            {
+                return Err(self.err_at(module, line, "cannot compare an optional callback"));
+            }
             if self.python_mode && Self::dynamic_object(&ty) {
                 if !matches!(op, py::CmpOp::Is | py::CmpOp::IsNot) {
                     return Err(self.err_at(module, line, "cannot compare an opaque value"));
@@ -1776,6 +1803,16 @@ impl Lowerer {
 
         let (lhs_expr, lhs_ty) = self.lower_expr(module, lhs_ast, env, None)?;
         let (rhs_expr, rhs_ty) = self.lower_expr(module, rhs_ast, env, None)?;
+
+        if self.python_mode
+            && (matches!(lhs_ty, Type::Result(..)) || matches!(rhs_ty, Type::Result(..)))
+        {
+            return Err(self.err_at(
+                module,
+                line,
+                "bind a raising call before comparing its value",
+            ));
+        }
 
         let rhs_compared = match (&op, &rhs_ty) {
             (py::CmpOp::In | py::CmpOp::NotIn, Type::Map(key, _)) => key.as_ref(),
@@ -2409,6 +2446,31 @@ impl Lowerer {
         let (rhs, rhs_ty) = self.lower_expr(module, &b.right, env, None)?;
 
         match (&lhs_ty, &rhs_ty, b.op) {
+            (
+                Type::Int | Type::Bool,
+                Type::Int | Type::Bool,
+                py::Operator::Add | py::Operator::Sub | py::Operator::Mult,
+            ) if self.python_mode && (lhs_ty == Type::Bool || rhs_ty == Type::Bool) => {
+                let numeric = |value, ty| {
+                    if ty == Type::Bool {
+                        Expr::If {
+                            cond: Box::new(value),
+                            then_br: Box::new(Expr::IntLit(1)),
+                            else_br: Box::new(Expr::IntLit(0)),
+                        }
+                    } else {
+                        value
+                    }
+                };
+                Ok((
+                    Expr::BinOp {
+                        op: arith_binop(b.op),
+                        left: Box::new(numeric(lhs, lhs_ty)),
+                        right: Box::new(numeric(rhs, rhs_ty)),
+                    },
+                    Type::Int,
+                ))
+            }
             (Type::Set(_), _, py::Operator::Sub) => Ok((
                 Expr::BinOp {
                     op: BinOp::SetDiff,

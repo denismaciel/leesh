@@ -272,7 +272,8 @@ impl Lowerer {
                     if matches!(val_ast, py::Expr::NoneLiteral(_)) && **ok_ty == Type::Unit {
                         return Ok(Expr::Ok(Box::new(Expr::UnitLit)));
                     }
-                    let (expr, ty) = self.lower_expr(module, val_ast, env, Some(ok_ty))?;
+                    let (expr, ty) =
+                        self.lower_bound_value(module, val_ast, env, Some(ok_ty), Some(ret_ty))?;
                     if &ty == ret_ty {
                         return Ok(expr);
                     }
@@ -280,7 +281,8 @@ impl Lowerer {
                         self.coerce_expr_with_env(expr, &ty, ok_ty, Some(val_ast), env, stmt_line)?;
                     Ok(Expr::Ok(Box::new(coerced)))
                 } else {
-                    let (expr, ty) = self.lower_expr(module, val_ast, env, Some(ret_ty))?;
+                    let (expr, ty) =
+                        self.lower_bound_value(module, val_ast, env, Some(ret_ty), None)?;
                     self.coerce_expr_with_env(expr, &ty, ret_ty, Some(val_ast), env, stmt_line)
                 }
             }
@@ -839,8 +841,13 @@ impl Lowerer {
                     py::Expr::Name(target_name) => {
                         let target_py = target_name.id.as_str();
                         if target_py == "_" {
-                            let (val_expr, val_ty) =
-                                self.lower_expr(module, &assign.value, env, None)?;
+                            let (val_expr, val_ty) = self.lower_bound_value(
+                                module,
+                                &assign.value,
+                                env,
+                                None,
+                                Some(ret_ty),
+                            )?;
                             // Propagate Result Err even when binding is discarded (`_ = check(...)`).
                             if let (Type::Result(_, rhs_err), Type::Result(_, fn_err)) =
                                 (&val_ty, ret_ty)
@@ -886,7 +893,7 @@ impl Lowerer {
                             });
                         }
                         let (val_expr, val_ty) =
-                            self.lower_expr(module, &assign.value, env, None)?;
+                            self.lower_bound_value(module, &assign.value, env, None, Some(ret_ty))?;
                         let base_dafny = sanitize_ident(target_py);
                         let dafny_var = self.fresh_local_name(env, &base_dafny);
                         // Monadic Result bind when RHS produces Result<OkTy, ErrTy> inside Result<_, ErrTy> fn.
@@ -1031,7 +1038,8 @@ impl Lowerer {
                     ))
                 })?;
                 let decl_ty = self.lower_type(module, &ann.annotation)?;
-                let (val_expr, val_ty) = self.lower_expr(module, val_ast, env, Some(&decl_ty))?;
+                let (val_expr, val_ty) =
+                    self.lower_bound_value(module, val_ast, env, Some(&decl_ty), None)?;
                 let val_expr = self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
                 let target_py = target_name.id.as_str();
                 if target_py == "_" {
@@ -1126,7 +1134,12 @@ impl Lowerer {
                 // - `Unit` -> keep the call to check its preconditions
                 let (call_expr, call_ty) = self.lower_expr(module, &e.value, env, None)?;
                 match call_ty {
-                    Type::Result(ref ok_ty, _) if **ok_ty == Type::Unit => {
+                    Type::Result(ref ok_ty, ref err)
+                        if **ok_ty == Type::Unit
+                            || self.python_mode
+                                && matches!(ret_ty, Type::Result(out, caller_err)
+                                    if **out == Type::Unit && err == caller_err) =>
+                    {
                         if rest.is_empty() && &call_ty == ret_ty {
                             return Ok(call_expr);
                         }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added range iteration, rolling row invariants, named callbacks and checked
+  access to raising helpers in Python proofs.
 - Added Unicode normalization and combining classes to Python proofs.
 - Added [proofs over existing Python](docs/verify.md#prove-existing-python)
   with Hypothesis and pytest domains, typed unions, constructor guards, inferred

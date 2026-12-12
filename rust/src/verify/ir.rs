@@ -6,6 +6,15 @@ pub struct SourceLoc {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallbackDomain {
+    // An annotation alone does not establish that the callback is total.
+    Unknown,
+    // Only introduced by binding a statically resolved workspace function.
+    // Dafny checks conversion to a total arrow at the call site.
+    Checked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Unit,
@@ -25,6 +34,11 @@ pub enum Type {
     Set(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Tuple(Vec<Type>),
+    Callable {
+        params: Vec<Type>,
+        result: Box<Type>,
+        domain: CallbackDomain,
+    },
     Enum(String),
     Dataclass(String),
     Union(String),
@@ -52,6 +66,18 @@ impl Type {
             Type::Seq(inner) => format!("seq<{}>", inner.dafny_name()),
             Type::Set(inner) => format!("set<{}>", inner.dafny_name()),
             Type::Map(k, v) => format!("map<{}, {}>", k.dafny_name(), v.dafny_name()),
+            Type::Callable {
+                params,
+                result,
+                domain,
+            } => {
+                let args: Vec<_> = params.iter().map(Type::dafny_name).collect();
+                let arrow = match domain {
+                    CallbackDomain::Unknown => "-->",
+                    CallbackDomain::Checked => "->",
+                };
+                format!("(({}) {arrow} {})", args.join(", "), result.dafny_name())
+            }
             Type::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(Type::dafny_name).collect();
                 format!("({})", parts.join(", "))
@@ -86,6 +112,14 @@ impl Type {
             Type::Seq(inner) => format!("Seq_{}", inner.union_member_name()),
             Type::Set(inner) => format!("Set_{}", inner.union_member_name()),
             Type::Map(k, v) => format!("Map_{}_{}", k.union_member_name(), v.union_member_name()),
+            Type::Callable { params, result, .. } => {
+                let args: Vec<_> = params.iter().map(Type::union_member_name).collect();
+                format!(
+                    "Callable_{}_To_{}",
+                    args.join("_"),
+                    result.union_member_name()
+                )
+            }
             Type::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(Type::union_member_name).collect();
                 format!("Tuple_{}", parts.join("_"))
@@ -103,6 +137,7 @@ pub struct PreludeNeeds {
     pub python_proof: bool,
     pub sort_by: bool,
     pub sort_ints: bool,
+    pub range: bool,
     pub split_all: bool,
     pub split_words: bool,
     pub slice_seq: bool,
@@ -213,6 +248,12 @@ impl PreludeNeeds {
             Type::Map(k, v) => {
                 self.record_type(k);
                 self.record_type(v);
+            }
+            Type::Callable { params, result, .. } => {
+                for param in params {
+                    self.record_type(param);
+                }
+                self.record_type(result);
             }
             Type::Tuple(elems) => {
                 for e in elems {

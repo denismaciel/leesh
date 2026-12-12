@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "range.rs"]
+mod range;
+
 impl Lowerer {
     // -------------------------------------------------------------------------
     // Call lowering
@@ -1593,6 +1596,52 @@ impl Lowerer {
             return Err(self.err_node(module, call.range(), "unsupported call target"));
         };
         let callee_name = callee.id.as_str();
+        if self.python_mode && env.vars.contains_key(callee_name) {
+            let (callback, ty) = self.lower_expr(module, &call.func, env, None)?;
+            if let Type::Callable {
+                params,
+                result,
+                domain,
+            } = ty
+            {
+                if domain != crate::verify::ir::CallbackDomain::Checked {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "callback has no statically verified implementation",
+                    ));
+                }
+                if !call.arguments.keywords.is_empty() || call.arguments.args.len() != params.len()
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "callback requires exactly its declared positional arguments",
+                    ));
+                }
+                let mut args = Vec::new();
+                for (arg, expected) in call.arguments.args.iter().zip(&params) {
+                    let (value, actual) = self.lower_expr(module, arg, env, Some(expected))?;
+                    if actual != *expected {
+                        return Err(self.err_at(module, line, "callback argument type mismatch"));
+                    }
+                    args.push(value);
+                }
+                // A Let keeps the function value visible to capture rewriting.
+                let var = self.fresh_local_name(env, "checked'callback");
+                return Ok((
+                    Expr::Let {
+                        var: var.clone(),
+                        val: Box::new(callback),
+                        body: Box::new(Expr::Call { callee: var, args }),
+                    },
+                    *result,
+                ));
+            }
+            if matches!(ty, Type::Option(inner) if matches!(*inner, Type::Callable { .. })) {
+                return Err(self.err_at(module, line, "optional callback requires narrowing"));
+            }
+        }
 
         // `cls(...)` inside a `@classmethod` constructs the enclosing dataclass or casts/parses an enum.
         if callee_name == "cls"
@@ -1635,6 +1684,19 @@ impl Lowerer {
         }
 
         // Builtin calls
+        if self.python_mode
+            && matches!(
+                callee_name,
+                "set" | "frozenset" | "tuple" | "list" | "sorted" | "sum"
+            )
+            && let [arg] = call.arguments.args.as_ref()
+            && range::is_range(arg)
+        {
+            self.check_builtin(module, callee_name, env, line)?;
+            if callee_name != "sorted" && !call.arguments.keywords.is_empty() {
+                return Err(self.err_at(module, line, "unexpected collection keyword argument"));
+            }
+        }
         match callee_name {
             "dict" | "frozendict" => {
                 if call.arguments.args.is_empty() && call.arguments.keywords.is_empty() {
@@ -1731,7 +1793,8 @@ impl Lowerer {
                             ));
                         }
                         _ => {
-                            let (raw_e, raw_ty) = self.lower_expr(module, arg, env, expected_ty)?;
+                            let (raw_e, raw_ty) =
+                                self.lower_iterable_expr(module, arg, env, expected_ty)?;
                             let (inner_e, inner_ty) =
                                 self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_ty, line)?;
                             match inner_ty {
@@ -1892,7 +1955,8 @@ impl Lowerer {
                     if let py::Expr::Generator(gen_expr) = arg {
                         return self.generator_sequence(module, gen_expr, env, line);
                     }
-                    let (inner_expr, inner_ty) = self.lower_expr(module, arg, env, expected_ty)?;
+                    let (inner_expr, inner_ty) =
+                        self.lower_iterable_expr(module, arg, env, expected_ty)?;
                     if self.python_mode && matches!(inner_ty, Type::Set(_) | Type::Map(_, _)) {
                         self.check_builtin(module, callee_name, env, line)?;
                         return Ok(match inner_ty {
@@ -2626,6 +2690,11 @@ impl Lowerer {
         target_ty: &Type,
         _line: usize,
     ) -> Result<Expr, VerifyError> {
+        if self.python_mode && matches!(obj_ty, Type::Callable { .. }) {
+            return Err(VerifyError::new(format!(
+                "line {_line}: cannot inspect the runtime class of a callback"
+            )));
+        }
         if self.python_mode && matches!(obj_ty, Type::Opaque(_)) {
             if matches!(obj_ty, Type::Opaque(name) if name == "PyObject")
                 && let Some(tag) = Self::object_tag(target_ty)
@@ -2666,7 +2735,7 @@ impl Lowerer {
                         && self.unions[uidx]
                             .member_types
                             .iter()
-                            .any(|m| matches!(m, Type::Opaque(_)))
+                            .any(|m| matches!(m, Type::Opaque(_) | Type::Callable { .. }))
                     {
                         return Err(VerifyError::new(format!(
                             "line {_line}: cannot determine the runtime class of an opaque union member"
@@ -3340,7 +3409,7 @@ impl Lowerer {
             }
             self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
         } else {
-            self.lower_expr(module, arg0, env, None)?
+            self.lower_iterable_expr(module, arg0, env, None)?
         };
         if self.python_mode {
             let (iter_expr, iter_ty) =

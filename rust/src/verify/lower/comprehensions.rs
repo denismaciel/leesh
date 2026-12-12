@@ -355,7 +355,7 @@ impl Lowerer {
             };
             (pair_seq, Type::Tuple(vec![*mk_ty, *mv_ty]))
         } else {
-            let (raw_iter, raw_ty) = self.lower_expr(module, &comp.iter, env, None)?;
+            let (raw_iter, raw_ty) = self.lower_iterable_expr(module, &comp.iter, env, None)?;
             let (coerced_iter, coerced_ty) =
                 self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, line)?;
             match coerced_ty {
@@ -677,7 +677,7 @@ impl Lowerer {
             }
             self.generator_sequence(module, g, env, line)?
         } else {
-            self.lower_expr(module, arg, env, Some(&expected))?
+            self.lower_iterable_expr(module, arg, env, Some(&expected))?
         };
         self.coerce_expr(items, &ty, &expected, line)
     }
@@ -719,7 +719,8 @@ impl Lowerer {
                 "line {line}: outer generator target must be a simple variable"
             )));
         };
-        let (outer_iter_raw, outer_ty_raw) = self.lower_expr(module, &outer.iter, env, None)?;
+        let (outer_iter_raw, outer_ty_raw) =
+            self.lower_iterable_expr(module, &outer.iter, env, None)?;
         let (outer_iter, outer_ty) =
             self.coerce_tuple_to_seq_if_unifiable(outer_iter_raw, outer_ty_raw, line)?;
         let Type::Seq(outer_elem_ty) = outer_ty else {
@@ -857,7 +858,17 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
-        let (raw, ty) = self.lower_expr(module, iter, env, None)?;
+        let (raw, ty) = self.lower_iterable_expr(module, iter, env, None)?;
+        self.coerce_iterable(raw, ty, env, line)
+    }
+
+    pub(super) fn coerce_iterable(
+        &self,
+        raw: Expr,
+        ty: Type,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
         if self.python_mode && ty == Type::Str {
             let idx_var = self.fresh_local_name(env, "char_index");
             let index = Expr::Var(idx_var.clone());
@@ -1654,7 +1665,7 @@ impl Lowerer {
     ) -> Result<(Expr, Type), VerifyError> {
         let py::Expr::Generator(gen_expr) = arg else {
             // Also support `sum(seq_of_int)` / `sum(seq_of_real)` / `sum(seq_of_bool)` directly.
-            let (seq_expr, seq_ty) = self.lower_expr(module, arg, env, None)?;
+            let (seq_expr, seq_ty) = self.lower_iterable_expr(module, arg, env, None)?;
             let Type::Seq(elem_ty) = seq_ty else {
                 return Err(VerifyError::new(format!(
                     "line {line}: `sum(...)` expects a generator or sequence"

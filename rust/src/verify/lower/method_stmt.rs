@@ -91,6 +91,78 @@ fn stable_bound(expr: &Expr, changed: &HashSet<&str>) -> bool {
     }
 }
 
+/// Rolling rows: a list initialized with range(len(xs) + k) and
+/// replaced by a freshly built row after an inner loop. Dafny checks
+/// both the initial length and preservation at each replacement.
+fn row_length(before: &[Stmt], body: &[Stmt]) -> Option<String> {
+    let [prefix @ .., inner, replace, advance] = body else {
+        return None;
+    };
+    let Stmt::Assign {
+        var: row,
+        val: Expr::Var(next),
+    } = bare(replace)
+    else {
+        return None;
+    };
+    let Stmt::While {
+        body: inner_body, ..
+    } = bare(inner)
+    else {
+        return None;
+    };
+    let Stmt::Assign { var: index, .. } = bare(advance) else {
+        return None;
+    };
+    if row == index {
+        return None;
+    }
+    let seed = prefix.iter().rev().find_map(|s| match bare(s) {
+        Stmt::VarDecl {
+            var,
+            val: Expr::SeqLit(items),
+            ..
+        } if var == next => Some(items.len()),
+        _ => None,
+    })?;
+    let mut updates = Updates::new();
+    collect_updates(inner_body, false, &mut updates)?;
+    if !matches!(
+        updates.get(next.as_str()),
+        Some(Some(Update {
+            step: Step::Append,
+            conditional: false
+        }))
+    ) {
+        return None;
+    }
+    for stmt in before.iter().rev() {
+        let Stmt::VarDecl { var, val, .. } = bare(stmt) else {
+            break;
+        };
+        if var != row {
+            continue;
+        }
+        let Expr::Call { callee, args } = val else {
+            return None;
+        };
+        if callee == "PyRange"
+            && let [Expr::IntLit(0), stop, Expr::IntLit(1)] = args.as_slice()
+            && let Expr::BinOp {
+                op: BinOp::Add,
+                left,
+                right,
+            } = stop
+            && matches!(&**left, Expr::Len(seq) if matches!(&**seq, Expr::Var(_)))
+            && matches!(&**right, Expr::IntLit(k) if usize::try_from(*k) == Ok(seed))
+        {
+            return Some(format!("|{row}| == {}", format_expr_for_spec(stop)));
+        }
+        break;
+    }
+    None
+}
+
 /// For a graph walk that records each key once, try the finite input
 /// domain minus the visited keys. The explicit membership obligation gives
 /// Dafny a witness of strict decrease and checks that missing keys exit.
@@ -268,6 +340,10 @@ fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Ve
         let measure = match (update.step, initial.get(name)) {
             (Step::Up, Some(Expr::IntLit(0))) => name.to_owned(),
             (Step::Append, Some(Expr::SeqLit(items))) if items.is_empty() => format!("|{name}|"),
+            (Step::Append, Some(Expr::SeqLit(items))) if !update.conditional => {
+                predicates.push(format!("|{name}| == {} + ({distance})", items.len()));
+                continue;
+            }
             _ => continue,
         };
         predicates.push(if update.conditional {
@@ -430,8 +506,13 @@ impl Lowerer {
                                         args,
                                     });
                                 } else {
-                                    let (val_expr, val_ty) =
-                                        self.lower_expr(module, &assign.value, env, None)?;
+                                    let (val_expr, val_ty) = self.lower_bound_value(
+                                        module,
+                                        &assign.value,
+                                        env,
+                                        None,
+                                        None,
+                                    )?;
                                     if !expr_is_total_trivial(&val_expr) {
                                         let dafny_var = self.fresh_local_name(env, "discard");
                                         env.insert_method_var(
@@ -479,11 +560,12 @@ impl Lowerer {
                                 // lowered `x = d.setdefault(k, default)`
                             } else {
                                 let existing_ty = env.vars.get(target_py).map(|(_, t)| t.clone());
-                                let (val_expr, val_ty) = self.lower_expr(
+                                let (val_expr, val_ty) = self.lower_bound_value(
                                     module,
                                     &assign.value,
                                     env,
                                     existing_ty.as_ref(),
+                                    None,
                                 )?;
                                 let dafny_var = sanitize_ident(target_py);
                                 if env.declared_in_method.contains(target_py) {
@@ -777,7 +859,7 @@ impl Lowerer {
                             // lowered `x: T = d.setdefault(k, default)`
                         } else {
                             let (val_expr, val_ty) =
-                                self.lower_expr(module, val_ast, env, Some(&decl_ty))?;
+                                self.lower_bound_value(module, val_ast, env, Some(&decl_ty), None)?;
                             let val_expr =
                                 self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
                             if target_py != "_" {
@@ -1196,9 +1278,10 @@ impl Lowerer {
                 before,
             )) = out.split_last_mut()
                 && matches!(stmt, py::Stmt::For(_) | py::Stmt::While(_))
-                && let Some(inferred) = inferred_invariants(before, cond, body)
             {
-                for candidate in inferred {
+                let inferred = inferred_invariants(before, cond, body).unwrap_or_default();
+                let row = row_length(before, body);
+                for candidate in inferred.into_iter().chain(row) {
                     if !invariants.iter().any(|inv| inv.trim() == candidate) {
                         invariants.push(candidate);
                         invariant_locs.push(Some(stmt_loc.clone()));
@@ -2281,6 +2364,12 @@ impl Lowerer {
             && let py::Expr::Tuple(target_tup) = for_stmt.target.as_ref()
             && target_tup.elts.len() == 2
         {
+            if self.python_mode {
+                self.check_builtin(module, "enumerate", env, stmt_line)?;
+                if enum_call.arguments.args.len() + enum_call.arguments.keywords.len() > 2 {
+                    return Err(self.err_at(module, stmt_line, "duplicate enumerate start"));
+                }
+            }
             let (raw_iter, raw_ty) = if let Some((receiver, callee, args, m_ret)) = self
                 .try_lower_direct_method_call(
                     module,
@@ -2298,10 +2387,9 @@ impl Lowerer {
                 });
                 (Expr::Var(tmp), m_ret)
             } else {
-                self.lower_expr(module, &enum_call.arguments.args[0], env, None)?
+                self.lower_iterable_expr(module, &enum_call.arguments.args[0], env, None)?
             };
-            let (iter_expr, iter_ty) =
-                self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, stmt_line)?;
+            let (iter_expr, iter_ty) = self.coerce_iterable(raw_iter, raw_ty, env, stmt_line)?;
             let (iter_expr, elem_ty) = match iter_ty {
                 Type::Seq(inner) => (iter_expr, *inner),
                 Type::Set(inner) => (Expr::SetToSeq(Box::new(iter_expr)), *inner),
@@ -2335,6 +2423,7 @@ impl Lowerer {
                 iter_expr
             } else {
                 let tmp = self.fresh_local_name(env, "iter_seq");
+                env.declared_in_method.insert(tmp.clone());
                 out.push(Stmt::VarDecl {
                     var: tmp.clone(),
                     ty: None,
@@ -2342,20 +2431,22 @@ impl Lowerer {
                 });
                 Expr::Var(tmp)
             };
-            let start_val =
-                if matches!(start_expr, Expr::IntLit(_)) || is_cheap_scrutinee(&start_expr) {
-                    start_expr
-                } else {
-                    let tmp = self.fresh_local_name(env, "enum_start");
-                    out.push(Stmt::VarDecl {
-                        var: tmp.clone(),
-                        ty: None,
-                        val: start_expr,
-                    });
-                    Expr::Var(tmp)
-                };
+            let start_val = if matches!(start_expr, Expr::IntLit(_))
+                || (!self.python_mode && is_cheap_scrutinee(&start_expr))
+            {
+                start_expr
+            } else {
+                let tmp = self.fresh_local_name(env, "enum_start");
+                env.declared_in_method.insert(tmp.clone());
+                out.push(Stmt::VarDecl {
+                    var: tmp.clone(),
+                    ty: None,
+                    val: start_expr,
+                });
+                Expr::Var(tmp)
+            };
 
-            let idx_var = self.fresh_index_name(env);
+            let idx_var = self.loop_index_avoiding_target(env, &for_stmt.target);
             env.declared_in_method.insert(idx_var.clone());
             out.push(Stmt::VarDecl {
                 var: idx_var.clone(),
@@ -2761,6 +2852,7 @@ impl Lowerer {
             self.try_lower_direct_method_call(module, &for_stmt.iter, env, stmt_line)?
         {
             let tmp = self.fresh_local_name(env, "iter_seq");
+            env.declared_in_method.insert(tmp.clone());
             out.push(Stmt::MethodCallAssign {
                 var: tmp.clone(),
                 declare: true,
@@ -2770,7 +2862,7 @@ impl Lowerer {
             });
             (Expr::Var(tmp), m_ret)
         } else {
-            self.lower_expr(module, &for_stmt.iter, env, None)?
+            self.lower_iterable_expr(module, &for_stmt.iter, env, None)?
         };
         let (iter_expr, iter_ty) =
             self.coerce_tuple_to_seq_if_unifiable(raw_iter_expr, raw_iter_ty, stmt_line)?;
@@ -2796,6 +2888,7 @@ impl Lowerer {
             iter_expr
         } else {
             let tmp = self.fresh_local_name(env, "iter_seq");
+            env.declared_in_method.insert(tmp.clone());
             out.push(Stmt::VarDecl {
                 var: tmp.clone(),
                 ty: None,
@@ -2804,7 +2897,7 @@ impl Lowerer {
             Expr::Var(tmp)
         };
 
-        let idx_var = self.fresh_index_name(env);
+        let idx_var = self.loop_index_avoiding_target(env, &for_stmt.target);
         env.declared_in_method.insert(idx_var.clone());
         out.push(Stmt::VarDecl {
             var: idx_var.clone(),
@@ -3541,6 +3634,23 @@ impl Lowerer {
             }
             n += 1;
         }
+    }
+
+    // A user target named i must not shadow the counter that advances the loop.
+    fn loop_index_avoiding_target(&self, env: &LocalEnv, target: &py::Expr) -> String {
+        if !self.python_mode {
+            return self.fresh_index_name(env);
+        }
+        let targets = match target {
+            py::Expr::Tuple(t) => t.elts.as_slice(),
+            _ => std::slice::from_ref(target),
+        };
+        let names = targets
+            .iter()
+            .filter_map(py::Expr::as_name_expr)
+            .map(|n| sanitize_ident(n.id.as_str()))
+            .collect();
+        self.fresh_index_name_avoiding(env, &names)
     }
 
     pub(super) fn fresh_index_name(&self, env: &LocalEnv) -> String {
