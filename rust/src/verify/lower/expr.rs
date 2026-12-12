@@ -3004,6 +3004,52 @@ impl Lowerer {
         }
     }
 
+    // In the UTC timestamp model, both arms preserve the timestamp. Only
+    // eliminate a presence test when both operate on the tested local and
+    // the timezone binding is the actual datetime.UTC import.
+    fn normalized_timestamp<'a>(
+        &self,
+        module: &str,
+        branch: &'a py::ExprIf,
+        env: &LocalEnv,
+    ) -> Option<&'a py::Expr> {
+        let py::Expr::Compare(test) = branch.test.as_ref() else {
+            return None;
+        };
+        let [py::Expr::Attribute(attr), py::Expr::NoneLiteral(_)] = test.operands.as_ref() else {
+            return None;
+        };
+        let subject = attr.value.as_name_expr()?.id.as_str();
+        if attr.attr.as_str() != "tzinfo" || !env.vars.contains_key(subject) {
+            return None;
+        }
+        let (naive, aware) = match test.ops.as_ref() {
+            [py::CmpOp::Is] => (branch.body.as_ref(), branch.orelse.as_ref()),
+            [py::CmpOp::IsNot] => (branch.orelse.as_ref(), branch.body.as_ref()),
+            _ => return None,
+        };
+        let pm = self.loader.get(module);
+        let utc = |arg: &py::Expr| {
+            let root = match arg {
+                py::Expr::Name(n) => n,
+                py::Expr::Attribute(a) if let Some(n) = a.value.as_name_expr() => n,
+                _ => return false,
+            };
+            pm.require_unique(root.id.as_str()).is_ok()
+                && pm.imported_call(arg, env, "datetime", "UTC")
+        };
+        let same = |expr: &py::Expr| {
+            expr.as_name_expr()
+                .is_some_and(|n| n.id.as_str() == subject)
+        };
+        let method = |c: &py::ExprCall, name: &str| matches!(c.func.as_ref(), py::Expr::Attribute(a) if a.attr.as_str() == name && same(&a.value));
+        (matches!(naive, py::Expr::Call(c) if method(c, "replace") && c.arguments.args.is_empty()
+            && matches!(c.arguments.keywords.as_slice(), [kw] if kw.arg.as_deref() == Some("tzinfo") && utc(&kw.value)))
+            && (same(aware)
+                || matches!(aware, py::Expr::Call(c) if method(c, "astimezone")
+            && c.arguments.keywords.is_empty() && matches!(c.arguments.args.as_slice(), [zone] if utc(zone))))).then_some(attr.value.as_ref())
+    }
+
     pub(super) fn lower_if_expr(
         &mut self,
         module: &str,
@@ -3012,6 +3058,14 @@ impl Lowerer {
         expected_ty: Option<&Type>,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode
+            && let Some(local) = self.normalized_timestamp(module, if_exp, env)
+            && let (value, Type::DateTime) = self.lower_expr(module, local, env, None)?
+        {
+            // A later presence check would observe the normalization.
+            self.datetime_operation = Some(self.loc_at(module, line));
+            return Ok((value, Type::DateTime));
+        }
         if !self.python_mode && is_tzinfo_none_check(&if_exp.test) {
             let (then_e, then_ty) = self.lower_expr(module, &if_exp.body, env, expected_ty)?;
             let (else_e, else_ty) = self.lower_expr(module, &if_exp.orelse, env, expected_ty)?;

@@ -109,3 +109,29 @@ def with_utc(dt: datetime) -> datetime:
 """,
     )
     assert "BLOCKED " in output and "tzinfo presence cannot" in output, output
+
+
+@pytest.mark.parametrize(
+    "normalization",
+    [
+        "a.astimezone(UTC) if a.tzinfo is not None else a.replace(tzinfo=UTC)",
+        "a.replace(tzinfo=UTC) if a.tzinfo is None else a.astimezone(UTC)",
+        "a if a.tzinfo is not None else a.replace(tzinfo=UTC)",
+    ],
+)
+def test_utc_timestamp_normalization(project: Project, dafny: str, normalization: str) -> None:
+    output = verify(project, dafny, f"dt = {normalization}\nassert dt == a\nreturn dt < b")
+    assert "PASS " in output, output
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "dt = b if a.tzinfo is not None else a.replace(tzinfo=UTC)\nreturn dt < a",
+        "dt = a if a.tzinfo is not None else a.replace(tzinfo=UTC)\nreturn dt.tzinfo is None",
+        "UTC = 2\ndt = a if a.tzinfo is not None else a.replace(tzinfo=UTC)\nreturn dt < b",
+    ],
+)
+def test_utc_normalization_near_miss(project: Project, dafny: str, body: str) -> None:
+    output = verify(project, dafny, body)
+    assert "BLOCKED " in output, output

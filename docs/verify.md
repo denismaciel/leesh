@@ -506,6 +506,12 @@ A timezone object alone establishes neither a UTC offset nor awareness.
 Leesh blocks combining this model with timestamp arithmetic, comparisons,
 hashing or formatting. Differential execution cannot encode it yet.
 
+A conditional that normalizes one local datetime to UTC can stay in the
+timestamp model. For example, `dt.astimezone(UTC) if dt.tzinfo is not None
+else dt.replace(tzinfo=UTC)` preserves the modeled timestamp. This assumes
+naive wall times denote UTC and aware inputs can be converted to UTC.
+It does not establish Python equality between naive and aware datetimes.
+
 Python proofs model exact `datetime.date` values from years 1 through 9999.
 They support `isoformat()` and literal ASCII `strftime` formats using `%Y`,
 `%y`, `%m`, `%d` and `%%`. The model uses CPython 3.14 numeric formatting
