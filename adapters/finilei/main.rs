@@ -37,6 +37,8 @@ impl Value {
 struct Frame {
     locals: Vec<Option<Value>>,
     stack: Vec<Value>,
+    options: std::collections::HashMap<String, String>,
+    payloads: std::collections::HashMap<String, String>,
     matched: std::collections::HashMap<String, finilei_ir::MatchTag>,
     excluded: std::collections::HashMap<String, Vec<finilei_ir::MatchTag>>,
     function: usize,
@@ -128,6 +130,8 @@ impl Translator<'_> {
                     Frame {
                         locals,
                         stack: vec![],
+                        options: Default::default(),
+                        payloads: Default::default(),
                         matched: Default::default(),
                         excluded: Default::default(),
                         function: id,
@@ -166,6 +170,9 @@ impl Translator<'_> {
                     {
                         let name = format!("temp{}", self.bindings.len());
                         self.bindings.push(format!("    {name} = {s}\n"));
+                        if let Some(wrapper) = frame.payloads.get(s).cloned() {
+                            frame.payloads.insert(name.clone(), wrapper);
+                        }
                         value = Code(name);
                     }
                     frame.locals[i as usize] = Some(value);
@@ -233,8 +240,60 @@ impl Translator<'_> {
                     return Ok(Code(format!("({a} if {cond} else {b})")));
                 }
                 Op::MakeClosure { func, captures: 0 } => Value::Closure(func),
-                Op::MakeList(n) => Value::List(frame.args(n)?),
-                Op::CallFunc { func, argc } => self.call(func, frame.args(argc)?, depth + 1)?,
+                Op::MakeList(n) => {
+                    let mut items = frame.args(n)?;
+                    // Evaluate eager list arguments once before any branches.
+                    if self.straight_line {
+                        // A homogeneous list may mix concrete and generic
+                        // calls. Borrow a concrete Option signature as a hint
+                        // and let the Python lowerer check every assignment.
+                        let hint = items
+                            .iter()
+                            .find_map(|v| match v {
+                                Code(s) => frame.options.get(s).map(|t| format!(": {t}")),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        for value in &mut items {
+                            if let Code(s) = value {
+                                let name = format!("temp{}", self.bindings.len());
+                                self.bindings.push(format!("    {name}{hint} = {s}\n"));
+                                *s = name;
+                            }
+                        }
+                    }
+                    Value::List(items)
+                }
+                Op::ListElem(i) | Op::ListRest(i) => {
+                    let Some(Value::List(items)) = frame.stack.last() else {
+                        return Err("expected fixed list".into());
+                    };
+                    let i = i as usize;
+                    if matches!(op, Op::ListElem(_)) {
+                        items.get(i).ok_or("list index")?.clone()
+                    } else {
+                        Value::List(items.get(i..).ok_or("list slice")?.to_vec())
+                    }
+                }
+                Op::CallValue(argc) => {
+                    let args = frame.args(argc)?;
+                    let Value::Closure(func) = frame.pop()? else {
+                        return Err("unknown callback".into());
+                    };
+                    self.call(func, args, depth + 1)?
+                }
+                Op::CallFunc { func, argc } => {
+                    let result = self.call(func, frame.args(argc)?, depth + 1)?;
+                    let ty = &self.program.functions[func].meta.return_type;
+                    if let Code(s) = &result
+                        && matches!(ty, Ty::Option(t) if !matches!(**t, Ty::Param(_)))
+                    {
+                        frame
+                            .options
+                            .insert(s.clone(), self.model.ty(self.program, ty)?);
+                    }
+                    result
+                }
                 Op::CallNative { native, argc } => {
                     self.native(native, frame.args(argc)?, depth + 1)?
                 }
@@ -264,6 +323,16 @@ impl Translator<'_> {
                     let field = &variants[*variant as usize].fields[i as usize].0;
                     Code(format!("({subject}).{field}"))
                 }
+                // Repacking an unchanged Some payload preserves its concrete
+                // type even when the helper itself is generic.
+                Op::MakeSome
+                    if let Some(Code(v)) = frame.stack.last()
+                        && frame.payloads.contains_key(v) =>
+                {
+                    let original = frame.payloads[v].clone();
+                    frame.pop()?;
+                    Code(original)
+                }
                 Op::MakeOk | Op::MakeErr | Op::MakeSome => self.model.wrap(
                     self.program,
                     &self.program.functions[frame.function].meta.return_type,
@@ -281,9 +350,26 @@ impl Translator<'_> {
                         .ok_or("missing wrapper")?
                         .clone()
                         .code()?;
-                    Code(format!("({value}).value"))
+                    if !matches!(frame.matched.get(&value), Some(finilei_ir::MatchTag::Some)) {
+                        return Err("unconfirmed wrapper payload".into());
+                    }
+                    let payload = format!("({value}).value");
+                    frame.payloads.insert(payload.clone(), value);
+                    Code(payload)
                 }
                 Op::JumpIfNoMatch { tag, offset } if offset >= 0 => {
+                    if let Some(Value::List(items)) = frame.stack.last() {
+                        use finilei_ir::MatchTag;
+                        let matches = match tag {
+                            MatchTag::ListExact(n) => items.len() == n as usize,
+                            MatchTag::ListAtLeast(n) => items.len() >= n as usize,
+                            _ => return Err("expected list match".into()),
+                        };
+                        if !matches {
+                            pc += offset as usize;
+                        }
+                        continue;
+                    }
                     let subject = frame
                         .stack
                         .last()

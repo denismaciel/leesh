@@ -22,6 +22,7 @@ LOADER = """
 
 RULES = """
     from std.text import text_length
+    from std.option import bind_option, first_some
 
     pub enum Violation:
         TooShort
@@ -57,6 +58,16 @@ RULES = """
             Some(TooShort)
         else:
             Nothing
+
+    def fallback(enabled: Bool) -> Option[Violation]:
+        if enabled:
+            Some(Unused)
+        else:
+            Nothing
+
+    pub def priority(flag: Bool, other: Option[Bool]) -> Option[Violation]:
+        first_some([choose(flag), bind_option(other, fallback)])
+
 """
 
 CLIENT = """
@@ -339,6 +350,12 @@ def test_runtime_agrees_with_dafny(project: Project) -> None:
                         return result.value == rules.TooShort()
                     return False
 
+                def priority(a: bool, b: bool) -> bool:
+                    result = rules.priority(a, rules.Some(b))
+                    if isinstance(result, rules.Some):
+                        return result.value == rules.TooShort()
+                    return False
+
                 def accepted(raw: str) -> bool:
                     result = rules.check(raw)
                     return isinstance(result, rules.Ok)
@@ -354,3 +371,25 @@ def test_runtime_agrees_with_dafny(project: Project) -> None:
         "--allow-exec",
     ]
     assert checked_main(args, binary_path()) == 0
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("wrong", [False, True])
+def test_closed_callback_on_fixed_list(project: Project, wrong: bool) -> None:
+    source = """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def in_order(a: bool, b: bool) -> bool:
+            result = rules.priority(a, rules.Some(b))
+            if isinstance(result, rules.Some):
+                return result.value == (rules.TooShort() if a else rules.Unused())
+            return not a and not b
+
+        def test_priority(a: bool, b: bool) -> None:
+            assert in_order(a, b)
+            result = rules.priority(a, rules.Some(b))
+            assert isinstance(result, rules.Some) == (a or b)
+    """
+    output = check(project, source.replace("a or b", "a and b") if wrong else source)
+    assert ("1 failed" if wrong else "1 passed") in output, output
