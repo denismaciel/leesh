@@ -233,6 +233,9 @@ impl Lowerer {
             Some(py::Expr::Call(c)) if !c.arguments.args.is_empty() => {
                 let (e, ty) =
                     self.lower_expr(module, &c.arguments.args[0], env, Some(&Type::Str))?;
+                if self.python_mode && self.contains_dynamic_object(&ty) {
+                    return Err(self.err_at(module, stmt_line, "cannot stringify an opaque value"));
+                }
                 self.format_value_as_str(e, &ty)
             }
             _ => Expr::StrLit(String::new()),
@@ -2302,6 +2305,9 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<LoweredMatchPattern, VerifyError> {
+        if self.python_mode && Self::dynamic_object(subj_ty) {
+            return Err(self.err_at(module, line, "cannot pattern match an opaque value"));
+        }
         match pattern {
             py::Pattern::MatchAs(ma) => {
                 if let Some(inner_pat) = ma.pattern.as_deref() {

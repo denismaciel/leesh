@@ -672,6 +672,13 @@ impl Lowerer {
                                     });
                                 }
                                 Some((dafny_seq, Type::Seq(elem_ty))) => {
+                                    if self.python_mode && self.contains_dynamic_object(&elem_ty) {
+                                        return Err(self.err_at(
+                                            module,
+                                            stmt_line,
+                                            "cannot mutate a sequence containing opaque values",
+                                        ));
+                                    }
                                     let idx_expr = if let py::Expr::UnaryOp(u) = sub.slice.as_ref()
                                         && u.op == py::UnaryOp::USub
                                     {

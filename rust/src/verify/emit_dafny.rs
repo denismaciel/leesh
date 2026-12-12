@@ -669,7 +669,13 @@ impl Emitter {
         }
         for opaque in &p.opaque_types {
             sep(self);
-            self.emit_line(format!("  type {opaque}(==, !new)"));
+            if p.python_proof && opaque == "PyObject" {
+                // Keep the domain open: arbitrary other values have no modeled
+                // operations, and are never projected onto a scalar payload.
+                self.emit_line("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyList(py_list: seq<PyObject>) | PyNull | PyOther(py_identity: int)");
+            } else {
+                self.emit_line(format!("  type {opaque}(==, !new)"));
+            }
         }
         if p.date_max {
             sep(self);

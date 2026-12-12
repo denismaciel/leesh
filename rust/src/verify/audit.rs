@@ -87,6 +87,7 @@ pub(super) fn checked(
 pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result<(), String> {
     let data = json!({"schema":1,"sidecars":"excluded","mode":if mode==Selection::Automatic {"auto"} else {"python-tests"},
         "assumptions":["Static annotations describe runtime inputs and imports resolve as written",
+        "Dynamic str, bool and list checks use builtin semantics without overrides or spoofed classes. Lists are finite and acyclic",
         "Pure values with no hidden mutation, monkey patching, I/O or concurrency",
         "Mathematical integers and reals, finite sequences and maps, modeled time and UUID values",
         "Numeric datetime formatting assumes UTC inputs in the Python datetime range",

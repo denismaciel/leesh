@@ -110,9 +110,12 @@ def test_display(name: str, count: int) -> None:
     assert display(count) == ""
 ```
 
-Checking `display` directly still blocks on an unknown runtime class.
-The caller's proof only covers its own inputs. Dynamic imports and arbitrary
-constructor hooks can also block translation.
+Checking `display` directly covers strings and every other input. For an
+`object` or `Any` input, Leesh distinguishes strings, booleans, finite acyclic
+lists, `None` and an unrestricted group of other values. It assumes ordinary
+builtin behavior without overrides or spoofed classes. Unmodeled runtime
+types, equality and truthiness on unknown objects still block verification.
+A caller's proof only covers its own inputs.
 
 A frozen generic dataclass can have multiple concrete field specializations
 in one proof. Leesh uses the type arguments when checking supported properties

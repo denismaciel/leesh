@@ -1730,6 +1730,9 @@ impl Lowerer {
             "str" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
                 let (arg_expr, arg_ty) =
                     self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                if self.python_mode && self.contains_dynamic_object(&arg_ty) {
+                    return Err(self.err_at(module, line, "cannot stringify an opaque value"));
+                }
                 return Ok((self.format_value_as_str(arg_expr, &arg_ty), Type::Str));
             }
             "abs" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
@@ -2424,7 +2427,13 @@ impl Lowerer {
                 py::Expr::Name(n)
                     if self.python_mode && matches!(n.id.as_str(), "list" | "dict") =>
                 {
-                    if env.vars.contains_key(n.id.as_str())
+                    if self
+                        .loader
+                        .get(module)
+                        .require_unique(n.id.as_str())
+                        .is_err()
+                        || env.vars.contains_key(n.id.as_str())
+                        || env.local_fns.contains_key(n.id.as_str())
                         || self.loader.resolve_symbol(module, n.id.as_str())?.is_some()
                     {
                         return Err(self.err_node(
@@ -2432,6 +2441,10 @@ impl Lowerer {
                             node.range(),
                             "shadowed runtime container class",
                         ));
+                    }
+                    if n.id.as_str() == "list" && Self::dynamic_object(subject) {
+                        targets.push(Type::Seq(Box::new(Type::Opaque("PyObject".into()))));
+                        continue;
                     }
                     let inner = match subject {
                         Type::Option(t) => t.as_ref(),
@@ -2546,6 +2559,20 @@ impl Lowerer {
         }
     }
 
+    // The remaining object domain is open. Only emit tags that have an
+    // explicit payload in the Python-mode PyObject datatype.
+    fn object_tag(target: &Type) -> Option<&'static str> {
+        match target {
+            Type::Str => Some("PyText"),
+            Type::Bool => Some("PyBool"),
+            Type::NoneOnly => Some("PyNull"),
+            Type::Seq(inner) if matches!(inner.as_ref(), Type::Opaque(n) if n == "PyObject") => {
+                Some("PyList")
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn build_isinstance_check(
         &self,
         obj_expr: &Expr,
@@ -2554,11 +2581,33 @@ impl Lowerer {
         _line: usize,
     ) -> Result<Expr, VerifyError> {
         if self.python_mode && matches!(obj_ty, Type::Opaque(_)) {
+            if matches!(obj_ty, Type::Opaque(name) if name == "PyObject")
+                && let Some(tag) = Self::object_tag(target_ty)
+            {
+                return Ok(Expr::UnionVariantTest {
+                    target: Box::new(obj_expr.clone()),
+                    union_name: "PyObject".into(),
+                    ctor_name: tag.into(),
+                });
+            }
             return Err(VerifyError::new(format!(
                 "line {_line}: cannot determine the runtime class of an opaque value"
             )));
         }
         if matches!(obj_ty, Type::Option(_)) && *target_ty == Type::NoneOnly {
+            if self.python_mode && Self::dynamic_object(obj_ty) {
+                // dict.get() returns None both for missing keys and for
+                // present values that are themselves None.
+                return Ok(Expr::BinOp {
+                    op: BinOp::Or,
+                    left: Box::new(Expr::OptionIsNone(Box::new(obj_expr.clone()))),
+                    right: Box::new(Expr::UnionVariantTest {
+                        target: Box::new(Expr::OptionValue(Box::new(obj_expr.clone()))),
+                        union_name: "PyObject".into(),
+                        ctor_name: "PyNull".into(),
+                    }),
+                });
+            }
             return Ok(Expr::OptionIsNone(Box::new(obj_expr.clone())));
         }
         if self.is_python_subtype(obj_ty, target_ty) {
@@ -2645,6 +2694,27 @@ impl Lowerer {
                     && let [target] = targets.as_slice()
                 {
                     let target_ty = target.clone();
+                    if self.python_mode
+                        && Self::dynamic_object(&obj_ty)
+                        && let Some(tag) = Self::object_tag(target)
+                        && *target != Type::NoneOnly
+                    {
+                        let target_expr = if matches!(obj_ty, Type::Option(_)) {
+                            Expr::OptionValue(Box::new(obj_expr))
+                        } else {
+                            obj_expr
+                        };
+                        target_env.narrowed_variant.insert(
+                            path,
+                            VariantNarrowing {
+                                target_expr,
+                                union_name: "PyObject".into(),
+                                ctor_name: tag.into(),
+                                variant_ty: target_ty,
+                            },
+                        );
+                        return Ok(());
+                    }
                     match obj_ty {
                         Type::Union(union_name) => {
                             if let Some(&uidx) = self.union_indices.get(&union_name) {
@@ -2960,6 +3030,13 @@ impl Lowerer {
                                         module,
                                         _line,
                                         "unsupported date interpolation",
+                                    ));
+                                }
+                                if self.python_mode && self.contains_dynamic_object(&ty) {
+                                    return Err(self.err_at(
+                                        module,
+                                        _line,
+                                        "cannot stringify an opaque value",
                                     ));
                                 }
                                 parts.push(self.format_value_as_str(e, &ty));

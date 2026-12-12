@@ -53,8 +53,8 @@ def test_independent_specializations(project: Project, dafny: str) -> None:
     assert "PASS test_call::test_valid" in result.stdout
     assert "FAIL test_call::test_invalid" in result.stderr
     root = project.run(*base, "--auto", "helpers.py", "--function", "as_text")
-    assert root.returncode == 1
-    assert "opaque value" in root.stderr
+    assert root.returncode == 0, root.stdout + root.stderr
+    assert "PASS helpers::as_text" in root.stdout
 
 
 @pytest.mark.parametrize(

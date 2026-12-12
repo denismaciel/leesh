@@ -301,8 +301,20 @@ impl Lowerer {
         env: &LocalEnv,
         expected_ty: Option<&Type>,
     ) -> Result<(Expr, Type), VerifyError> {
-        self.lower_expr_inner(module, expr, env, expected_ty)
-            .map_err(|e| self.enrich_err(module, e))
+        let (value, ty) = self
+            .lower_expr_inner(module, expr, env, expected_ty)
+            .map_err(|e| self.enrich_err(module, e))?;
+        if self.python_mode {
+            let hash_key = match &ty {
+                Type::Map(key, _) | Type::Set(key) => Some(key.as_ref()),
+                Type::Seq(key) if matches!(value, Expr::DedupeSeq(_)) => Some(key.as_ref()),
+                _ => None,
+            };
+            if hash_key.is_some_and(|key| self.contains_dynamic_object(key)) {
+                return Err(self.err_node(module, expr.range(), "cannot hash an opaque value"));
+            }
+        }
+        Ok((value, ty))
     }
 
     pub(super) fn lower_expr_inner(
@@ -1584,6 +1596,44 @@ impl Lowerer {
         Ok((acc, Type::Bool))
     }
 
+    pub(super) fn dynamic_object(ty: &Type) -> bool {
+        let base = match ty {
+            Type::Option(inner) => inner.as_ref(),
+            other => other,
+        };
+        matches!(base, Type::Opaque(name) if name == "PyObject")
+    }
+
+    // Structural equality would equate two representations without
+    // accounting for Python's user-defined equality or numeric coercion.
+    pub(super) fn contains_dynamic_object(&self, ty: &Type) -> bool {
+        let mut pending = vec![ty];
+        let mut visited = HashSet::new();
+        while let Some(t) = pending.pop() {
+            match t {
+                Type::Opaque(name) if name == "PyObject" => return true,
+                Type::Option(t) | Type::Seq(t) | Type::Set(t) => pending.push(t),
+                Type::Map(k, v) | Type::Result(k, v) => {
+                    pending.push(k);
+                    pending.push(v);
+                }
+                Type::Tuple(types) => pending.extend(types),
+                Type::Union(name) if visited.insert(t) => {
+                    if let Some(&idx) = self.union_indices.get(name) {
+                        pending.extend(&self.unions[idx].member_types);
+                    }
+                }
+                Type::Dataclass(name) if visited.insert(t) => {
+                    if let Some(meta) = self.dataclass_meta.get(name) {
+                        pending.extend(meta.fields.iter().map(|f| &f.ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn has_mixed_json_numbers(&self, ty: &Type) -> bool {
         match ty {
             Type::Option(inner) | Type::Seq(inner) | Type::Set(inner) => {
@@ -1629,31 +1679,50 @@ impl Lowerer {
                 }
             });
         }
-        // Handle `x is None` / `x is not None` without prematurely narrowing `x`.
+        // Identity with None must handle missing map keys as well as a
+        // present PyNull. Do not equate arbitrary Python objects structurally.
         if matches!(
             op,
             py::CmpOp::Is | py::CmpOp::IsNot | py::CmpOp::Eq | py::CmpOp::NotEq
-        ) {
-            let is_positive_none = matches!(op, py::CmpOp::Is | py::CmpOp::Eq);
-            if matches!(rhs_ast, py::Expr::NoneLiteral(_)) {
-                let (lhs_expr, lhs_ty) = self.lower_un_narrowed_if_option(module, lhs_ast, env)?;
-                if matches!(lhs_ty, Type::Option(_)) {
-                    return Ok(if is_positive_none {
-                        Expr::OptionIsNone(Box::new(lhs_expr))
-                    } else {
-                        Expr::OptionIsSome(Box::new(lhs_expr))
-                    });
+        ) && (matches!(lhs_ast, py::Expr::NoneLiteral(_))
+            || matches!(rhs_ast, py::Expr::NoneLiteral(_)))
+        {
+            let other = if matches!(rhs_ast, py::Expr::NoneLiteral(_)) {
+                lhs_ast
+            } else {
+                rhs_ast
+            };
+            let (value, ty) = self.lower_un_narrowed_if_option(module, other, env)?;
+            if self.python_mode && Self::dynamic_object(&ty) {
+                if !matches!(op, py::CmpOp::Is | py::CmpOp::IsNot) {
+                    return Err(self.err_at(module, line, "cannot compare an opaque value"));
                 }
+                let name = self.fresh_local_name(env, "checked_object");
+                let test = self.build_isinstance_check(
+                    &Expr::Var(name.clone()),
+                    &ty,
+                    &Type::NoneOnly,
+                    line,
+                )?;
+                return Ok(Expr::Let {
+                    var: name,
+                    val: Box::new(value),
+                    body: Box::new(if op == py::CmpOp::IsNot {
+                        Expr::UnaryOp {
+                            op: UnaryOp::Not,
+                            expr: Box::new(test),
+                        }
+                    } else {
+                        test
+                    }),
+                });
             }
-            if matches!(lhs_ast, py::Expr::NoneLiteral(_)) {
-                let (rhs_expr, rhs_ty) = self.lower_un_narrowed_if_option(module, rhs_ast, env)?;
-                if matches!(rhs_ty, Type::Option(_)) {
-                    return Ok(if is_positive_none {
-                        Expr::OptionIsNone(Box::new(rhs_expr))
-                    } else {
-                        Expr::OptionIsSome(Box::new(rhs_expr))
-                    });
-                }
+            if matches!(ty, Type::Option(_)) {
+                return Ok(if matches!(op, py::CmpOp::Is | py::CmpOp::Eq) {
+                    Expr::OptionIsNone(Box::new(value))
+                } else {
+                    Expr::OptionIsSome(Box::new(value))
+                });
             }
         }
 
@@ -1700,6 +1769,16 @@ impl Lowerer {
 
         let (lhs_expr, lhs_ty) = self.lower_expr(module, lhs_ast, env, None)?;
         let (rhs_expr, rhs_ty) = self.lower_expr(module, rhs_ast, env, None)?;
+
+        let rhs_compared = match (&op, &rhs_ty) {
+            (py::CmpOp::In | py::CmpOp::NotIn, Type::Map(key, _)) => key.as_ref(),
+            _ => &rhs_ty,
+        };
+        if self.python_mode
+            && (self.contains_dynamic_object(&lhs_ty) || self.contains_dynamic_object(rhs_compared))
+        {
+            return Err(self.err_at(module, line, "cannot compare an opaque value"));
+        }
 
         // A structural comparison of tags cannot implement Python's
         // True == 1 == 1.0, including inside nested JSON lists and dicts.

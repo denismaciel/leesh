@@ -177,3 +177,136 @@ def test_structural_json_equality_cannot_assume_true_differs_from_one(project: P
         valid=False,
         blocked="equality across tagged numeric variants",
     )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_scalar_projection_preserves_payload(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> str:
+            if isinstance(value, str):
+                clean = value.strip()
+                assert len(clean) {"<=" if valid else "<"} len(value)
+                return clean
+            if isinstance(value, bool):
+                assert isinstance(value, bool)
+            return ""
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_opaque_residual_is_open(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> bool:
+            if value is None:
+                assert not isinstance(value, (str, bool))
+                return False
+            if not isinstance(value, (str, bool)):
+                assert {"value is not None" if valid else "False"}
+            return True
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize(
+    ("expr", "blocked"),
+    [
+        ("value == value", "cannot compare an opaque value"),
+        ("value == None", "cannot compare an opaque value"),
+        ("str(value) == ''", "cannot stringify an opaque value"),
+        ("bool(value)", "PyTruthy"),
+        ("isinstance(value, int)", "runtime class of an opaque value"),
+    ],
+)
+def test_raw_operations_still_blocked(project: Project, expr: str, blocked: str) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> bool:
+            if isinstance(value, str):
+                return True
+            return {expr}
+        """),
+        valid=False,
+        blocked=blocked,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_mapping_and_list_narrowing(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(row: dict[str, object]) -> str:
+            items = row.get("items")
+            if not isinstance(items, list) or not items:
+                return ""
+            first = items[0]
+            if isinstance(first, str):
+                assert len(items) {">" if valid else "=="} 0
+                return first
+            return ""
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize(
+    ("expr", "blocked"),
+    [
+        ("value == value", "cannot compare an opaque value"),
+        ("value is value", "cannot compare an opaque value"),
+        ("[value] == [value]", "cannot compare an opaque value"),
+        ("len(set(value)) > 0", "cannot hash an opaque value"),
+        ('str(value) == ""', "cannot stringify an opaque value"),
+    ],
+)
+def test_dynamic_lists_do_not_gain_equality_or_identity(
+    project: Project, expr: str, blocked: str
+) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> bool:
+            if isinstance(value, list):
+                return {expr}
+            return False
+        """),
+        valid=False,
+        blocked=blocked,
+    )
+
+
+def test_dynamic_list_alias_mutation_is_blocked(project: Project) -> None:
+    verify(
+        project,
+        textwrap.dedent("""\
+        def inspect(value: object) -> bool:
+            if isinstance(value, list) and len(value) > 1:
+                alias = value
+                alias[0] = alias[1]
+                return True
+            return False
+        """),
+        valid=False,
+        blocked="cannot mutate a sequence containing opaque values",
+    )
+
+
+def test_present_mapping_entry_can_still_be_none(project: Project) -> None:
+    verify(
+        project,
+        textwrap.dedent("""\
+        def inspect(row: dict[str, object]) -> bool:
+            if "a" in row:
+                assert row.get("a") is not None
+            return True
+        """),
+        valid=False,
+    )
