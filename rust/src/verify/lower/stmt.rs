@@ -2363,6 +2363,78 @@ impl Lowerer {
             return Err(self.err_at(module, line, "cannot pattern match an opaque value"));
         }
         match pattern {
+            py::Pattern::MatchSequence(sequence) if self.python_mode => {
+                let Type::Tuple(fields) = subj_ty else {
+                    return Err(self.err_node(
+                        module,
+                        pattern.range(),
+                        "sequence pattern requires a fixed tuple",
+                    ));
+                };
+                if sequence.patterns.len() != fields.len() {
+                    return Err(self.err_node(
+                        module,
+                        pattern.range(),
+                        "tuple pattern arity mismatch",
+                    ));
+                }
+                let mut branch = env.clone();
+                let mut bindings = Vec::new();
+                let mut seen = HashSet::new();
+                let mut condition = None;
+                // The caller binds the scrutinee once. Keep each projection
+                // under its own discriminator before extracting payloads.
+                for (index, (pat, ty)) in sequence.patterns.iter().zip(fields).enumerate() {
+                    if let py::Pattern::MatchSingleton(singleton) = pat
+                        && matches!(singleton.value, py::Singleton::True | py::Singleton::False)
+                        && !matches!(ty, Type::Bool)
+                    {
+                        return Err(self.err_node(
+                            module,
+                            pat.range(),
+                            "boolean singleton needs a boolean tuple slot",
+                        ));
+                    }
+                    let projection = Expr::TupleIndex {
+                        target: Box::new(scrut_expr.clone()),
+                        index,
+                    };
+                    let (test, scope, values) = self.lower_match_pattern(
+                        module,
+                        pat,
+                        &projection,
+                        ty,
+                        None,
+                        &branch,
+                        line,
+                    )?;
+                    for (name, _) in &values {
+                        if !seen.insert(name.clone())
+                            || env.has_dafny_name(name)
+                            || matches!(scrut_expr,Expr::Var(id) if id==name)
+                        {
+                            return Err(self.err_node(
+                                module,
+                                pat.range(),
+                                "ambiguous tuple pattern binding",
+                            ));
+                        }
+                    }
+                    branch = scope;
+                    bindings.extend(values);
+                    if let Some(test) = test {
+                        condition = Some(match condition {
+                            Some(prev) => Expr::BinOp {
+                                op: BinOp::And,
+                                left: Box::new(prev),
+                                right: Box::new(test),
+                            },
+                            None => test,
+                        });
+                    }
+                }
+                Ok((condition, branch, bindings))
+            }
             py::Pattern::MatchAs(ma) => {
                 if let Some(inner_pat) = ma.pattern.as_deref() {
                     let (cond, mut branch_env, mut bindings) = self.lower_match_pattern(
