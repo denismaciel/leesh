@@ -136,7 +136,32 @@ impl Lowerer {
                 return Ok(None);
             }
         }
-        let (source, ty) = self.lower_bound_value(module, raw, env, None, None)?;
+        // A missing key selects the empty default. A present key whose
+        // value is None must still fail the parser's list guard.
+        let empty_default = if let Some(inputs) = sequence
+            && let py::Expr::Call(get) = raw
+            && let py::Expr::Attribute(attr) = get.func.as_ref()
+            && attr.attr.as_str() == "get"
+            && let Some(base) = name(&attr.value)
+            && matches!(env.vars.get(base), Some((_, Type::Map(_, v))) if matches!(v.as_ref(), Type::Opaque(n) if n == "PyObject"))
+            && get.arguments.keywords.is_empty()
+            && let [_, default] = get.arguments.args.as_slice()
+            && (matches!(default, py::Expr::List(l) if l.elts.is_empty())
+                || matches!(default, py::Expr::Tuple(t) if t.elts.is_empty() && inputs == Inputs::ListsAndTuples))
+        {
+            let mut lookup = get.clone();
+            lookup.arguments.args.pop();
+            Some(py::Expr::Call(lookup))
+        } else {
+            None
+        };
+        let (source, ty) = self.lower_bound_value(
+            module,
+            empty_default.as_ref().unwrap_or(raw),
+            env,
+            None,
+            None,
+        )?;
         if let Some(inputs) = sequence {
             let kind = self.sequence_class(module, env, raw, &source);
             let (source, ty) = self.coerce_tuple_to_seq_if_unifiable(source, ty, line)?;
@@ -145,7 +170,9 @@ impl Lowerer {
             let mut guards = Vec::new();
             let (ty, path) = match ty {
                 Type::Option(t) => {
-                    guards.push(format!("{var}.Some?"));
+                    if empty_default.is_none() {
+                        guards.push(format!("{var}.Some?"));
+                    }
                     items = Expr::OptionValue(Box::new(items));
                     (*t, format!("{var}.value"))
                 }
@@ -200,6 +227,13 @@ impl Lowerer {
                     expr,
                     loc: Some(self.loc_at(module, line)),
                     body: Box::new(mapped),
+                };
+            }
+            if empty_default.is_some() {
+                mapped = Expr::If {
+                    cond: Box::new(Expr::OptionIsNone(Box::new(Expr::Var(var.clone())))),
+                    then_br: Box::new(Expr::SeqLit(Vec::new())),
+                    else_br: Box::new(mapped),
                 };
             }
             self.tuple_parser_calls

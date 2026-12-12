@@ -110,3 +110,20 @@ def outer(xs: list[int]) -> {result}:
         assert status == 1 and "changes Python sequence class" in output, output
     else:
         assert status == 0 and "1 passed" in output, output
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_collect_empty_default(project: Project, missing: bool) -> None:
+    data = "{}" if missing else '{"k": None}'
+    status, output = check(
+        project,
+        TREE.split("@dataclass")[0]
+        + f"""
+def outer() -> tuple[int, ...]:
+    data: dict[str, object] = {data}
+    values = collect(data.get("k", ()), lambda x: 7)
+    assert len(values) == 0
+    return values
+""",
+    )
+    assert (status == 0) == missing, output
