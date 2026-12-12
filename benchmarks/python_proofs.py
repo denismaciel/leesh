@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -222,6 +223,16 @@ def compare(name: str, before: Outcomes, after: Outcomes) -> int:
         else:
             label = "CHANGE"
         print(f"{label} {name} {target}: {old or 'new'} -> {new or 'removed'}")
+    previous = {key for key, status in before.items() if status == Outcome.PASSED}
+    current = {key for key, status in after.items() if status == Outcome.PASSED}
+    exposed = sum(
+        status == Outcome.FAILED and before.get(key) == Outcome.BLOCKED
+        for key, status in after.items()
+    )
+    print(
+        f"{name} proof changes: {len(current - previous)} gained, "
+        f"{len(previous - current)} lost, {exposed} previously blocked now failing"
+    )
     return regressions
 
 
@@ -288,7 +299,11 @@ def main(argv: list[str] | None = None) -> int:
                 for category, count in ranked[: args.top_blockers]:
                     print(f"  {count:5d}  {category}")
             if threshold is not None and 100 * passed < threshold * len(report.targets):
-                print(f"BELOW TARGET {name}: requires {threshold:g}% verified")
+                gap = math.ceil(threshold * len(report.targets) / 100) - passed
+                print(
+                    f"BELOW TARGET {name}: requires {threshold:g}% verified "
+                    f"({gap} more verified targets needed)"
+                )
                 failed = True
             if args.baseline:
                 failed |= compare(name, baseline[name], report.targets) > 0

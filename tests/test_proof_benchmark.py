@@ -47,6 +47,22 @@ def test_baseline_tracks_individual_targets_not_just_totals(
     assert "on passing targets: 2, on failing targets: 1" in output
     assert "REGRESSION openlexi src/example.py::proof: passed -> empty" in output
     assert "CHANGE openlexi src/example.py::other: empty -> passed" in output
+    assert "1 gained, 1 lost, 0 previously blocked now failing" in output
+
+
+def test_new_failure_is_separate_from_a_lost_proof(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", first="blocked", second="passed", third="empty")
+    baseline = tmp_path / "base"
+    args = ["--coverwatch-report", str(raw)]
+    assert main([*args, "--write-baseline", str(baseline)]) == 0
+    report(raw, first="failed", second="passed", third="empty")
+    assert main([*args, "--baseline", str(baseline)]) == 1
+    assert main([*args, "--min-verified-percent", "80"]) == 1
+    output = capsys.readouterr().out
+    assert "0 gained, 0 lost, 1 previously blocked now failing" in output
+    assert "2 more verified targets needed" in output
 
 
 def test_missing_and_new_failed_targets_are_regressions(
