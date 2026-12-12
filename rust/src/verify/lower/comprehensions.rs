@@ -1428,6 +1428,21 @@ impl Lowerer {
         };
         // A union projection can be direct or wrapped. Its field path is
         // unknown until finalize_unions has seen every standalone use.
+        // A string iterator yields single-character strings. Carry that fact
+        // through the recursive filter and prove it at every call site.
+        let requires = if self.python_mode
+            && *elem_ty == Type::Str
+            && matches!(&iter_expr, Expr::SeqMap {body, ..}
+                if matches!(body.as_ref(), Expr::Slice {start: Some(start), end: Some(end), ..}
+                    if matches!(end.as_ref(), Expr::BinOp {op: BinOp::Add,left,right}
+                        if left == start && matches!(right.as_ref(), Expr::IntLit(1)))))
+        {
+            vec![format!(
+                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> |{xs_name}[{i_name}]| == 1"
+            )]
+        } else {
+            Vec::new()
+        };
         self.filter_specs.insert(
             helper_name.clone(),
             FilterSpec {
@@ -1442,7 +1457,7 @@ impl Lowerer {
             name: helper_name.clone(),
             params,
             ret_ty: ret_ty.clone(),
-            requires: Vec::new(),
+            requires,
             requires_locs: Vec::new(),
             ensures: Vec::new(),
             ensures_locs: Vec::new(),

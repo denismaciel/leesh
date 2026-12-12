@@ -22,6 +22,52 @@ impl Lowerer {
         }
         if self.python_mode {
             let pm = self.loader.get(module);
+            let normalize = pm.imported_call(&call.func, env, "unicodedata", "normalize");
+            if normalize || pm.imported_call(&call.func, env, "unicodedata", "combining") {
+                let bad = || {
+                    VerifyError::new(format!(
+                        "line {line}: expected combining(character) or normalize with a literal NFC, NFD, NFKC or NFKD form"
+                    ))
+                };
+                let name = match call.func.as_ref() {
+                    py::Expr::Name(n) => n,
+                    py::Expr::Attribute(a) => a.value.as_name_expr().ok_or_else(bad)?,
+                    _ => return Err(bad()),
+                };
+                pm.require_unique(name.id.as_str())?;
+                if !call.arguments.keywords.is_empty() {
+                    return Err(bad());
+                }
+                let (callee, compose, text) = match call.arguments.args.as_ref() {
+                    [text] if !normalize => ("Py'Combining", false, text),
+                    [py::Expr::StringLiteral(form), text] if normalize => match form.value.to_str()
+                    {
+                        "NFC" => ("Py'Nfd", true, text),
+                        "NFD" => ("Py'Nfd", false, text),
+                        "NFKC" => ("Py'Nfkd", true, text),
+                        "NFKD" => ("Py'Nfkd", false, text),
+                        _ => return Err(bad()),
+                    },
+                    _ => return Err(bad()),
+                };
+                let (value, ty) = self.lower_expr(module, text, env, Some(&Type::Str))?;
+                let value = self.coerce_expr(value, &ty, &Type::Str, line)?;
+                let result = Expr::Call {
+                    callee: callee.into(),
+                    args: vec![value],
+                };
+                return Ok(if compose {
+                    (
+                        Expr::Call {
+                            callee: "Py'Compose".into(),
+                            args: vec![result],
+                        },
+                        Type::Str,
+                    )
+                } else {
+                    (result, if normalize { Type::Str } else { Type::Int })
+                });
+            }
             let escape = pm.imported_call(&call.func, env, "html", "escape");
             let lines = matches!(call.func.as_ref(), py::Expr::Attribute(a) if a.attr.as_str() == "splitlines");
             if escape || lines {

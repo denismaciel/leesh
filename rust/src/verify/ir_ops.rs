@@ -2402,6 +2402,15 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
     }
     if let Expr::Call { callee, .. } = expr {
         match callee.as_str() {
+            "Py'Combining" | "Py'Nfd" | "Py'Nfkd" | "Py'Compose" => {
+                p.normalization.insert(match callee.as_str() {
+                    "Py'Nfd" => "Canonical",
+                    "Py'Nfkd" => "Compatibility",
+                    "Py'Compose" => "Composition",
+                    _ => "Combining",
+                });
+                p.ascii |= callee != "Py'Combining";
+            }
             "PyAscii" => p.ascii = true,
             "Py'CharAt" => p.char_at = true,
             "PyOrd" => p.ord = true,

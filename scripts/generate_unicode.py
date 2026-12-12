@@ -6,6 +6,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Literal
 
 OUT = Path(__file__).resolve().parents[1] / "rust/src/verify/unicode"
 
@@ -54,6 +55,37 @@ def write(name: str, rows: Iterator[str]) -> None:
     (OUT / f"{name}.txt").write_text(data, encoding="ascii")
 
 
+def decompositions(form: Literal["NFD", "NFKD"]) -> Iterator[str]:
+    # The first scalar counts index records. Offsets are relative to the payload.
+    records: list[str] = []
+    payload: list[str] = []
+    offset = 0
+    for c in scalars():
+        if 0xAC00 <= ord(c) <= 0xD7A3:
+            continue  # Hangul is algorithmic.
+        expansion = unicodedata.normalize(form, c)
+        if c != expansion:
+            records.append(c + chr(offset) + chr(len(expansion)))
+            payload.append(expansion)
+            offset += len(expansion)
+    if max(offset, len(records)) >= 0xD800:
+        raise ValueError("decomposition index exceeds scalar storage")
+    yield chr(len(records))
+    yield from records
+    yield from payload
+
+
+def compositions() -> Iterator[str]:
+    # Direct pairs preserve intermediate starters. The round trip removes
+    # composition exclusions, including non-starter decompositions.
+    for c in scalars():
+        parts = unicodedata.decomposition(c).split()
+        if len(parts) == 2 and not parts[0].startswith("<"):
+            pair = "".join(chr(int(part, 16)) for part in parts)
+            if unicodedata.normalize("NFC", pair) == c:
+                yield pair + c
+
+
 def main() -> None:
     if sys.implementation.name != "cpython" or unicodedata.unidata_version != "16.0.0":
         raise RuntimeError("Run with CPython 3.14 and Unicode 16.0.0")
@@ -61,6 +93,10 @@ def main() -> None:
         write(transform.__name__, mapping(transform))
     for predicate in (str.isalnum, str.isdigit, str.isalpha, str.isdecimal, str.isnumeric):
         write(predicate.__name__, ranges(predicate))
+    write("combining", ranges(unicodedata.combining))
+    write("canonical", decompositions("NFD"))
+    write("compatibility", decompositions("NFKD"))
+    write("composition", iter(sorted(compositions())))
     write("sigma", ranges(sigma_context))
 
 

@@ -121,3 +121,57 @@ def test_quantified_slice_has_a_solver_trigger(project: Project, dafny: str) -> 
     result = project.run("verify", "check", "--auto", "--dafny", dafny, "pairs.py")
     output = result.stdout + result.stderr
     assert result.returncode == 0 and "PASS pairs::consistent" in output, output
+
+
+def test_unicode_normalization(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "norm.py": r"""
+                import unicodedata as u
+                from unicodedata import normalize as norm
+
+                def normalize(s: str) -> tuple[str, str, str, str, int]:
+                    # Reordering, equal-class blocking, exclusions, Hangul, ligatures.
+                    t = s + "A\u030a\u0301!각한글①ﬁa\u0301\u0327a\u0305\u0301ௌÅ𝅗𝅥각"
+                    return (norm("NFD", t), u.normalize("NFC", t),
+                            norm("NFKC", t), norm("NFKD", t), u.combining("\u0301"))
+
+                def fold(s: str) -> str:
+                    chars = norm("NFD", s)
+                    stripped = "".join(c for c in chars if not u.combining(c))
+                    return norm("NFC", stripped).casefold()
+            """
+        }
+    )
+    args = [str(project.root / "norm.py"), "--dafny", dafny, "--samples", "40", "--allow-exec"]
+    assert checked_main(args, binary_path()) == 0
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "norm.py")
+    output = result.stdout + result.stderr
+    assert "PASS norm::fold" in output and "PASS norm::normalize" in output, output
+
+
+def test_unicode_requires_checked_inputs(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "norm.py": """
+                import unicodedata as u
+
+                def unchecked(s: str) -> int:
+                    return u.combining(s)
+
+                def dynamic(s: str) -> str:
+                    return u.normalize(s, s)
+
+                def invalid(s: str) -> str:
+                    return u.normalize("nfc", s)
+
+                def shadow(u: str) -> str:
+                    return u.normalize("NFD", u)
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "norm.py")
+    output = result.stdout + result.stderr
+    assert "FAIL norm::unchecked" in output, output
+    for name in ("dynamic", "invalid", "shadow"):
+        assert f"BLOCKED norm.py::{name}" in output, output

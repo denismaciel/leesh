@@ -72,6 +72,26 @@ fn unicode_tables(p: &PreludeNeeds) -> Vec<(&'static str, &'static str)> {
         return Vec::new();
     }
     [
+        (
+            !p.normalization.is_empty(),
+            "Combining",
+            include_str!("unicode/combining.txt"),
+        ),
+        (
+            p.normalization.contains("Canonical"),
+            "Canonical",
+            include_str!("unicode/canonical.txt"),
+        ),
+        (
+            p.normalization.contains("Compatibility"),
+            "Compatibility",
+            include_str!("unicode/compatibility.txt"),
+        ),
+        (
+            p.normalization.contains("Composition"),
+            "Composition",
+            include_str!("unicode/composition.txt"),
+        ),
         (p.lower_str, "Lower", include_str!("unicode/lower.txt")),
         (p.lower_str, "Sigma", include_str!("unicode/sigma.txt")),
         (p.casefold, "Casefold", include_str!("unicode/casefold.txt")),
@@ -448,6 +468,7 @@ impl Emitter {
             || p.slice_seq
             || p.sort_by
             || p.sort_ints
+            || !p.normalization.is_empty()
             || p.ascii
             || p.char_at
             || p.ord
@@ -563,8 +584,23 @@ impl Emitter {
                 include_str!("unicode/mapping.dfy"),
             ),
             (
-                p.lower_str || p.isalnum || !p.unicode_predicates.is_empty(),
+                p.lower_str
+                    || p.isalnum
+                    || !p.unicode_predicates.is_empty()
+                    || !p.normalization.is_empty(),
                 include_str!("unicode/ranges.dfy"),
+            ),
+            (
+                !p.normalization.is_empty(),
+                include_str!("unicode/combining.dfy"),
+            ),
+            (
+                p.normalization.contains("Canonical") || p.normalization.contains("Compatibility"),
+                include_str!("unicode/decompose.dfy"),
+            ),
+            (
+                p.normalization.contains("Composition"),
+                include_str!("unicode/compose.dfy"),
             ),
             (p.lower_str, include_str!("unicode/lower.dfy")),
             (
@@ -970,6 +1006,16 @@ impl Emitter {
             self.emit_line("  }");
         }
         if p.python_proof {
+            for (form, table) in [("Nfd", "Canonical"), ("Nfkd", "Compatibility")] {
+                if p.normalization.contains(table) {
+                    sep(self);
+                    self.emit_line(format!("  function Py'{form}(s: string): (r: string)"));
+                    self.emit_line("    ensures |r| >= |s|");
+                    self.emit_line(format!(
+                        "  {{ if PyAscii(s) then s else PyDecompose(Ucd.{table}(), s) }}"
+                    ));
+                }
+            }
             for (used, name) in [(p.casefold, "Casefold"), (p.upper_str, "Upper")] {
                 if used {
                     sep(self);

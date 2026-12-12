@@ -212,6 +212,12 @@ The model covers `lower`, `upper`, `casefold`, `ord`, `isascii`, `isalnum`,
 `isalpha`, `isdigit`, `isdecimal` and `isnumeric`. Calling `ord` requires
 proof that the input has exactly one character.
 
+Leesh also models `unicodedata.normalize` with literal `NFC`, `NFD`, `NFKC` and
+`NFKD` forms, and `unicodedata.combining` with a proven single-character input.
+The model orders combining marks across character boundaries and handles
+Hangul syllables algorithmically. Filtered string comprehensions carry the
+single-character guarantee into their generated helpers.
+
 For example, `"ß".casefold()` has length two. Guarding a string with
 `s.isascii()` lets Dafny prove that case conversion preserves its length.
 Dafny checks the lookup algorithm and its bounds. The table contents are
