@@ -469,6 +469,7 @@ impl Emitter {
             || p.sort_by
             || p.sort_ints
             || p.range
+            || p.sha256_hex
             || !p.normalization.is_empty()
             || p.ascii
             || p.char_at
@@ -550,6 +551,7 @@ impl Emitter {
             (p.sort_by, include_str!("sort_by.dfy")),
             (p.sort_ints, include_str!("sort_ints.dfy")),
             (p.range, include_str!("range.dfy")),
+            (p.sha256_hex, include_str!("sha256.dfy")),
             (p.split_all, include_str!("strings/split.dfy")),
             (p.split_words, include_str!("strings/words.dfy")),
             (

@@ -138,6 +138,7 @@ pub struct PreludeNeeds {
     pub sort_by: bool,
     pub sort_ints: bool,
     pub range: bool,
+    pub sha256_hex: bool,
     pub split_all: bool,
     pub split_words: bool,
     pub slice_seq: bool,
