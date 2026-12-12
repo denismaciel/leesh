@@ -6,6 +6,7 @@ pub(super) const SOURCE: &str = include_str!("../../../../leesh-core/src/leesh_c
 
 #[derive(Default)]
 pub(super) struct Contracts {
+    frozen_guards: HashMap<usize, (String, String)>,
     pub(super) records: HashMap<usize, Vec<py::Expr>>,
     pub(super) functions: HashMap<usize, Vec<(String, py::ExprLambda)>>,
 }
@@ -42,6 +43,83 @@ pub(super) fn sequence_check(kind: &str, ty: &Type, x: &str) -> Result<String, V
             "unsupported collection element type or constructor",
         )),
     }
+}
+
+// Only infer a persistent fact from a frozen, generated initializer and a
+// single rejecting integer comparison. Never treat a normalization or an
+// assert (which Python can disable) as a constructor guarantee.
+fn frozen_guard(pm: &ParsedModule, c: &py::StmtClassDef) -> Option<(String, String)> {
+    let [decorator] = c.decorator_list.as_slice() else {
+        return None;
+    };
+    let dec = decorator.expression.as_call_expr()?;
+    let name = dec.func.as_name_expr()?.id.as_str();
+    pm.require_unique(name).ok()?;
+    if c.arguments.is_some()
+        || c.type_params.is_some()
+        || !pm.imported_call(&dec.func, &LocalEnv::default(), "dataclasses", "dataclass")
+        || !dec.arguments.args.is_empty()
+    {
+        return None;
+    }
+    let mut frozen = false;
+    let mut slots = false;
+    for kw in &dec.arguments.keywords {
+        match kw.arg.as_deref()? {
+            "frozen" if !frozen && matches!(&kw.value, py::Expr::BooleanLiteral(b) if b.value) => {
+                frozen = true
+            }
+            "slots" if !slots && matches!(&kw.value, py::Expr::BooleanLiteral(_)) => slots = true,
+            _ => return None,
+        }
+    }
+    let [fields @ .., py::Stmt::FunctionDef(hook)] = c.body.as_slice() else {
+        return None;
+    };
+    if !frozen
+        || hook.name.as_str() != "__post_init__"
+        || hook.is_async
+        || !hook.decorator_list.is_empty()
+        || hook.type_params.is_some()
+        || hook.parameters.len() != 1
+        || !matches!(hook.parameters.args.as_slice(), [p] if p.parameter.name.as_str() == "self" && p.default.is_none())
+        || fields.iter().any(|s| {
+            !is_docstring_stmt(s)
+                && !matches!(s, py::Stmt::AnnAssign(a) if a.value.is_none()
+            && matches!(a.target.as_ref(),py::Expr::Name(n) if !n.id.as_str().starts_with("__")))
+        })
+    {
+        return None;
+    }
+    let [py::Stmt::If(branch)] = hook.body.as_slice() else {
+        return None;
+    };
+    if !branch.elif_else_clauses.is_empty()
+        || !matches!(branch.body.as_slice(), [py::Stmt::Raise(_)])
+        || py::helpers::any_over_body(&hook.body, |e| {
+            matches!(e, py::Expr::Yield(_) | py::Expr::YieldFrom(_))
+        })
+    {
+        return None;
+    }
+    let test = branch.test.as_compare_expr()?;
+    let [py::Expr::Attribute(attr), py::Expr::NumberLiteral(n)] = test.operands.as_ref() else {
+        return None;
+    };
+    if attr.value.as_name_expr()?.id.as_str() != "self" {
+        return None;
+    }
+    let py::Number::Int(bound) = &n.value else {
+        return None;
+    };
+    let op = match test.ops.as_ref() {
+        [py::CmpOp::LtE] => ">",
+        [py::CmpOp::Lt] => ">=",
+        [py::CmpOp::GtE] => "<",
+        [py::CmpOp::Gt] => "<=",
+        _ => return None,
+    };
+    Some((attr.attr.to_string(), format!("{op} {bound}")))
 }
 
 pub(super) fn prepare(pm: &mut ParsedModule) -> Result<(), VerifyError> {
@@ -99,6 +177,11 @@ pub(super) fn prepare(pm: &mut ParsedModule) -> Result<(), VerifyError> {
                 c.body
                     .retain(|stmt| !matches!(stmt, py::Stmt::FunctionDef(_)));
                 pm.runtime.records.insert(idx, checks);
+            }
+            py::Stmt::ClassDef(c) => {
+                if let Some(guard) = frozen_guard(pm, c) {
+                    pm.runtime.frozen_guards.insert(idx, guard);
+                }
             }
             py::Stmt::FunctionDef(f) if !f.decorator_list.is_empty() => {
                 let mut contracts = vec![];
@@ -199,6 +282,84 @@ impl Lowerer {
             .collect()
     }
 
+    // Instantiate each predicate at its actual path. Reuse the same checks
+    // for requires and ensures so every call and return must establish them.
+    fn record_refinements(
+        &mut self,
+        ty: &Type,
+        path: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Result<Vec<String>, VerifyError> {
+        let mut checks = Vec::new();
+        match ty {
+            Type::Dataclass(dc) => {
+                let Some(meta) = self.dataclass_meta.get(dc) else {
+                    return Ok(checks);
+                };
+                // Do not infer facts below a recursive back-edge. Remove the
+                // mark on exit so repeated fields get independent predicates.
+                if !visiting.insert(dc.clone()) {
+                    return Ok(checks);
+                }
+                let fields: Vec<_> = meta
+                    .fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.ty.clone()))
+                    .collect();
+                for (field, child) in fields {
+                    checks.extend(self.record_refinements(
+                        &child,
+                        &format!("{path}.{field}"),
+                        visiting,
+                    )?);
+                }
+                if let Some(meta) = self.dataclass_meta.get(dc)
+                    && let Some(pm) = self.loader.modules.get(&meta.module)
+                {
+                    if let Some((field, comparison)) =
+                        pm.runtime.frozen_guards.get(&meta.class_stmt_idx)
+                        && let Some(f) = meta
+                            .fields
+                            .iter()
+                            .find(|f| f.py_name == *field && f.ty == Type::Int && f.init)
+                    {
+                        checks.push(format!("{path}.{} {comparison}", f.name));
+                    }
+                    checks.extend(self.runtime_invariants(dc, path)?);
+                }
+                visiting.remove(dc);
+            }
+            Type::Tuple(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    checks.extend(self.record_refinements(
+                        child,
+                        &format!("{path}.{i}"),
+                        visiting,
+                    )?);
+                }
+            }
+            Type::Seq(inner) => {
+                // The apostrophe is not a Python identifier character.
+                let i = format!("record'{}", path.len());
+                for check in self.record_refinements(inner, &format!("{path}[{i}]"), visiting)? {
+                    checks.push(format!("(forall {i} :: 0 <= {i} < |{path}| ==> ({check}))"));
+                }
+            }
+            Type::Option(inner) | Type::Result(inner, _) => {
+                let variant = if matches!(ty, Type::Option(_)) {
+                    "Some"
+                } else {
+                    "Ok"
+                };
+                for check in self.record_refinements(inner, &format!("{path}.value"), visiting)? {
+                    checks.push(format!("({path}.{variant}? ==> ({check}))"));
+                }
+            }
+            _ => {}
+        }
+        Ok(checks)
+    }
+
     pub(super) fn runtime_contracts(
         &mut self,
         meta: &FnMeta,
@@ -234,12 +395,22 @@ impl Lowerer {
             spec.ensures.push(check);
             spec.ensures_lines.push(line);
         }
-        for p in &meta.params {
-            if let Type::Dataclass(dc) = &p.ty {
-                for predicate in self.runtime_invariants(dc, &p.name)? {
+        if self
+            .loader
+            .modules
+            .values()
+            .any(|m| !m.runtime.records.is_empty() || !m.runtime.frozen_guards.is_empty())
+        {
+            let mut visiting = HashSet::new();
+            for p in &meta.params {
+                for predicate in self.record_refinements(&p.ty, &p.name, &mut visiting)? {
                     spec.requires.push(predicate);
                     spec.requires_lines.push(line);
                 }
+            }
+            for predicate in self.record_refinements(&meta.ret_ty, "result", &mut visiting)? {
+                spec.ensures.push(predicate);
+                spec.ensures_lines.push(line);
             }
         }
         let Some(contracts) = self
