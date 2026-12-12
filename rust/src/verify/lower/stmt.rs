@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod walrus;
+
 pub(super) type LoweredMatchPattern = (Option<Expr>, LocalEnv, Vec<(String, Expr)>);
 
 fn filter_branch_asserts(
@@ -790,6 +792,19 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        if let Some((assignment, branch)) = self.split_walrus(module, stmt, env)? {
+            let mut continuation = vec![&branch];
+            continuation.extend_from_slice(rest);
+            return self.lower_stmt_core(
+                module,
+                &assignment,
+                &continuation,
+                env,
+                ret_ty,
+                inline_asserts,
+                stmt_line,
+            );
+        }
         if self.is_assert_never_stmt(module, stmt, env)
             || matches!(stmt, py::Stmt::Assert(a)
                 if matches!(a.test.as_ref(), py::Expr::BooleanLiteral(b) if !b.value))

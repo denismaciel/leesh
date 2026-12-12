@@ -545,6 +545,22 @@ impl Lowerer {
                 return Ok(out);
             }
 
+            let split = self.split_walrus(module, stmt, env)?;
+            let stmt = if let Some((assignment, branch)) = &split {
+                out.extend(self.lower_method_stmts(
+                    module,
+                    &[assignment],
+                    env,
+                    ret_ty,
+                    &[],
+                    stmt_line,
+                    stmt_line,
+                    in_loop,
+                )?);
+                branch
+            } else {
+                stmt
+            };
             let lifted = self.lift_nested_calls(module, stmt, env, &mut out)?;
             let stmt = lifted.as_ref().unwrap_or(stmt);
             if self.python_mode

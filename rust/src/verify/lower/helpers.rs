@@ -823,6 +823,7 @@ pub(super) fn collect_direct_callees_in_expr(expr: &py::Expr, out: &mut Vec<Stri
             collect_direct_callees_in_expr(&b.left, out);
             collect_direct_callees_in_expr(&b.right, out);
         }
+        py::Expr::Named(n) => collect_direct_callees_in_expr(&n.value, out),
         py::Expr::UnaryOp(u) => collect_direct_callees_in_expr(&u.operand, out),
         py::Expr::If(i) => {
             collect_direct_callees_in_expr(&i.test, out);
@@ -1839,6 +1840,7 @@ pub(super) fn collect_attr_calls_in_expr(expr: &py::Expr, out: &mut Vec<(Vec<Str
             collect_attr_calls_in_expr(&i.body, out);
             collect_attr_calls_in_expr(&i.orelse, out);
         }
+        py::Expr::Named(n) => collect_attr_calls_in_expr(&n.value, out),
         py::Expr::UnaryOp(u) => collect_attr_calls_in_expr(&u.operand, out),
         py::Expr::BinOp(b) => {
             collect_attr_calls_in_expr(&b.left, out);
