@@ -62,6 +62,7 @@ mod object_returns;
 mod order;
 mod parser;
 mod patterns;
+mod pop;
 mod results;
 mod selection;
 mod sequence_class;

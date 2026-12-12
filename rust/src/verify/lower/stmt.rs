@@ -818,6 +818,38 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        if self.python_mode
+            && let py::Stmt::Assign(assign) = stmt
+            && pop::candidate(&assign.value)
+        {
+            let mut next = env.clone();
+            let mut bindings = Vec::new();
+            if let Some(rewritten) = self.lower_pop(
+                module,
+                assign,
+                &mut next,
+                pop::Bindings::Function(&mut bindings),
+                stmt_line,
+            )? {
+                let mut body = self.lower_stmt_core(
+                    module,
+                    &py::Stmt::Assign(rewritten),
+                    rest,
+                    &next,
+                    ret_ty,
+                    inline_asserts,
+                    stmt_line,
+                )?;
+                for (var, value) in bindings.into_iter().rev() {
+                    body = Expr::Let {
+                        var,
+                        val: Box::new(value),
+                        body: Box::new(body),
+                    };
+                }
+                return Ok(body);
+            }
+        }
         if let Some((assignment, branch)) = self.split_walrus(module, stmt, env)? {
             let mut continuation = vec![&branch];
             continuation.extend_from_slice(rest);

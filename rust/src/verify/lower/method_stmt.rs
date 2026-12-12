@@ -6,8 +6,27 @@ pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
 
 #[path = "bucket_record.rs"]
 mod bucket_record;
-#[path = "set_hint.rs"]
-mod set_hint;
+#[path = "bucket_relation.rs"]
+mod bucket_relation;
+#[path = "collection_hint.rs"]
+mod collection_hint;
+
+// Python's and/or return operands. Predicate lowering erases their original
+// types, so require known boolean alternatives before using the result as a bit.
+fn boolean_alternatives(expr: &py::Expr, env: &LocalEnv, operand: bool) -> bool {
+    match expr {
+        py::Expr::BoolOp(b) => b.values.iter().all(|v| boolean_alternatives(v, env, true)),
+        py::Expr::If(i) => {
+            boolean_alternatives(&i.body, env, operand)
+                && boolean_alternatives(&i.orelse, env, operand)
+        }
+        _ if !operand => true, // Checked by the lowered RHS type.
+        py::Expr::BooleanLiteral(_) | py::Expr::Compare(_) => true,
+        py::Expr::UnaryOp(u) => u.op == py::UnaryOp::Not,
+        py::Expr::Name(n) => matches!(env.vars.get(n.id.as_str()), Some((_, Type::Bool))),
+        _ => false,
+    }
+}
 
 fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
     match ty {
@@ -713,6 +732,8 @@ impl Lowerer {
                     return Ok(out);
                 }
                 py::Stmt::Assign(assign) => {
+                    let popped = self.pop_assignment(module, assign, env, &mut out, stmt_line)?;
+                    let assign = popped.as_ref().unwrap_or(assign);
                     if assign.targets.len() != 1 {
                         return Err(VerifyError::new(format!(
                             "line {stmt_line}: chained assignments are not supported"
@@ -799,7 +820,14 @@ impl Lowerer {
                             } else {
                                 let expected =
                                     env.vars.get(target_py).map(|(_, t)| t.clone()).or_else(|| {
-                                        set_hint::infer(self, env, target_py, &assign.value, rest)
+                                        collection_hint::infer(
+                                            self,
+                                            module,
+                                            env,
+                                            target_py,
+                                            &assign.value,
+                                            rest,
+                                        )
                                     });
                                 let (val_expr, val_ty) = self.lower_bound_value(
                                     module,
@@ -992,8 +1020,13 @@ impl Lowerer {
                                         self.lower_expr(module, &sub.slice, env, Some(&k_ty))?;
                                     let k_expr =
                                         self.coerce_expr(k_expr, &k_actual, &k_ty, stmt_line)?;
-                                    let (v_expr, v_actual) =
-                                        self.lower_expr(module, &assign.value, env, Some(&v_ty))?;
+                                    let (v_expr, v_actual) = self.lower_bound_value(
+                                        module,
+                                        &assign.value,
+                                        env,
+                                        Some(&v_ty),
+                                        None,
+                                    )?;
                                     let v_expr =
                                         self.coerce_expr(v_expr, &v_actual, &v_ty, stmt_line)?;
                                     out.push(Stmt::Assign {
@@ -1185,7 +1218,11 @@ impl Lowerer {
                     if self.python_mode && matches!(target_ty, Type::Seq(_) | Type::Set(_)) {
                         mutations::augmented(self, module, stmt.range(), &target_ty)?;
                     }
+                    let boolean = self.python_mode && target_ty == Type::Bool;
                     let op = match aug.op {
+                        py::Operator::BitOr if boolean => BinOp::Or,
+                        py::Operator::BitAnd if boolean => BinOp::And,
+                        py::Operator::BitXor if boolean => BinOp::Ne,
                         py::Operator::Add => BinOp::Add,
                         py::Operator::Sub => BinOp::Sub,
                         py::Operator::Mult => BinOp::Mul,
@@ -1195,7 +1232,25 @@ impl Lowerer {
                             )));
                         }
                     };
-                    let rhs_expr = if target_ty == Type::Date
+                    let rhs_expr = if matches!(op, BinOp::And | BinOp::Or | BinOp::Ne) {
+                        let (rhs, ty) =
+                            self.lower_bound_value(module, &aug.value, env, None, None)?;
+                        if ty != Type::Bool || !boolean_alternatives(&aug.value, env, false) {
+                            return Err(VerifyError::new(format!(
+                                "line {stmt_line}: boolean augmented assignment requires boolean operands"
+                            )));
+                        }
+                        // Unlike Dafny && and ||, Python bitwise operations always
+                        // evaluate the RHS, including its proof obligations.
+                        let name = self.fresh_local_name(env, &format!("bit_rhs_{stmt_line}"));
+                        env.declared_in_method.insert(name.clone());
+                        out.push(Stmt::VarDecl {
+                            var: name.clone(),
+                            ty: Some(Type::Bool),
+                            val: rhs,
+                        });
+                        Expr::Var(name)
+                    } else if target_ty == Type::Date
                         && matches!(aug.op, py::Operator::Add | py::Operator::Sub)
                     {
                         if let Some(td_expr) = self.try_lower_timedelta_for(
@@ -1569,7 +1624,9 @@ impl Lowerer {
                 let inferred = inferred_invariants(before, guard, body).unwrap_or_default();
                 let row = row_length(before, body);
                 let buckets = if self.python_mode {
-                    mutations::map_invariants(stmt, env)
+                    let mut checks = mutations::map_invariants(stmt, env);
+                    checks.extend(bucket_relation::infer(self, stmt, env));
+                    checks
                 } else {
                     Default::default()
                 };
@@ -2953,7 +3010,7 @@ impl Lowerer {
                 });
                 (Expr::Var(tmp), m_ret)
             } else {
-                self.lower_expr(module, &mattr.value, env, None)?
+                self.lower_bound_value(module, &mattr.value, env, None, None)?
             };
             let Type::Map(mk_ty, mv_ty) = map_ty else {
                 return Err(self.err_at(

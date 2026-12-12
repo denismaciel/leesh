@@ -86,7 +86,7 @@ struct Writes<'a> {
 
 // Only a standalone operation with a newly constructed empty list can
 // preserve the identity of every bucket under immutable map updates.
-fn bucket_append(stmt: &py::Stmt) -> Option<(&py::Expr, &py::Expr, &py::Expr)> {
+pub(super) fn bucket_append(stmt: &py::Stmt) -> Option<(&py::Expr, &py::Expr, &py::Expr)> {
     let py::Stmt::Expr(e) = stmt else { return None };
     let py::Expr::Call(append) = e.value.as_ref() else {
         return None;
@@ -596,4 +596,58 @@ pub(super) fn augmented(
         WriteKind::List
     };
     validate(lowerer, module, f, Some((range, kind)))
+}
+
+// A pop assignment has no deferred operands, so only statements between
+// the dominating allocation and this top-level write can expose the map.
+// The caller proves that the initializer actually creates a new dictionary.
+pub(super) fn pop_initializer(
+    lowerer: &Lowerer,
+    module: &str,
+    range: TextRange,
+    container: &str,
+) -> Result<py::Expr, VerifyError> {
+    let invalid = || lowerer.err_node(module, range, "pop requires a fresh local dictionary");
+    let (f, end) = lowerer
+        .loader
+        .get(module)
+        .stmts
+        .iter()
+        .find_map(|stmt| {
+            let py::Stmt::FunctionDef(f) = stmt else {
+                return None;
+            };
+            let end = f.body.iter().position(|s| s.range() == range)?;
+            Some((f, end))
+        })
+        .ok_or_else(invalid)?;
+    let (start, init) = f.body[..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, s)| initializer(s, container).map(|rhs| (i, rhs)))
+        .ok_or_else(invalid)?;
+    if f.parameters.iter().any(|p| p.name().as_str() == container)
+        || py::helpers::any_over_body(
+            &f.body[..=start],
+            |e| matches!(e,py::Expr::Name(n) if n.id.as_str()==container && n.ctx==py::ExprContext::Load),
+        )
+    {
+        return Err(invalid());
+    }
+    let mut uses = Uses {
+        container,
+        builtin: &|_| false,
+        reject_capture: false,
+        escape: None,
+    };
+    uses.visit_body(&f.body[start + 1..end]);
+    if let Some(at) = uses.escape {
+        return Err(lowerer.err_node(
+            module,
+            at,
+            "possible alias or rebinding before dictionary pop",
+        ));
+    }
+    Ok(init.clone())
 }
