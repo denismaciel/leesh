@@ -316,6 +316,19 @@ defaults or explicit contracts. For a loop that returns the first matching
 string and raises `ValueError` on a miss, Leesh checks membership in the
 choices. A dynamic input must also be proved to be text.
 
+Leesh also recognizes a runtime container guard followed by
+`return tuple(parse(item) for item in raw)`. The callback can be a
+classmethod such as `cls.from_data`. Dafny checks each recursive call for
+termination. Iteration requires a list or tuple accepted by the guard.
+Set iteration order stays unsupported. The result retains its Python
+tuple type.
+
+A dataclass constructor can unpack a single dictionary comprehension
+over distinct literal field names, for example
+`Address(**{k: text(data.get(k)) for k in ("city", "state")})`.
+The parser must resolve to a workspace function. Leesh checks each call
+and keeps the normal constructor checks.
+
 For a pure helper that can raise, a caller can propagate a compatible error.
 Otherwise Leesh checks success before accessing the returned value in direct
 assignments, returns and their bound arguments. This includes selected
@@ -323,6 +336,12 @@ conditional branches, enum constructor inputs, dataclass fields, Boolean
 enum payloads and date calls to `isoformat()` and `weekday()`. Bind the
 call before testing its result in a condition. Arbitrarily nested raising
 expressions remain unsupported.
+
+A single protected return or assignment can catch a workspace helper's
+`ValueError`. The success path uses the returned value. The error path
+executes the fallback with the original locals. Leesh checks that the
+handler can catch that exception, including for UUID and enum parsing.
+Exception groups and handlers that bind the exception remain unsupported.
 
 Supported `ValueError` subclasses preserve their concrete class and message
 through propagation. Selected structured constructors also preserve error
@@ -333,6 +352,12 @@ behavior before combining exceptions in one result.
 Leesh blocks incompatible exception families
 in a single result and refuses to discard additional arguments or an
 explicit cause. Other exception types use a simpler message model.
+
+For `groups.setdefault(key, []).append(item)`, the key can be a frozen
+dataclass with generated equality and hashing over scalar fields.
+A fresh set can consume a simple field projection such as
+`seen.update(row.identifier for row in rows)` when the values are
+hashable and the generator cannot observe updates to the destination.
 
 Fresh collections can be tested for truth, copied with an unshadowed builtin
 or consumed by a supported immediate generator. Capturing a collection for

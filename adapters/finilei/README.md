@@ -15,7 +15,7 @@ edition 2024. From the Leesh source root, run
 mkdir -p "$HOME/.local/bin"
 adapters/finilei/build.sh /path/to/finilei "$HOME/.local/bin/leesh-finilei"
 export LEESH_FINILEI_ADAPTER="$HOME/.local/bin/leesh-finilei"
-uv run pytest -q tests/test_verify_finilei{,_structs,_lists,_text}.py
+uv run pytest -q tests/test_verify_finilei{,_structs,_lists,_text,_parse_int}.py
 ```
 
 If the test interpreter has the Finilei 0.6.0 wheel installed, the suite
@@ -61,6 +61,14 @@ The wrapper can live in an imported module. Leesh checks the wrapper body,
 parameter names and import binding. Both arguments must be string literals.
 Ambiguous files, shadowed names, unsupported functions and arbitrary dynamic
 loaders stay blocked. The Finilei compiler resolves the rule's own imports.
+
+## Decimal integers
+
+`std.text.parse_int` accepts an optional leading minus and one or more
+ASCII digits. Invalid input returns `Nothing`. The adapter generates a
+recursive fold over shorter prefixes, with arbitrary precision and a
+separate sign step. Dafny checks termination and indexing. Integer
+remainder accepts a positive literal divisor.
 
 ## Structs and lists
 
