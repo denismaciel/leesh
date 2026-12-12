@@ -163,7 +163,7 @@ def FiniFoldParseInt(text: str, /) -> {some} | {none}:
         }
         let value = self.variant(p, id, index, args)?;
         Ok(format!(
-            "def {name}({}) -> {ty}:\n    return {value}\n",
+            "# Finilei variant\ndef {name}({}) -> {ty}:\n    return {value}\n",
             params.join(", ")
         ))
     }

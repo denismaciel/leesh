@@ -10,6 +10,26 @@ fn component(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
 }
 
+// A plain exported function can return the very same constructor call.
+// Require explicit adapter provenance as well as a direct generated call.
+fn public_variant(pm: &ParsedModule, attr: &str) -> Option<usize> {
+    pm.require_unique(attr).ok()?;
+    let py::Stmt::FunctionDef(f) = &pm.stmts[*pm.functions.get(attr)?] else {
+        return None;
+    };
+    if !pm.source[..f.range.start().to_usize()].ends_with("# Finilei variant\n") {
+        return None;
+    }
+    let [py::Stmt::Return(ret)] = f.body.as_slice() else {
+        return None;
+    };
+    let call = ret.value.as_deref()?.as_call_expr()?;
+    let name = call.func.as_name_expr()?.id.as_str();
+    pm.require_unique(name).ok()?;
+    name.starts_with("FiniVariant")
+        .then_some(*pm.classes.get(name)?)
+}
+
 fn wrapper(pm: &ParsedModule, idx: usize) -> bool {
     let py::Stmt::FunctionDef(f) = &pm.stmts[idx] else {
         return false;
@@ -322,13 +342,6 @@ impl Lowerer {
             return Ok(None);
         };
         let attr = a.attr.as_str();
-        let opposite = match attr {
-            "Some" => "FiniNothing",
-            "Nothing" => "FiniSome",
-            "Ok" => "FiniErr",
-            "Err" => "FiniOk",
-            _ => return Ok(None),
-        };
         let root = n.id.as_str();
         self.resolve_finilei(module, root)?;
         let pm = self.loader.get(module);
@@ -349,7 +362,31 @@ impl Lowerer {
                 .as_slice(),
             ty => std::slice::from_ref(ty),
         };
-        let prefix = format!("Fini{attr}");
+        let (prefix, opposite) = match attr {
+            "Some" => ("FiniSome", "FiniNothing"),
+            "Nothing" => ("FiniNothing", "FiniSome"),
+            "Ok" => ("FiniOk", "FiniErr"),
+            "Err" => ("FiniErr", "FiniOk"),
+            _ => {
+                let Some(class) = public_variant(self.loader.get(path), attr) else {
+                    return Ok(None);
+                };
+                for ty in members {
+                    if let Type::Dataclass(name) = ty
+                        && let Some(meta) = self.dataclass_meta.get(name)
+                        && &meta.module == path
+                        && meta.class_stmt_idx == class
+                    {
+                        return Ok(Some(vec![ty.clone()]));
+                    }
+                }
+                return Err(self.err_node(
+                    module,
+                    node.range(),
+                    "variant does not belong to this Finilei subject",
+                ));
+            }
+        };
         let mut targets = vec![];
         for ty in members {
             if let Type::Dataclass(name) = ty
@@ -357,7 +394,7 @@ impl Lowerer {
                 && &meta.module == path
                 && let py::Stmt::ClassDef(class) = &self.loader.get(path).stmts[meta.class_stmt_idx]
             {
-                if class.name.as_str().starts_with(&prefix) {
+                if class.name.as_str().starts_with(prefix) {
                     targets.push(ty.clone());
                 } else if members.len() == 1 && class.name.as_str().starts_with(opposite) {
                     // A specialized caller can pass a single known wrapper.

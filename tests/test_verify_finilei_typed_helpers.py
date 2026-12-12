@@ -9,6 +9,19 @@ import pytest
 from conftest import Project
 
 RULES = """\
+pub enum Verdict:
+    Empty
+    Found(count: Int)
+
+pub def verdict(n: Int) -> Verdict:
+    if n > 0:
+        Found(n)
+    else:
+        Empty
+
+pub def alias(n: Int) -> Verdict:
+    Found(n)
+
 pub def echo(x: Option[String]) -> Option[String]:
     x
 
@@ -19,6 +32,7 @@ pub def number(x: Option[Int]) -> Option[Int]:
 CLIENT = """\
 from loader import load_rules
 rules = load_rules("policies", "validation")
+other = load_rules("policies", "other")
 
 def digits(x: object) -> str | None:
     if isinstance(x, rules.Some):
@@ -48,6 +62,7 @@ def load_rules(package: str, name: str):
     return importlib.import_module(f"{package}.{name}")
 """,
             "policies/validation.fini": RULES,
+            "policies/other.fini": RULES,
             "test_wrappers.py": CLIENT + body,
         }
     )
@@ -110,3 +125,36 @@ def test_checked() -> None:
 """,
     )
     assert "1 failed" in output and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_variant_constructor_identity(project: Project, valid: bool) -> None:
+    output = verify(
+        project,
+        f"""
+def count(n: int) -> int:
+    result = rules.verdict(n)
+    if isinstance(result, rules.Found):
+        return result.count
+    if isinstance(result, rules.Empty):
+        return 0
+    return -1
+
+def test_count(n: int) -> None:
+    assert count(n) == (n if n > 0 else {0 if valid else 1})
+""",
+    )
+    assert ("1 passed" if valid else "1 failed") in output, output
+
+
+@pytest.mark.parametrize("target", ["rules.alias", "other.Found", "rules.FiniVariant0V1"])
+def test_non_constructor_or_foreign_variant(project: Project, target: str) -> None:
+    output = verify(
+        project,
+        f"""
+def test_reject(n: int) -> None:
+    result = rules.verdict(n)
+    assert isinstance(result, {target}) == (n > 0)
+""",
+    )
+    assert "1 blocked" in output, output
