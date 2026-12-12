@@ -17,6 +17,7 @@ impl Lowerer {
         let binding = match expr {
             py::Expr::Call(call) => call.arguments.range(),
             py::Expr::If(branch) => branch.range(),
+            py::Expr::DictComp(comp) => comp.range(),
             py::Expr::Attribute(field) => field.range(),
             _ => return self.lower_expr(module, expr, env, expected),
         };

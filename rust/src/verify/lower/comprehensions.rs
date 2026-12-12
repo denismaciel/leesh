@@ -332,8 +332,20 @@ impl Lowerer {
             && let py::Expr::Name(k_out) = dc_key
             && k_out.id.as_str() == k_target.id.as_str()
             && k_target.id.as_str() != "_"
+            // A filtered key can change representation, e.g. PyText(s) to
+            // s. The general path lowers the key in the narrowed environment.
+            && !(self.python_mode && comp.ifs.iter().any(|test| {
+                matches!(test, py::Expr::Call(c)
+                    if c.func.as_name_expr().is_some_and(|f| f.id.as_str() == "isinstance")
+                    && matches!(c.arguments.args.first(), Some(py::Expr::Name(n)) if n.id == k_target.id))
+            }))
         {
-            let (raw_map, raw_map_ty) = self.lower_expr(module, &iter_attr.value, env, None)?;
+            let eager = self.python_mode && env.bound_arguments == Some(dc.range());
+            let (raw_map, raw_map_ty) = if eager {
+                self.lower_bound_value(module, &iter_attr.value, env, None, None)?
+            } else {
+                self.lower_expr(module, &iter_attr.value, env, None)?
+            };
             let Type::Map(mk_ty, mv_ty) = raw_map_ty else {
                 return Err(self.err_at(
                     module,
@@ -361,7 +373,11 @@ impl Lowerer {
             }
             let (cond, bindings) =
                 self.comprehension_filters(module, comp, &[dc_key, &dc.value], &mut inner_env)?;
-            let (raw_val, raw_val_ty) = self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+            let (raw_val, raw_val_ty) = if eager {
+                self.lower_bound_value(module, &dc.value, &inner_env, v_exp, None)?
+            } else {
+                self.lower_expr(module, &dc.value, &inner_env, v_exp)?
+            };
             let raw_val = bindings.project(raw_val);
             let (val_expr, val_ty) = if let Some(ev) = v_exp {
                 (
@@ -1157,6 +1173,14 @@ impl Lowerer {
             self.set_iterable(module, &comp.iter, env, line)?
         } else {
             self.generator_iterable(module, &comp.iter, env, line)?
+        };
+        // Quantification over dictionary keys is order independent. Keep
+        // sequence generators separate so they cannot inherit set ordering.
+        let (iter_expr, iter_ty) = match iter_ty {
+            Type::Map(key, _) if self.python_mode && matches!(kind, GeneratorBody::Predicate) => {
+                (Expr::MapKeys(Box::new(iter_expr)), Type::Set(key))
+            }
+            ty => (iter_expr, ty),
         };
         // Distinct Dafny-only identifiers prevent shadowing a previous target,
         // including tuple components and Python's ordinary variable named "_".

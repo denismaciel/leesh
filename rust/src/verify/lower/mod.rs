@@ -55,6 +55,7 @@ mod helpers;
 mod imports;
 mod inspect;
 mod lambda;
+mod map_projection;
 mod method_stmt;
 mod mutations;
 mod nested;
@@ -1951,7 +1952,7 @@ impl Lowerer {
             return Ok(false);
         }
 
-        let (func, fn_spec) = {
+        let (mut func, fn_spec) = {
             let pm = self.loader.get(module);
             let func = Self::get_fn_def_stmt(pm, stmt_idx, class_body_idx).clone();
             let def_line = pm.line_index.line_of(func.name.range().start().to_usize());
@@ -1981,6 +1982,13 @@ impl Lowerer {
             return Ok(false);
         }
 
+        if self.python_mode && stmts_have_imperative_construct(&func.body) {
+            let pm = self.loader.get(module);
+            let original = Self::get_fn_def_stmt(pm, stmt_idx, class_body_idx);
+            if pm.specs.inline_specs.is_empty() {
+                map_projection::normalize(&original.body, &mut func.body);
+            }
+        }
         let mut is_method = stmts_have_imperative_construct(&func.body);
         if !is_method {
             is_method = self.compute_body_calls_method(module, &func, None, visiting)?;
@@ -2304,7 +2312,7 @@ impl Lowerer {
         self.current_fn_name = meta.name.clone();
         self.helper_counter = 0;
 
-        let (func, mut fn_spec, inline_specs, def_line, fn_end_line) = {
+        let (mut func, mut fn_spec, inline_specs, def_line, fn_end_line) = {
             let pm = self.loader.get(&meta.module);
             let func = Self::get_fn_def_stmt(pm, meta.stmt_idx, meta.class_body_idx).clone();
             let def_line = pm.line_index.line_of(func.name.range().start().to_usize());
@@ -2334,6 +2342,11 @@ impl Lowerer {
         }
         if self.python_mode {
             mutations::validate(self, &meta.module, &func, None)?;
+            let pm = self.loader.get(&meta.module);
+            if pm.specs.inline_specs.is_empty() && !meta.is_method {
+                let original = Self::get_fn_def_stmt(pm, meta.stmt_idx, meta.class_body_idx);
+                map_projection::normalize(&original.body, &mut func.body);
+            }
         }
         let spec_ctx = self.build_spec_ctx(&meta.params, &meta.ret_ty, None);
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);

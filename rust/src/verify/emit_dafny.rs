@@ -2192,10 +2192,15 @@ impl Emitter {
                 target,
                 field_name,
                 is_merged,
-                ..
+                union_name,
+                ctor_name,
             } => {
                 if *is_merged {
                     self.fmt_expr(target, parent_prec)
+                } else if field_name.is_empty() && union_name == "PyObject" {
+                    // Generated postconditions are rendered before union rewriting.
+                    let field = super::ir_ops::object_or_union_field(union_name, ctor_name);
+                    format!("{}.{field}", self.fmt_expr(target, 7))
                 } else {
                     format!("{}.{field_name}", self.fmt_expr(target, 7))
                 }

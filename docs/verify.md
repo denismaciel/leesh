@@ -154,6 +154,16 @@ An empty needle can match at that same position and fail the termination proof.
 
 ### Iterating over mappings and sets
 
+On a fresh local dictionary, `data.pop(key, default)` evaluates the default
+even when the key exists. Leesh tracks each removal, including nested pops.
+A guarded loop copying entries into a fresh dictionary can use a map
+comprehension when it preserves keys and never reads the partial result.
+Dafny checks the value calculation for each entry on the active path.
+
+When one loop builds two indexes over the same records, Leesh can infer
+that every record in a conditional group also has a key in the main index.
+Dafny checks the relation before and after each iteration.
+
 Leesh recognizes `groups.setdefault(key, []).append(value)` on a fresh
 dictionary whose buckets have no escaping aliases. It asks Dafny to prove
 that each stored bucket stays nonempty. For a counter read with

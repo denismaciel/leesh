@@ -1797,6 +1797,13 @@ pub fn rewrite_union_stmts(
     }
 }
 
+pub(super) fn object_or_union_field(union_name: &str, ctor_name: &str) -> String {
+    match ctor_name.strip_prefix("PyRecord'") {
+        Some(name) if union_name == "PyObject" => format!("py_record'{name}"),
+        _ => crate::verify::ir::to_snake_case_ident(ctor_name),
+    }
+}
+
 pub fn rewrite_union_expr(
     expr: &mut Expr,
     merged_variants: &HashSet<(String, String)>,
@@ -1849,10 +1856,7 @@ pub fn rewrite_union_expr(
             } else {
                 *is_merged = false;
                 if field_name.is_empty() {
-                    *field_name = match ctor_name.strip_prefix("PyRecord'") {
-                        Some(name) if union_name == "PyObject" => format!("py_record'{name}"),
-                        _ => crate::verify::ir::to_snake_case_ident(ctor_name),
-                    };
+                    *field_name = object_or_union_field(union_name, ctor_name);
                 }
             }
         }
