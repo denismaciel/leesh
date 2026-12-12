@@ -79,6 +79,8 @@ def compositions() -> Iterator[str]:
     # Direct pairs preserve intermediate starters. The round trip removes
     # composition exclusions, including non-starter decompositions.
     for c in scalars():
+        if 0xAC00 <= ord(c) <= 0xD7A3:
+            continue
         parts = unicodedata.decomposition(c).split()
         if len(parts) == 2 and not parts[0].startswith("<"):
             pair = "".join(chr(int(part, 16)) for part in parts)
