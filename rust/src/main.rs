@@ -60,6 +60,13 @@ enum Command {
         entrypoint: Vec<String>,
     },
     /// Inventory per-function branches, cyclomatic complexity and nesting (no manifest needed).
+    #[command(after_help = "\
+Ratchet: --max-complexity N fails functions above N; with --baseline FILE (a previous
+complete --format json run from the same --root) only new functions above N, or existing
+ones above N whose complexity grew, fail. --baseline alone uses N = 0.
+
+Additional option in the Python package:
+  leesh complexity --prove ...   Delegate proof-backed complexity checks (Python launcher)")]
     Complexity {
         paths: Vec<PathBuf>,
         #[arg(long)]
@@ -71,6 +78,12 @@ enum Command {
         top: usize,
         #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
         jobs: Option<u16>,
+        /// Previous complete `--format json` output; fail only new or worsened functions.
+        #[arg(long, value_name = "FILE")]
+        baseline: Option<PathBuf>,
+        /// Complexity cap (absolute alone; with --baseline applies to new/worsened functions).
+        #[arg(long, value_name = "N")]
+        max_complexity: Option<usize>,
     },
     Baseline {
         #[arg(long)]
@@ -460,13 +473,22 @@ fn execute(command: Command) -> Result<u8, String> {
             format,
             top,
             jobs,
+            baseline,
+            max_complexity,
         } => {
             set_jobs(jobs)?;
             let root = root.map_or_else(
                 || workspace::find_root(&std::env::current_dir().unwrap()),
                 |p| absolute(&p),
             );
-            leesh_rust::complexity::run(&paths, &root, &format, top)
+            leesh_rust::complexity::run(
+                &paths,
+                &root,
+                &format,
+                top,
+                baseline.as_deref(),
+                max_complexity,
+            )
         }
         Command::Baseline {
             root,

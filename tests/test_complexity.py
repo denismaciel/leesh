@@ -113,6 +113,92 @@ def test_parse_errors_exit_nonzero(tmp_path: Path) -> None:
     assert [f["name"] for f in payload["functions"]] == ["ok"]
 
 
+BUSY = "def busy(x):\n    if x:\n        pass\n    if x:\n        pass\n"  # complexity 3
+
+
+def record(root: Path) -> Path:
+    process = run_cli("complexity", "--root", str(root), "--format", "json")
+    assert process.returncode == 0, process.stderr
+    baseline = root.parent / f"{root.name}-baseline.json"
+    baseline.write_text(process.stdout, encoding="utf-8")
+    return baseline
+
+
+def test_ratchet_fails_only_new_or_worsened_functions(tmp_path: Path) -> None:
+    root = tmp_path / "w"
+    write(root, "m.py", BUSY)
+    baseline = record(root)
+    ratchet = ("--baseline", str(baseline), "--max-complexity", "2")
+
+    assert inventory(root, *ratchet)[0] == 0  # existing, unchanged, over cap
+
+    write(root, "m.py", BUSY + "    if x:\n        pass\n")
+    write(root, "n.py", "def fresh(x):\n    return 1 if x else 2\n")  # new, at cap
+    write(root, "o.py", BUSY.replace("busy", "added"))  # new, over cap
+    code, payload = inventory(root, *ratchet)
+    assert code == 1
+    assert payload["ratchet"] == {
+        "max_complexity": 2,
+        "baseline": True,
+        "regressions": [
+            {"path": "m.py", "name": "busy", "line": 1, "before": 3, "after": 4},
+            {"path": "o.py", "name": "added", "line": 1, "before": None, "after": 3},
+        ],
+    }
+
+    text = run_cli("complexity", "--root", str(root), "--top", "1", *ratchet)
+    assert text.returncode == 1
+    assert "2 complexity regressions (max 2, baseline)" in text.stdout
+    assert "m.py:1 busy: 3 -> 4" in text.stdout
+    assert "o.py:1 added: new -> 3" in text.stdout  # hidden by --top 1 in the table
+
+
+def test_ratchet_cap_alone_is_absolute_and_baseline_alone_caps_at_zero(tmp_path: Path) -> None:
+    root = tmp_path / "w"
+    write(root, "m.py", BUSY)
+    code, payload = inventory(root, "--max-complexity", "2")
+    assert code == 1
+    assert payload["ratchet"]["regressions"][0]["before"] is None
+    assert inventory(root, "--max-complexity", "3")[0] == 0
+
+    baseline = record(root)
+    assert inventory(root, "--baseline", str(baseline))[0] == 0
+    write(root, "n.py", "def tiny():\n    pass\n")
+    code, payload = inventory(root, "--baseline", str(baseline))
+    assert code == 1
+    assert [r["name"] for r in payload["ratchet"]["regressions"]] == ["tiny"]
+
+
+def test_ratchet_rejects_invalid_baselines(tmp_path: Path) -> None:
+    root = tmp_path / "w"
+    write(root, "m.py", BUSY)
+    good = json.loads(record(root).read_text(encoding="utf-8"))
+
+    def rejected(payload: object) -> str:
+        path = tmp_path / "bad.json"
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        path.write_text(text, encoding="utf-8")
+        process = run_cli("complexity", "--root", str(root), "--baseline", str(path))
+        assert process.returncode == 2, process.stdout
+        return process.stderr
+
+    assert "invalid complexity baseline" in rejected("{not json")
+    assert "incomplete" in rejected({**good, "functions": []})
+    errored = {**good, "errors": [{"path": "x.py", "line": 1, "column": 1, "message": "e"}]}
+    assert "parse errors" in rejected(errored)
+    moved = {**good, "functions": [{**good["functions"][0], "path": "elsewhere/m.py"}]}
+    assert "different --root" in rejected(moved)
+    absolute = {**good, "functions": [{**good["functions"][0], "path": "/abs/m.py"}]}
+    assert "not relative" in rejected(absolute)
+
+
+def test_help_mentions_prove_and_ratchet() -> None:
+    process = run_cli("complexity", "--help")
+    assert process.returncode == 0
+    for option in ("--prove", "--baseline", "--max-complexity"):
+        assert option in process.stdout
+
+
 def test_text_format_ranks_top(tmp_path: Path) -> None:
     write(
         tmp_path,

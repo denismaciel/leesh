@@ -77,14 +77,7 @@ fn decision(n: &Node) -> Option<(&'static str, usize)> {
 fn is_block(kind: &str) -> bool {
     matches!(
         kind,
-        "If" | "For"
-            | "AsyncFor"
-            | "While"
-            | "Try"
-            | "TryStar"
-            | "With"
-            | "AsyncWith"
-            | "Match"
+        "If" | "For" | "AsyncFor" | "While" | "Try" | "TryStar" | "With" | "AsyncWith" | "Match"
     )
 }
 
@@ -281,7 +274,108 @@ fn ranked(inv: &Inventory, top: usize) -> Vec<&Function> {
     v
 }
 
+/// A function over the cap that is new or more complex than its baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Regression {
+    pub path: String,
+    pub name: String,
+    pub line: usize,
+    /// `None` for a function absent from the baseline.
+    pub before: Option<usize>,
+    pub after: usize,
+}
+
+/// Active ratchet: cap plus baseline `(path, name, complexity)` rows, if any.
+pub struct Ratchet {
+    pub max_complexity: usize,
+    pub baseline: Option<Vec<(String, String, usize)>>,
+}
+
+/// Read a complete, error-free `--format json` inventory.
+pub fn load_baseline(file: &Path) -> Result<Vec<(String, String, usize)>, String> {
+    let bad = |why: &str| format!("invalid complexity baseline {}: {why}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|e| bad(&e.to_string()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| bad(&e.to_string()))?;
+    let functions = v["functions"]
+        .as_array()
+        .ok_or_else(|| bad("missing functions"))?;
+    if v["totals"]["functions"].as_u64() != Some(functions.len() as u64) {
+        return Err(bad("incomplete: totals.functions does not match functions"));
+    }
+    if v["totals"]["parse_errors"].as_u64() != Some(0)
+        || v["errors"].as_array().is_none_or(|e| !e.is_empty())
+    {
+        return Err(bad("recorded parse errors; fix them and regenerate"));
+    }
+    functions
+        .iter()
+        .map(|f| {
+            let path = f["path"]
+                .as_str()
+                .ok_or_else(|| bad("function without path"))?;
+            if path.starts_with('/') || path.split('/').any(|p| p == "..") {
+                return Err(bad(&format!("{path} is not relative to the root")));
+            }
+            Ok((
+                path.to_owned(),
+                f["name"]
+                    .as_str()
+                    .ok_or_else(|| bad("function without name"))?
+                    .to_owned(),
+                f["complexity"]
+                    .as_u64()
+                    .ok_or_else(|| bad("function without complexity"))? as usize,
+            ))
+        })
+        .collect()
+}
+
+/// Duplicated `(path, name)` keys pair most-complex first; surplus current
+/// entries are new, so a duplicate can only add failures, never mask one.
+pub fn regressions(inv: &Inventory, ratchet: &Ratchet) -> Vec<Regression> {
+    use std::collections::BTreeMap;
+    let mut before: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for (p, n, c) in ratchet.baseline.iter().flatten() {
+        before.entry((p.as_str(), n.as_str())).or_default().push(*c);
+    }
+    let mut current: BTreeMap<(&str, &str), Vec<&Function>> = BTreeMap::new();
+    for f in &inv.functions {
+        current
+            .entry((f.path.as_str(), f.name.as_str()))
+            .or_default()
+            .push(f);
+    }
+    let mut out = Vec::new();
+    for (key, mut fs) in current {
+        fs.sort_by(|a, b| b.complexity.cmp(&a.complexity).then(a.line.cmp(&b.line)));
+        let mut old = before.get(&key).cloned().unwrap_or_default();
+        old.sort_by(|a, b| b.cmp(a));
+        for (i, f) in fs.into_iter().enumerate() {
+            let prior = if ratchet.baseline.is_some() {
+                old.get(i).copied()
+            } else {
+                None
+            };
+            if f.complexity > ratchet.max_complexity && prior.is_none_or(|p| f.complexity > p) {
+                out.push(Regression {
+                    path: f.path.clone(),
+                    name: f.name.clone(),
+                    line: f.line,
+                    before: prior,
+                    after: f.complexity,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.path, a.line, &a.name).cmp(&(&b.path, b.line, &b.name)));
+    out
+}
+
 pub fn render_json(inv: &Inventory) -> String {
+    render_json_with(inv, None)
+}
+
+fn render_json_with(inv: &Inventory, ratchet: Option<(&Ratchet, &[Regression])>) -> String {
     let functions: Vec<Value> = inv
         .functions
         .iter()
@@ -305,12 +399,43 @@ pub fn render_json(inv: &Inventory) -> String {
         .iter()
         .map(|e| json!({"path": e.path, "line": e.line, "column": e.column, "message": e.message}))
         .collect();
-    serde_json::to_string_pretty(&json!({
+    let mut out = json!({
         "functions": functions,
         "totals": totals(inv),
         "errors": errors,
-    }))
-    .unwrap()
+    });
+    if let Some((r, found)) = ratchet {
+        out["ratchet"] = json!({
+            "max_complexity": r.max_complexity,
+            "baseline": r.baseline.is_some(),
+            "regressions": found.iter().map(|g| json!({
+                "path": g.path, "name": g.name, "line": g.line,
+                "before": g.before, "after": g.after,
+            })).collect::<Vec<_>>(),
+        });
+    }
+    serde_json::to_string_pretty(&out).unwrap()
+}
+
+fn render_regressions(r: &Ratchet, found: &[Regression]) -> String {
+    let mut lines = vec![format!(
+        "{} complexity regressions (max {}{})",
+        found.len(),
+        r.max_complexity,
+        if r.baseline.is_some() {
+            ", baseline"
+        } else {
+            ""
+        }
+    )];
+    for g in found {
+        let before = g.before.map_or("new".to_owned(), |b| b.to_string());
+        lines.push(format!(
+            "  {}:{} {}: {before} -> {}",
+            g.path, g.line, g.name, g.after
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn render_text(inv: &Inventory, top: usize) -> String {
@@ -332,9 +457,24 @@ pub fn render_text(inv: &Inventory, top: usize) -> String {
     lines.join("\n")
 }
 
-/// `leesh complexity`: exit 1 when any file fails to parse.
-pub fn run(paths: &[PathBuf], root: &Path, format: &str, top: usize) -> Result<u8, String> {
+/// `leesh complexity`: exit 1 on parse errors or ratchet regressions,
+/// 2 (via `Err`) on invalid paths or baselines.
+pub fn run(
+    paths: &[PathBuf],
+    root: &Path,
+    format: &str,
+    top: usize,
+    baseline: Option<&Path>,
+    max_complexity: Option<usize>,
+) -> Result<u8, String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let ratchet = match (baseline, max_complexity) {
+        (None, None) => None,
+        (b, n) => Some(Ratchet {
+            max_complexity: n.unwrap_or(0),
+            baseline: b.map(load_baseline).transpose()?,
+        }),
+    };
     let selected = if paths.is_empty() {
         vec![root.clone()]
     } else {
@@ -342,15 +482,52 @@ pub fn run(paths: &[PathBuf], root: &Path, format: &str, top: usize) -> Result<u
     };
     let files = discover(&selected)?;
     let inv = inventory(&files, &root);
+    if let Some(Ratchet {
+        baseline: Some(old),
+        ..
+    }) = &ratchet
+    {
+        if let Some(f) = inv
+            .functions
+            .iter()
+            .find(|f| Path::new(&f.path).is_absolute())
+        {
+            return Err(format!(
+                "{} is outside the root {}; baseline paths are root-relative",
+                f.path,
+                root.display()
+            ));
+        }
+        if !old.is_empty()
+            && !inv.functions.is_empty()
+            && !inv
+                .functions
+                .iter()
+                .any(|f| old.iter().any(|(p, _, _)| *p == f.path))
+        {
+            return Err(format!(
+                "no baseline path matches a scanned file; was it written with a different --root than {}?",
+                root.display()
+            ));
+        }
+    }
+    let found = ratchet
+        .as_ref()
+        .map(|r| regressions(&inv, r))
+        .unwrap_or_default();
+    let active = ratchet.as_ref().map(|r| (r, found.as_slice()));
     if format == "json" {
-        println!("{}", render_json(&inv));
+        println!("{}", render_json_with(&inv, active));
     } else {
         println!("{}", render_text(&inv, top));
+        if let Some((r, found)) = active {
+            println!("{}", render_regressions(r, found));
+        }
         for e in &inv.errors {
             eprintln!("{}:{}:{}: {}", e.path, e.line, e.column, e.message);
         }
     }
-    Ok(u8::from(!inv.errors.is_empty()))
+    Ok(u8::from(!inv.errors.is_empty() || !found.is_empty()))
 }
 
 #[cfg(test)]
@@ -399,6 +576,34 @@ mod tests {
         assert_eq!(f.branches, 3);
         assert_eq!(f.complexity, 4);
         assert_eq!(f.max_nesting, 2);
+    }
+
+    #[test]
+    fn ratchet_pairs_duplicates_conservatively() {
+        let src = "if c:\n    def f(x):\n        if x: pass\n        if x: pass\nelse:\n    def f(x):\n        if x: pass\n";
+        let inv = Inventory {
+            files: 1,
+            functions: one(src),
+            errors: vec![],
+        };
+        let row = |c| ("m.py".to_owned(), "f".to_owned(), c);
+        let check = |baseline: Option<Vec<_>>, max| {
+            regressions(
+                &inv,
+                &Ratchet {
+                    max_complexity: max,
+                    baseline,
+                },
+            )
+            .iter()
+            .map(|g| (g.before, g.after))
+            .collect::<Vec<_>>()
+        };
+        assert!(check(Some(vec![row(3), row(2)]), 0).is_empty());
+        assert_eq!(check(Some(vec![row(3)]), 0), [(None, 2)]);
+        assert_eq!(check(Some(vec![row(2), row(2)]), 0), [(Some(2), 3)]);
+        assert!(check(Some(vec![row(2), row(2)]), 3).is_empty());
+        assert_eq!(check(None, 2), [(None, 3)]);
     }
 
     #[test]
