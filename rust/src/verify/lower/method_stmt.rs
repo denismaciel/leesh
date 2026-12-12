@@ -495,6 +495,26 @@ fn search_progress(body: &[Stmt], env: &LocalEnv) -> Option<(String, String)> {
     Some((format!("-1 <= {var} <= |{text}|"), measure))
 }
 
+/// A partition increments one measure per iteration. Only use zero-seeded
+/// measures with one write site in the entire loop. Require both branches,
+/// including every nested else-if, to contribute exactly one term.
+fn partition_sum(stmt: &Stmt, measures: &HashMap<&str, String>) -> Option<String> {
+    let arm = |body: &[Stmt]| {
+        let mut terms = body.iter().filter_map(|s| partition_sum(s, measures));
+        let term = terms.next()?;
+        terms.next().is_none().then_some(term)
+    };
+    match bare(stmt) {
+        Stmt::Assign { var, .. } => measures.get(var.as_str()).cloned(),
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => Some(format!("{} + {}", arm(then_body)?, arm(else_body)?)),
+        _ => None,
+    }
+}
+
 /// Derive candidate bounds from lowered unit steps. Dafny still checks every
 /// invariant on entry and every back edge, including the empty-loop case.
 fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Vec<String>> {
@@ -565,6 +585,7 @@ fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Ve
     } else {
         format!("{index} - ({first})")
     };
+    let mut conditional = HashMap::new();
     for (name, update) in updates {
         if name == index {
             continue;
@@ -579,11 +600,21 @@ fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Ve
             }
             _ => continue,
         };
-        predicates.push(if update.conditional {
-            format!("0 <= {measure} <= {distance}")
+        if update.conditional {
+            predicates.push(format!("0 <= {measure} <= {distance}"));
+            conditional.insert(name, measure);
         } else {
-            format!("{measure} == {distance}")
-        });
+            predicates.push(format!("{measure} == {distance}"));
+        }
+    }
+    if conditional.len() >= 2 {
+        for stmt in body {
+            if matches!(bare(stmt), Stmt::If { .. })
+                && let Some(sum) = partition_sum(stmt, &conditional)
+            {
+                predicates.push(format!("{sum} == {distance}"));
+            }
+        }
     }
     Some(predicates)
 }
