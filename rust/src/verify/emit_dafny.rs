@@ -575,8 +575,14 @@ impl Emitter {
                 include_str!("strings/search.dfy"),
             ),
             (
-                p.patterns.contains("sub") || p.patterns.contains("findall"),
+                p.patterns.contains("sub")
+                    || p.patterns.contains("findall")
+                    || p.patterns.contains("sequence"),
                 include_str!("strings/run.dfy"),
+            ),
+            (
+                p.patterns.contains("sequence"),
+                include_str!("strings/regex_sequence.dfy"),
             ),
             (p.patterns.contains("sub"), include_str!("strings/sub.dfy")),
             (

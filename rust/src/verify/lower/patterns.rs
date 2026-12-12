@@ -1,6 +1,10 @@
 //! A closed subset of Python re. Preserve Python syntax and Unicode categories
 //! rather than forwarding expressions to a different regular expression engine.
 use super::*;
+
+#[path = "regex_sequence.rs"]
+mod sequence;
+use sequence::Flags;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -27,6 +31,8 @@ fn atom(input: &mut Input<'_>) -> Option<i64> {
         'n' => 10,
         'r' => 13,
         't' => 9,
+        'v' => 11,
+        'f' => 12,
         'x' | 'u' | 'U' => {
             let digits = match esc {
                 'x' => 2,
@@ -109,6 +115,7 @@ enum Operation {
     Search,
     Sub,
     Find,
+    Split,
 }
 
 impl Operation {
@@ -119,6 +126,7 @@ impl Operation {
             Self::Search => "search",
             Self::Sub => "sub",
             Self::Find => "findall",
+            Self::Split => "split",
         }
     }
 
@@ -129,6 +137,7 @@ impl Operation {
             Self::Search => "PySearch",
             Self::Sub => "PySub",
             Self::Find => "PyFindAll",
+            Self::Split => unreachable!(),
         }
     }
 }
@@ -245,7 +254,7 @@ fn compiled<'a>(
     pm: &'a ParsedModule,
     receiver: &'a py::Expr,
     env: &LocalEnv,
-) -> Result<Option<&'a str>, VerifyError> {
+) -> Result<Option<(&'a str, Flags)>, VerifyError> {
     let empty = LocalEnv::default();
     let (expr, scope) = match receiver {
         py::Expr::Name(n)
@@ -272,11 +281,16 @@ fn compiled<'a>(
     if !imported(pm, &call.func, scope, "compile")? {
         return Ok(None);
     }
-    if let [arg] = call.arguments.args.as_ref()
+    if let Some((arg, rest)) = call.arguments.args.split_first()
         && call.arguments.keywords.is_empty()
         && let Some(source) = literal(arg)
     {
-        return Ok(Some(source));
+        let flags = match rest {
+            [] => Flags::default(),
+            [expr] => Flags::parse(pm, expr, scope)?,
+            _ => return Err(VerifyError::new("unsupported re.compile arguments")),
+        };
+        return Ok(Some((source, flags)));
     }
     Err(VerifyError::new(
         "unsupported re.compile flags or nonliteral pattern".to_owned(),
@@ -313,7 +327,12 @@ impl Lowerer {
         call: &py::ExprCall,
         env: &LocalEnv,
     ) -> Result<Option<(Expr, Type)>, VerifyError> {
-        self.regex_call(module, call, env, &[Operation::Sub, Operation::Find])
+        self.regex_call(
+            module,
+            call,
+            env,
+            &[Operation::Sub, Operation::Find, Operation::Split],
+        )
     }
 
     fn regex_call(
@@ -332,9 +351,12 @@ impl Lowerer {
                     op.name()
                 ))
             };
-            let (source, args) = if imported(pm, &call.func, env, op.name())? {
+            let ((source, flags), args) = if imported(pm, &call.func, env, op.name())? {
                 let (pattern, rest) = call.arguments.args.split_first().ok_or_else(unsupported)?;
-                (literal(pattern).ok_or_else(unsupported)?, rest)
+                (
+                    (literal(pattern).ok_or_else(unsupported)?, Flags::default()),
+                    rest,
+                )
             } else if let py::Expr::Attribute(a) = call.func.as_ref()
                 && a.attr.as_str() == op.name()
                 && let Some(pattern) = compiled(pm, &a.value, env)?
@@ -346,7 +368,6 @@ impl Lowerer {
             if !call.arguments.keywords.is_empty() {
                 return Err(unsupported());
             }
-            let pattern = Pattern::parse(source, op).ok_or_else(unsupported)?;
             let (subject, extra, ty) = match (op, args) {
                 (Operation::Sub, [replacement, text]) => {
                     let s = literal(replacement)
@@ -354,16 +375,30 @@ impl Lowerer {
                         .ok_or_else(unsupported)?;
                     (text, Some(s.to_owned()), Type::Str)
                 }
-                (Operation::Full, [text]) => (text, Some(pattern.suffix.clone()), Type::Bool),
-                (Operation::Find, [text]) => (text, None, Type::Seq(Box::new(Type::Str))),
+                (Operation::Full, [text]) => (text, None, Type::Bool),
+                (Operation::Find | Operation::Split, [text]) => {
+                    (text, None, Type::Seq(Box::new(Type::Str)))
+                }
                 (Operation::Start | Operation::Search, [text]) => (text, None, Type::Bool),
                 _ => return Err(unsupported()),
             };
+            let source = source.to_owned();
             let (value, actual) = self.lower_expr(module, subject, env, Some(&Type::Str))?;
-            let mut args = vec![
-                pattern.lower(),
-                self.coerce_expr(value, &actual, &Type::Str, line)?,
-            ];
+            let text = self.coerce_expr(value, &actual, &Type::Str, line)?;
+            let Some(pattern) = (flags == Flags::default() && op != Operation::Split)
+                .then(|| Pattern::parse(&source, op))
+                .flatten()
+            else {
+                let expr =
+                    sequence::lower(&source, flags, op, text, extra).ok_or_else(unsupported)?;
+                return Ok(Some((expr, ty)));
+            };
+            let extra = if op == Operation::Full {
+                Some(pattern.suffix.clone())
+            } else {
+                extra
+            };
+            let mut args = vec![pattern.lower(), text];
             args.extend(extra.map(Expr::StrLit));
             return Ok(Some((
                 Expr::Call {

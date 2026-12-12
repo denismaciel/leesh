@@ -2420,6 +2420,12 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             "PyAscii" => p.ascii = true,
             "Py'CharAt" => p.char_at = true,
             "PyOrd" => p.ord = true,
+            "Py'ReTest" | "Py'ReCollect" | "Py'ReReplace" => {
+                p.isalnum = true;
+                p.unicode_predicates.insert("Decimal");
+                p.patterns.insert("class");
+                p.patterns.insert("sequence");
+            }
             "PyPattern" => {
                 p.isalnum = true;
                 p.unicode_predicates.insert("Decimal");

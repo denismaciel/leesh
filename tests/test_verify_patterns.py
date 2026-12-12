@@ -83,7 +83,7 @@ def test_fullmatch_assertions(project: Project, dafny: str) -> None:
     "expr",
     [
         'bool(re.search("a", s, re.I))',
-        'bool(re.compile("a", re.I).match(s))',
+        'bool(re.compile("a", re.MULTILINE).match(s))',
         "bool(re.search(s, s))",
         're.search("a", s)',
         're.findall("(a)", s)',

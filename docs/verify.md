@@ -287,13 +287,23 @@ def check_state(code: str) -> None:
         assert len(code) == 2
 ```
 
-Patterns can contain a literal prefix and one repeated character or class.
-The model supports ranges, negation, Unicode `\d`, `\w`, `\s` and their
-inverses. A full match can also have a literal suffix. Use `match`, `search`
-and `fullmatch` in truth tests or comparisons with `None`. Leesh blocks use
-of the match object itself. `findall` and `sub` consume nonempty matches
-greedily from left to right. Replacements must be literal strings without
-backslashes. Flags, captures, alternation and dynamic patterns are blocked.
+Use `match`, `search` and `fullmatch` in truth tests or comparisons with
+`None`. Leesh blocks use of the match object itself. It models `findall`,
+`split` and `sub` for patterns that always consume at least one character.
+Replacements must be literal strings without backslashes.
+
+Patterns may use literals, ranges, negated classes, Unicode `\d`, `\w`,
+`\s` and their inverses, dots, anchors and word boundaries. The matcher
+tries alternatives in order and backtracks over greedy and lazy repetitions
+of individual characters or classes. It accepts noncapturing groups, optional
+noncapturing groups and lookahead over a single bracketed class. For example,
+`re.split(r"\s+|[,;]", text)` retains empty fields around adjacent separators.
+
+Pass `re.IGNORECASE` or `re.DOTALL` (or both) as the second positional
+argument of `re.compile`. With `IGNORECASE`, use ASCII literals and ranges.
+Unicode input still matches Python's additional case equivalents
+`İ`, `ı`, `ſ` and `K`. Leesh blocks other flags, captures, repeated groups,
+lookbehind and dynamic patterns.
 
 ### Date formatting
 
