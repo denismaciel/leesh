@@ -31,6 +31,9 @@ type Outcomes = dict[str, Outcome]
 # values or counterexamples, none of which belong in a reusable summary.
 _BLOCKERS = (
     ("dynamic import in", "dynamic imports"),
+    ("unsupported Finilei export", "Finilei exports"),
+    ("Finilei translation failed", "Finilei compilation"),
+    ("expected a Finilei variant", "Finilei interop"),
     ("unsupported Python dataclass construction", "dataclass construction"),
     ("trusted axiom in Python proof", "trusted axioms"),
     ("callback has no statically verified", "unknown callbacks"),

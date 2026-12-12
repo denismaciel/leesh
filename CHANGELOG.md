@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added an [optional Finilei adapter](adapters/finilei/README.md) for pure rule
+  functions reached through literal imports.
+- Added checked dataclass callbacks, structured ValueError propagation, fresh
+  collection snapshots and UTF-8 SHA-256 hexdigests to Python proofs.
+
 - Added range iteration, rolling row invariants, named callbacks and checked
   access to raising helpers in Python proofs.
 - Added Unicode normalization and combining classes to Python proofs.

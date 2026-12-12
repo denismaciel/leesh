@@ -216,6 +216,7 @@ pub struct LowerReport {
     pub skipped_class_methods: Vec<String>,
     pub auto_axioms: Vec<String>,
     pub verified_callables: Vec<String>,
+    pub finilei_modules: Vec<String>,
     pub sidecar_path: Option<PathBuf>,
 }
 
@@ -910,7 +911,15 @@ impl Lowerer {
         self.recompute_prelude(&unions, &spec_decls);
 
         let auto_axioms = self.auto_axioms;
+        let mut finilei_modules: Vec<_> = self
+            .loader
+            .modules
+            .keys()
+            .filter_map(|s| s.strip_prefix("fini'").map(str::to_owned))
+            .collect();
+        finilei_modules.sort();
         Ok(LowerReport {
+            finilei_modules,
             ir: ModuleIr {
                 module_name: dafny_module_name(rel_module_no_ext),
                 source_rel_path: source_rel_path.to_string(),

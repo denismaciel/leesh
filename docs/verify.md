@@ -190,6 +190,21 @@ assignments, returns and their bound arguments. Bind the call before testing
 its result in a condition. Arbitrarily nested raising expressions remain
 unsupported.
 
+The verifier can specialize a helper with one unconstrained type parameter
+when a positional callback is a supported frozen dataclass constructor.
+The generated function checks constructor guards for all callback inputs.
+Supported `ValueError` subclasses preserve their concrete class and message
+through propagation. Selected structured constructors also preserve error
+pairs or a string enum field. Unmodeled custom constructors remain blocked.
+
+Fresh collections can be tested for truth, copied with an unshadowed builtin
+or consumed by a supported immediate generator. Capturing a collection for
+later iteration can still expose a subsequent mutation and stays blocked.
+
+For modules that import Finilei rules, the [optional compiler adapter](../adapters/finilei/README.md)
+checks supported functions and their Python callers together. It requires a
+trusted local compiler checkout and explicit configuration.
+
 ### Audit a proof
 
 ```bash
@@ -246,6 +261,12 @@ checks for drift. Differential tests exercise the compiled tables, including
 context-sensitive Greek sigma and multi-character expansions.
 
 ### Text processing
+
+For `hashlib.sha256(text.encode("utf-8")).hexdigest()`, Leesh models UTF-8,
+padding, SHA-256 compression and lowercase hexadecimal output. The intermediate
+bytes and mutable hash object cannot escape this expression. The proof checks
+the model's internal obligations and output shape. Differential tests compare
+the digest with Python at padding boundaries and on non-ASCII inputs.
 
 Python proofs support explicit character sets in `strip`, `lstrip` and
 `rstrip`, Python line boundaries in `splitlines` (including CRLF as one

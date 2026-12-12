@@ -84,6 +84,12 @@ impl Lowerer {
         } else {
             format!("{mapped_root}.{}", parts.join("."))
         };
+        if mod_path.starts_with("fini'") {
+            return match attr_name.as_str() {
+                "Ok" | "Err" => Some((mod_path, format!("Fini{attr_name}"))),
+                _ => None,
+            };
+        }
         Some((mod_path, attr_name))
     }
 

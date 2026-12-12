@@ -1045,6 +1045,17 @@ impl Lowerer {
                 let decl_ty = self.lower_type(module, &ann.annotation)?;
                 let (val_expr, val_ty) =
                     self.lower_bound_value(module, val_ast, env, Some(&decl_ty), None)?;
+                // A local annotated object retains the concrete type of its initializer.
+                let decl_ty = if self.python_mode
+                    && matches!(&decl_ty,Type::Opaque(n) if n=="PyObject")
+                    && matches!(
+                        val_ty,
+                        Type::Union(_) | Type::Dataclass(_) | Type::Str | Type::Bool | Type::Int
+                    ) {
+                    val_ty.clone()
+                } else {
+                    decl_ty
+                };
                 let val_expr = self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
                 let target_py = target_name.id.as_str();
                 if target_py == "_" {

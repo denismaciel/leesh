@@ -21,6 +21,14 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         if self.python_mode
+            && self
+                .loader
+                .get(module)
+                .imported_call(&call.func, env, "finilei.interop", "to_enum")
+        {
+            return self.finilei_enum(module, call, env, line);
+        }
+        if self.python_mode
             && let Some(result) = self.sha256_hex(module, call, env, line)?
         {
             return Ok(result);

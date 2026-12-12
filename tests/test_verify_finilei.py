@@ -1,0 +1,192 @@
+"""Exercise the optional compiler adapter and the Python import boundary."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import Project, binary_path
+
+LOADER = """
+    import importlib
+
+    def load_rules(package: str, name: str):
+        return importlib.import_module(f"{package}.{name}")
+"""
+
+RULES = """
+    from std.text import text_length
+
+    pub enum Violation:
+        TooShort
+        Unused
+
+    pub def check(raw: String) -> Result[String, Violation]:
+        if text_length(raw) < 2:
+            Err(TooShort)
+        else:
+            Ok(raw)
+
+    pub def double(n: Int) -> Int:
+        n * 2
+"""
+
+CLIENT = """
+    from enum import StrEnum
+    from finilei.interop import to_enum
+    from loader import load_rules
+    rules = load_rules("policies", "validation")
+
+    class Reason(StrEnum):
+        too_short = "short"
+
+    def agrees(raw: str) -> bool:
+        ans: object = rules.check(raw)
+        if isinstance(ans, rules.Ok):
+            return len(raw) >= 2 and ans.value == raw
+        return to_enum(Reason, ans.error) == Reason.too_short and len(raw) < 2
+
+    def test_check(raw: str) -> None:
+        assert agrees(raw)
+
+    def test_double(n: int) -> None:
+        assert rules.double(n) == n + n
+"""
+
+
+@pytest.fixture
+def adapter() -> Path:
+    binary = os.getenv("LEESH_FINILEI_ADAPTER")
+    if not binary:
+        pytest.skip("Set LEESH_FINILEI_ADAPTER to the compiled Finilei adapter")
+    return Path(binary)
+
+
+def check(
+    project: Project,
+    source: str = CLIENT,
+    loader: str = LOADER,
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    project.write({"loader.py": loader, "test_rules.py": source, "policies/validation.fini": RULES})
+    result = subprocess.run(
+        [
+            str(binary_path()),
+            "verify",
+            "check",
+            "--python-tests",
+            "--report",
+            str(project.root / "audit.json"),
+            "--forbid-all-axioms",
+            "--dafny",
+            dafny,
+            "test_rules.py",
+            "--root",
+            str(project.root),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.stdout + result.stderr
+
+
+def test_no_implicit_compiler(project: Project) -> None:
+    env = {k: v for k, v in os.environ.items() if k != "LEESH_FINILEI_ADAPTER"}
+    output = check(project, env=env)
+    assert "dynamic import" in output and "PASS " not in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+def test_checked_result_and_scalar(project: Project) -> None:
+    output = check(project)
+    assert "2 passed" in output, output
+    rows = json.loads((project.root / "audit.json").read_text())["targets"]
+    for row in rows:
+        assert row["finilei_modules"] == ["policies.validation"]
+        assert "Finilei 0.6" in row["adapter_assumption"]
+        assert row["axioms"] == []
+
+
+@pytest.mark.usefixtures("adapter")
+def test_wrong_assertion_and_missing_member(project: Project) -> None:
+    output = check(
+        project,
+        CLIENT.replace("n + n", "n + n + 1").replace("too_short", "unknown"),
+    )
+    assert "2 failed" in output and "assertion might not hold" in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("change", ["wrapper", "rebound", "shadow", "ambiguous", "unsupported"])
+def test_dynamic_and_ambiguous_names_stay_blocked(project: Project, change: str) -> None:
+    loader = LOADER
+    source = CLIENT
+    if change == "wrapper":
+        loader = LOADER.replace("{package}.{name}", "{package}.other")
+    if change == "rebound":
+        source += '\n    rules = load_rules("policies", "other")\n'
+    if change == "shadow":
+        source = CLIENT.replace("raw: str", "rules: int, raw: str").replace(
+            "n: int", "rules: int, n: int"
+        )
+    if change == "ambiguous":
+        project.write({"policies/validation.py": "raise AssertionError()"})
+    if change == "unsupported":
+        source = CLIENT.replace("rules.check(", "rules.unknown(").replace(
+            "rules.double(", "rules.unknown("
+        )
+    output = check(project, source, loader)
+    assert "2 blocked" in output and "PASS " not in output, output
+
+
+def test_unsupported_instructions_and_malformed_source(adapter: Path) -> None:
+    for source in ["pub def bad(n: Int) -> Int:\n    n // 0\n", "this is not Finilei"]:
+        result = subprocess.run(
+            [adapter], input=source, capture_output=True, text=True, check=False
+        )
+        assert result.returncode != 0 and not result.stdout
+
+
+@pytest.mark.usefixtures("adapter")
+def test_imported_rule_dependency_and_specific_refusal(project: Project) -> None:
+    project.write(
+        {
+            "policies/numbers.fini": """
+                from constants import two
+                pub def double(n: Int) -> Int:
+                    n * two()
+
+                pub def quotient(n: Int) -> Int:
+                    n // 2
+            """,
+            "policies/constants.fini": """
+                pub def two() -> Int:
+                    2
+            """,
+        }
+    )
+    output = check(
+        project,
+        """
+        from loader import load_rules
+        numbers = load_rules("policies", "numbers")
+
+        def test_ok(n: int) -> None:
+            assert numbers.double(n) == n + n
+
+        def test_unsupported(n: int) -> None:
+            assert numbers.quotient(n) == n
+        """,
+    )
+    assert "PASS test_rules::test_ok" in output, output
+    assert "unsupported Finilei export `quotient`: unsupported instruction DivInt" in output, output

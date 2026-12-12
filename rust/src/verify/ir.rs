@@ -876,6 +876,10 @@ pub fn is_dafny_reserved(name: &str) -> bool {
 /// Convert a PascalCase type name to snake_case for deterministic union destructor names.
 /// Examples: `TaskTransition` -> `task_transition`, `UUID` -> `uuid`, `Int` -> `int_`.
 pub fn to_snake_case_ident(name: &str) -> String {
+    sanitize_ident(&snake_case(name))
+}
+
+pub(super) fn snake_case(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 4);
     for (i, &c) in chars.iter().enumerate() {
@@ -895,7 +899,7 @@ pub fn to_snake_case_ident(name: &str) -> String {
             out.push(c);
         }
     }
-    sanitize_ident(&out)
+    out
 }
 
 /// Convert a relative module path without extension (e.g. `coverwatch/logic/tasks/lifecycle`)

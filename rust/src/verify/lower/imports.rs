@@ -1,6 +1,9 @@
 //! Module loading and import/symbol resolution across workspace source roots.
 
 use super::VerifyError;
+
+#[path = "finilei.rs"]
+mod finilei;
 use crate::verify::spec::{FileSpecs, LineIndex, extract_file_specs};
 use ruff_python_ast as py;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -30,6 +33,7 @@ pub(super) struct ParsedModule {
     pub(super) constants: HashMap<String, usize>,
     pub(super) type_aliases: HashMap<String, usize>,
     ambiguous: HashSet<String>,
+    unsupported_exports: HashMap<String, String>,
 }
 
 pub(super) enum ResolvedSymbol {
@@ -90,6 +94,16 @@ impl ModuleLoader {
         let display_path = self.compute_display_path(path);
         let source = std::fs::read_to_string(path)
             .map_err(|e| VerifyError::new(format!("failed to read {display_path}: {e}")))?;
+        self.load_source(module_name, path, source)
+    }
+
+    fn load_source(
+        &mut self,
+        module_name: &str,
+        path: &Path,
+        source: String,
+    ) -> Result<(), VerifyError> {
+        let display_path = self.compute_display_path(path);
         let parsed = ruff_python_parser::parse_module(&source).map_err(|e| {
             VerifyError::new(format!("syntax error in {display_path}: {}", e.error))
         })?;
@@ -218,6 +232,7 @@ impl ModuleLoader {
                 constants,
                 type_aliases,
                 ambiguous,
+                unsupported_exports: HashMap::new(),
             },
         );
         Ok(())
@@ -523,6 +538,9 @@ impl super::Lowerer {
         {
             return Ok(None);
         }
+        if self.python_mode && receiver == root {
+            self.resolve_finilei(module, root)?;
+        }
         let pm = self.loader.get(module);
         let path = if let Some(path) = pm.module_imports.get(root) {
             // import pkg.constants binds pkg, not the submodule itself.
@@ -571,8 +589,23 @@ impl super::Lowerer {
         if is_stdlib_module(&path) || !self.loader.load_module(&path)? {
             return Ok(None);
         }
-        self.loader
-            .resolve_symbol_inner(&path, attr.attr.as_str(), true)
+        let symbol = self
+            .loader
+            .resolve_symbol_inner(&path, attr.attr.as_str(), true)?;
+        if path.starts_with("fini'") && !matches!(symbol, Some(ResolvedSymbol::Function { .. })) {
+            let reason = self
+                .loader
+                .get(&path)
+                .unsupported_exports
+                .get(attr.attr.as_str())
+                .map(String::as_str)
+                .unwrap_or("not an exported function");
+            return Err(VerifyError::new(format!(
+                "unsupported Finilei export `{}`: {reason}",
+                attr.attr
+            )));
+        }
+        Ok(symbol)
     }
 
     pub(super) fn qualified_constant(

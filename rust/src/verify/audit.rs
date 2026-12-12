@@ -80,8 +80,15 @@ pub(super) fn checked(
             json!({"function": f.name, "requires": f.requires, "source": source})
         })
         .collect::<Vec<_>>();
-    json!({"target":target,"status":status,"verified":verified,"preconditions":conditions,
-       "generated":outcome.verified_path,"diagnostic":outcome.output.trim(),"axioms":[]})
+    let mut row = json!({"target":target,"status":status,"verified":verified,"preconditions":conditions,
+       "generated":outcome.verified_path,"diagnostic":outcome.output.trim(),"axioms":[]});
+    if !report.finilei_modules.is_empty() {
+        row["finilei_modules"] = json!(report.finilei_modules);
+        row["adapter_assumption"] = json!(
+            "The configured adapter and Finilei 0.6 compiler faithfully model the installed Finilei runtime and interop"
+        );
+    }
+    row
 }
 
 pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result<(), String> {
