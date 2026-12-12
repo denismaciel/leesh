@@ -1,5 +1,4 @@
-//! Preserve the concrete ValueError class and constructor arguments while
-//! propagating subclasses through a caller with a ValueError result.
+//! Preserve concrete exception identity and constructor arguments in Python results.
 use super::*;
 use py::comparable::ComparableStmt;
 
@@ -9,6 +8,7 @@ struct Exception {
 }
 
 enum Payload {
+    Context(Box<Context>),
     Message,
     Pairs,
     Enum(Box<EnumPayload>),
@@ -171,6 +171,11 @@ fn enum_constructor(module: &ParsedModule, stmt: &py::Stmt) -> Option<EnumPayloa
     })
 }
 
+const CONTEXT_FAMILY: &str = "PythonException";
+
+mod context;
+use context::{Context, context_class};
+
 fn builtin(module: &ParsedModule, name: &str) -> bool {
     module.require_unique(name).is_ok()
         && !module.functions.contains_key(name)
@@ -227,15 +232,15 @@ fn literal_errors(expr: &py::Expr) -> Option<(Expr, Vec<Expr>)> {
 }
 
 impl Lowerer {
-    fn value_error_class(
+    fn exception_class(
         &mut self,
         module: &str,
         name: &str,
     ) -> Result<Option<Exception>, VerifyError> {
-        self.value_error_base(module, name, &mut HashSet::new())
+        self.exception_base(module, name, &mut HashSet::new())
     }
 
-    fn value_error_base(
+    fn exception_base(
         &mut self,
         module: &str,
         name: &str,
@@ -274,9 +279,15 @@ impl Lowerer {
             ));
         };
         let base = base.id.to_string();
-        let Some(parent) = self.value_error_base(&def, &base, seen)? else {
-            return Ok(None);
+        let root = base == "Exception" && builtin(self.loader.get(&def), "Exception");
+        let parent = if root {
+            None
+        } else {
+            self.exception_base(&def, &base, seen)?
         };
+        if !root && parent.is_none() {
+            return Ok(None);
+        }
         let origin = self.loader.get(&def);
         let py::Stmt::ClassDef(c) = &origin.stmts[stmt_idx] else {
             unreachable!()
@@ -293,7 +304,34 @@ impl Lowerer {
         if !c.keywords().is_empty() || !c.decorator_list.is_empty() || c.type_params.is_some() {
             return Err(unsupported());
         }
-        let mut payload = parent.payload;
+        let mut payload = match parent.map(|p| p.payload) {
+            ctx @ (None | Some(Payload::Context(_))) => {
+                let inherited = if let Some(Payload::Context(spec)) = ctx {
+                    Some(spec)
+                } else {
+                    None
+                };
+                if root
+                    && !c.body.iter().any(
+                        |s| matches!(s,py::Stmt::FunctionDef(f) if f.name.as_str()=="__init__"),
+                    )
+                {
+                    return Ok(None);
+                }
+                let data = context_class(origin, c, inherited).ok_or_else(|| {
+                    self.err_node(
+                        &def,
+                        c.name.range(),
+                        "unsupported exception context constructor",
+                    )
+                })?;
+                return Ok(Some(Exception {
+                    class: format!("{def}.{}", c.name),
+                    payload: Payload::Context(Box::new(data)),
+                }));
+            }
+            Some(other) => other,
+        };
         for stmt in &c.body {
             if matches!(stmt, py::Stmt::Pass(_)) || is_docstring_stmt(stmt) {
                 continue;
@@ -315,13 +353,32 @@ impl Lowerer {
         }))
     }
 
+    pub(in crate::verify::lower) fn result_error_family<'a>(
+        &self,
+        names: &'a [String],
+    ) -> Option<&'a str> {
+        // Context records can carry a full direct ValueError payload, in either raise order.
+        if self.python_mode && names.iter().any(|name| name == CONTEXT_FAMILY) {
+            Some(CONTEXT_FAMILY)
+        } else {
+            names.first().map(String::as_str)
+        }
+    }
+
     pub(in crate::verify::lower) fn error_family(
         &mut self,
         module: &str,
         name: String,
     ) -> Result<String, VerifyError> {
-        if self.python_mode && self.value_error_class(module, &name)?.is_some() {
-            Ok("ValueError".into())
+        if self.python_mode
+            && let Some(kind) = self.exception_class(module, &name)?
+        {
+            Ok(if matches!(kind.payload, Payload::Context(_)) {
+                CONTEXT_FAMILY
+            } else {
+                "ValueError"
+            }
+            .into())
         } else {
             Ok(name)
         }
@@ -335,7 +392,7 @@ impl Lowerer {
             default: None,
         };
         let mut fields = vec![field("message", Type::Str)];
-        if self.python_mode && name == "ValueError" {
+        if self.python_mode && matches!(name, "ValueError" | CONTEXT_FAMILY) {
             fields.extend([
                 field("exception_class", Type::Str),
                 field("has_argument", Type::Bool),
@@ -349,6 +406,20 @@ impl Lowerer {
                 ),
             ]);
         }
+        if self.python_mode && name == CONTEXT_FAMILY {
+            let option = |ty| Type::Option(Box::new(ty));
+            let entries = Type::Seq(Box::new(Type::Tuple(vec![
+                Type::Str,
+                option(Type::Str),
+                option(Type::Int),
+                option(Type::Bool),
+                option(Type::Seq(Box::new(Type::Str))),
+            ])));
+            fields.extend([
+                field("context", entries.clone()),
+                field("metadata", entries),
+            ]);
+        }
         fields
     }
 
@@ -358,11 +429,12 @@ impl Lowerer {
         message: Option<Expr>,
         details: Vec<Expr>,
     ) -> Expr {
-        self.build_value_error(class, message, details, Expr::NoneLit)
+        self.build_value_error("ValueError", class, message, details, Expr::NoneLit)
     }
 
     fn build_value_error(
         &self,
+        family: &str,
         class: String,
         message: Option<Expr>,
         details: Vec<Expr>,
@@ -378,14 +450,17 @@ impl Lowerer {
                 payload,
             ]);
         }
+        if family == CONTEXT_FAMILY {
+            args.extend([Expr::SeqLit(vec![]), Expr::SeqLit(vec![])]);
+        }
         Expr::Err(Box::new(Expr::DataclassCtor {
-            type_name: "ValueError".into(),
+            type_name: family.into(),
             qualified: false,
             args,
         }))
     }
 
-    pub(in crate::verify::lower) fn python_value_error(
+    pub(in crate::verify::lower) fn python_exception(
         &mut self,
         module: &str,
         raise: &py::StmtRaise,
@@ -401,7 +476,7 @@ impl Lowerer {
         let (target, args) = match raise.exc.as_deref() {
             Some(py::Expr::Call(c)) => (c.func.as_ref(), Some(&c.arguments)),
             Some(expr) => (expr, None),
-            None if err_type == "ValueError" => return Err(bad()),
+            None if matches!(err_type, "ValueError" | CONTEXT_FAMILY) => return Err(bad()),
             None => return Ok(None),
         };
         let py::Expr::Name(n) = target else {
@@ -412,8 +487,19 @@ impl Lowerer {
             ));
         };
         let name = n.id.as_str();
-        let kind = self.value_error_class(module, name)?;
-        let family = if kind.is_some() { "ValueError" } else { name };
+        let kind = self.exception_class(module, name)?;
+        if kind.is_none() && name == CONTEXT_FAMILY {
+            return Err(bad());
+        }
+        let family = match &kind {
+            Some(Exception {
+                payload: Payload::Context(_),
+                ..
+            }) => CONTEXT_FAMILY,
+            Some(_) if err_type == CONTEXT_FAMILY => CONTEXT_FAMILY,
+            Some(_) => "ValueError",
+            None => name,
+        };
         if sanitize_ident(family) != err_type {
             return Err(self.err_node(module, raise.range(), format!(
                 "cannot represent mixed exception families `{err_type}` and `{family}` in one result"
@@ -435,12 +521,16 @@ impl Lowerer {
             }
             return Ok(None);
         };
-        if err_type != "ValueError"
-            || env.vars.contains_key(name)
-            || env.local_fns.contains_key(name)
-            || raise.cause.is_some()
-            || args.is_some_and(|a| !a.keywords.is_empty())
+        if env.vars.contains_key(name) || env.local_fns.contains_key(name) || raise.cause.is_some()
         {
+            return Err(bad());
+        }
+        if let Payload::Context(spec) = kind.payload {
+            return self
+                .context_error(module, env, kind.class, *spec, args.ok_or_else(bad)?)
+                .map(Some);
+        }
+        if args.is_some_and(|a| !a.keywords.is_empty()) {
             return Err(bad());
         }
         let args = args.map_or(&[][..], |a| a.args.as_ref());
@@ -471,6 +561,7 @@ impl Lowerer {
                     Expr::StrLit(value.clone()),
                 ])));
                 return Ok(Some(self.build_value_error(
+                    err_type,
                     kind.class,
                     Some(Expr::StrLit(message)),
                     Vec::new(),
@@ -491,6 +582,12 @@ impl Lowerer {
             }
             _ => return Err(bad()),
         };
-        Ok(Some(self.value_error(kind.class, message, details)))
+        Ok(Some(self.build_value_error(
+            err_type,
+            kind.class,
+            message,
+            details,
+            Expr::NoneLit,
+        )))
     }
 }

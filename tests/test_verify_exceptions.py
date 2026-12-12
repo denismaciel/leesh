@@ -245,3 +245,109 @@ def test_exception_arguments_cannot_disappear(project: Project, dafny: str) -> N
     result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
     output = result.stdout + result.stderr
     assert "BLOCKED" in output and "unsupported exception payload" in output, output
+
+
+CONTEXT = """\
+    from enum import StrEnum
+
+    class Reason(StrEnum):
+        INVALID = "invalid"
+        FINISHED = "finished"
+
+    class ServiceError(Exception):
+        status: int = 500
+        retryable: bool = True
+
+        def __init__(self, message: str, **context: object) -> None:
+            super().__init__(message)
+            self.context = context
+
+    class StateError(ServiceError):
+        status = 409
+        code = "CONFLICT"
+
+        def __init__(self, reason: Reason, message: str) -> None:
+            super().__init__(message, reason=reason.value)
+            self.reason = reason
+
+    class RequestError(ServiceError):
+        def __init__(self, message: str = "required", **context: object) -> None:
+            super().__init__(message, **context)
+
+    def validate(items: list[Reason], n: int) -> int:
+        if n < 0:
+            raise ValueError("negative")
+        if items:
+            raise StateError(items[0], "invalid state")
+        if not n:
+            raise RequestError(count=n, labels=["first"], active=False)
+        return n
+"""
+
+
+def verify_context(project: Project, dafny: str, source: str) -> tuple[int, str]:
+    project.write({CORE: source})
+    result = project.run(
+        "verify",
+        "check",
+        "--auto",
+        "--function",
+        "validate",
+        "--out",
+        str(project.root / "out"),
+        "--dafny",
+        dafny,
+        CORE,
+    )
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_context_errors_keep_enum_argument_metadata_and_named_values(
+    project: Project, dafny: str
+) -> None:
+    status, output = verify_context(project, dafny, CONTEXT)
+    assert status == 0 and "PASS" in output, output
+    code = next((project.root / "out").rglob("validate.dfy.gen")).read_text()
+    assert 'PythonException("negative", "builtins.ValueError"' in code
+    assert 'PythonException("invalid state", "example.domains.orders.core.StateError"' in code
+    assert 'Some(("reason", "example.domains.orders.core.Reason", (match items[0]' in code
+    assert '("reason", Some(Reason_value(items[0]))' in code
+    assert '("status", None, Some(409)' in code
+    assert '("code", Some("CONFLICT")' in code
+    assert '("retryable", None, None, Some(true)' in code
+    assert 'PythonException("required", "example.domains.orders.core.RequestError"' in code
+    assert '("count", None, Some(n)' in code
+    assert '("labels", None, None, None, Some(["first"])' in code
+    assert '("active", None, None, Some(false)' in code
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("self.context = context", "self.context = {}"),
+        ("self.reason = reason", "self.reason = Reason.FINISHED"),
+        ("reason=reason.value", "reason=reason.name"),
+        ("message, **context)", "message)"),
+        ("status = 409", "status = compute()"),
+        ("items[0]", "Reason.MISSING"),
+        ("items[0]", '"invalid"'),
+        ("count=n", "count={1: n}"),
+        ("count=n", "**values"),
+        ("active=False)", "active=False) from cause"),
+        ("active=False)", "active=False, self=n)"),
+        ("raise ValueError", "raise TypeError"),
+    ],
+)
+def test_incomplete_exception_context_blocks_proof(
+    project: Project, dafny: str, change: tuple[str, str]
+) -> None:
+    status, output = verify_context(project, dafny, CONTEXT.replace(*change))
+    assert status == 1 and "BLOCKED" in output, output
+
+
+@pytest.mark.parametrize("change", [("count=n", "count=1 // n"), ("items[0]", "items[1]")])
+def test_exception_payload_still_checks_preconditions(
+    project: Project, dafny: str, change: tuple[str, str]
+) -> None:
+    status, output = verify_context(project, dafny, CONTEXT.replace(*change))
+    assert status == 1 and "FAIL" in output and "BLOCKED" not in output, output

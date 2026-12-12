@@ -230,7 +230,7 @@ impl Lowerer {
             other => other.dafny_name(),
         };
         if self.python_mode
-            && let Some(error) = self.python_value_error(module, raise_stmt, env, &err_dc_name)?
+            && let Some(error) = self.python_exception(module, raise_stmt, env, &err_dc_name)?
         {
             return Ok(error);
         }

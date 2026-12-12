@@ -1204,8 +1204,8 @@ impl Lowerer {
             &mut raised_names,
             &mut visited_fns,
         )?;
-        if let Some(first) = raised_names.into_iter().next() {
-            Ok(Some(self.register_error_type(&first)))
+        if let Some(family) = self.result_error_family(&raised_names) {
+            Ok(Some(self.register_error_type(family)))
         } else {
             Ok(None)
         }
