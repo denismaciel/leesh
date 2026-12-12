@@ -11,7 +11,6 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -634,36 +633,38 @@ def test_same_module_name_in_distinct_projects(tmp_path: Path) -> None:
         assert [f.status for f in report.functions] == ["passed"], report.format_human()
 
 
-def test_package_imports_shadow_then_restore_caller(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    src = tmp_path / "src"
-    pkg = src / "diff_package"
-    pkg.mkdir(parents=True)
-    (pkg / "__init__.py").write_text("from .helper import value\n")
-    (pkg / "helper.py").write_text("value = 7\n")
-    (src / "diff_sibling.py").write_text("value = 3\n")
-    target = pkg / "probe.py"
-    target.write_text(
-        "from . import value\n"
-        "def compute():\n"
-        "    import diff_sibling\n"
-        "    return value + diff_sibling.value\n"
-    )
-    saved = {
-        key: ModuleType(key)
-        for key in ("diff_package", "diff_package.helper", "diff_package.probe", "diff_sibling")
-    }
-    for key, module in saved.items():
-        monkeypatch.setitem(sys.modules, key, module)
-    monkeypatch.setattr(sys, "path", [*sys.path, str(src)])
-    path = sys.path.copy()
-    with _load_python_module(target, tmp_path) as probe:
-        assert probe.compute() == 10
-        assert sys.modules["diff_package"].probe is probe
-    assert sys.path == path
-    for key, module in saved.items():
-        assert sys.modules[key] is module
+def test_package_imports_shadow_then_restore_caller(tmp_path: Path) -> None:
+    def write_package(root: Path, number: int) -> Path:
+        src = root / "src"
+        pkg = src / "diff_package"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("from .helper import value\n")
+        (pkg / "helper.py").write_text(f"value = {number}\n")
+        (src / "diff_sibling.py").write_text(f"value = {number + 1}\n")
+        target = pkg / "probe.py"
+        target.write_text(
+            "from . import value\n"
+            "def compute():\n"
+            "    import diff_sibling\n"
+            "    return value + diff_sibling.value\n"
+        )
+        return target
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    with _load_python_module(write_package(left, 1), left) as caller:
+        assert caller.compute() == 3
+        path = sys.path.copy()
+        saved = {
+            key: sys.modules[key]
+            for key in ("diff_package", "diff_package.helper", "diff_package.probe", "diff_sibling")
+        }
+        with _load_python_module(write_package(right, 7), right) as probe:
+            assert probe.compute() == 15
+            assert sys.modules["diff_package"].probe is probe
+        assert sys.path == path
+        assert caller.compute() == 3
+        for key, module in saved.items():
+            assert sys.modules[key] is module
 
 
 @pytest.mark.parametrize("nested", [False, True])
