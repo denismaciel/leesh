@@ -107,6 +107,71 @@ impl GuardContext<'_> {
         }
     }
 
+    fn optional_annotation(&self, key: &str) -> Option<&py::Expr> {
+        let py::Stmt::ClassDef(class) = &self.module.stmts[self.meta.class_stmt_idx] else {
+            return None;
+        };
+        let mut declarations = class.body.iter().filter_map(|stmt| {
+            let py::Stmt::AnnAssign(a) = stmt else {
+                return None;
+            };
+            matches!(a.target.as_ref(), py::Expr::Name(n) if n.id.as_str() == key)
+                .then_some(a.annotation.as_ref())
+        });
+        let py::Expr::BinOp(union) = declarations.next()? else {
+            return None;
+        };
+        if declarations.next().is_some()
+            || union.op != py::Operator::BitOr
+            || !matches!(union.right.as_ref(), py::Expr::NoneLiteral(_))
+        {
+            return None;
+        }
+        Some(union.left.as_ref())
+    }
+
+    fn optional_freeze(&self, key: &str, choice: &py::ExprIf, finite: bool) -> Option<()> {
+        let test = choice.test.as_compare_expr()?;
+        let [field, py::Expr::NoneLiteral(_)] = test.operands.as_ref() else {
+            return None;
+        };
+        let call = choice.body.as_call_expr()?;
+        let factory = call.func.as_name_expr()?.id.as_str();
+        let [arg] = call.arguments.args.as_slice() else {
+            return None;
+        };
+        if test.ops.as_ref() != [py::CmpOp::IsNot]
+            || self.data_field(field)?.py_name != key
+            || !matches!(choice.orelse.as_ref(), py::Expr::NoneLiteral(_))
+            || !self.unshadowed(factory)
+            || !call.arguments.keywords.is_empty()
+            || self.data_field(arg)?.py_name != key
+        {
+            return None;
+        }
+        let Type::Option(inner) = self.field(arg)?.1 else {
+            return None;
+        };
+        let collection = self.optional_annotation(key)?.as_subscript_expr()?;
+        let name = collection.value.as_name_expr()?.id.as_str();
+        if factory == "tuple"
+            && name == "tuple"
+            && matches!(inner.as_ref(), Type::Seq(_) | Type::Tuple(_))
+        {
+            return Some(());
+        }
+        self.module.require_unique(name).ok()?;
+        let import = self.module.imports.get(name)?;
+        if !matches!(import.module.as_str(), "collections.abc" | "typing") {
+            return None;
+        }
+        match (factory, import.name.as_str(), inner.as_ref()) {
+            ("tuple", "Sequence", Type::Seq(_)) if finite => Some(()),
+            ("frozendict", "Mapping", Type::Map(..)) => Some(()),
+            _ => None,
+        }
+    }
+
     fn normalize(&mut self, expr: &py::Expr, steps: &mut Vec<Step>) -> Option<()> {
         let py::Expr::Call(c) = expr else { return None };
         let py::Expr::Attribute(method) = c.func.as_ref() else {
@@ -124,6 +189,9 @@ impl GuardContext<'_> {
             || !c.arguments.keywords.is_empty()
         {
             return None;
+        }
+        if let py::Expr::If(choice) = rhs {
+            return self.optional_freeze(key.value.to_str(), choice, false);
         }
         if self.freezes_same_value(key.value.to_str(), rhs) {
             return Some(());
@@ -170,7 +238,11 @@ impl GuardContext<'_> {
         match expr {
             py::Expr::Attribute(_) => {
                 let (name, ty) = self.field(expr)?;
-                (*ty == Type::Int).then_some(name)
+                match ty {
+                    Type::Int => Some(name),
+                    Type::Option(inner) if **inner == Type::Int => Some(format!("{name}.value")),
+                    _ => None,
+                }
             }
             py::Expr::Name(n) => {
                 let name = n.id.as_str();
@@ -295,6 +367,17 @@ impl GuardContext<'_> {
                 match ty {
                     Type::Bool => Some(name),
                     Type::Int => Some(format!("({name} != 0)")),
+                    Type::Option(inner) => {
+                        let truth = match inner.as_ref() {
+                            Type::Bool => format!("{name}.value"),
+                            Type::Int => format!("{name}.value != 0"),
+                            Type::Seq(_) | Type::Str | Type::Map(..) | Type::Set(_) => {
+                                format!("|{name}.value| > 0")
+                            }
+                            _ => return None,
+                        };
+                        Some(format!("({name}.Some? && {truth})"))
+                    }
                     _ => Some(format!("({} > 0)", self.length(expr)?)),
                 }
             }
@@ -312,6 +395,10 @@ impl GuardContext<'_> {
 }
 
 fn plain_method(hook: &py::StmtFunctionDef) -> bool {
+    hook.decorator_list.is_empty() && self_only(hook)
+}
+
+fn self_only(hook: &py::StmtFunctionDef) -> bool {
     let params = &hook.parameters;
     let [param] = params.args.as_slice() else {
         return false;
@@ -319,7 +406,6 @@ fn plain_method(hook: &py::StmtFunctionDef) -> bool {
     !hook.is_async
         && hook.type_params.is_none()
         && param.default.is_none()
-        && hook.decorator_list.is_empty()
         && param.parameter.name.as_str() == "self"
         && params.posonlyargs.is_empty()
         && params.kwonlyargs.is_empty()

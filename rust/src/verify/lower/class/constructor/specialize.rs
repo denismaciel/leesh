@@ -53,6 +53,53 @@ struct Path<'a, 'b> {
     budget: usize,
 }
 
+impl<'a> GuardContext<'a> {
+    fn helper(&self, name: &str) -> Option<&'a py::StmtFunctionDef> {
+        if name.starts_with("__") {
+            return None;
+        }
+        let py::Stmt::ClassDef(class) = &self.module.stmts[self.meta.class_stmt_idx] else {
+            return None;
+        };
+        let mut matching = class.body.iter().filter_map(|s| match s {
+            py::Stmt::FunctionDef(f) if f.name.as_str() == name => Some(f),
+            _ => None,
+        });
+        let helper = matching.next()?;
+        if matching.next().is_some()
+            || self.meta.fields.iter().any(|f| f.py_name == name)
+            || class.body.iter().any(|s| match s {
+                py::Stmt::Assign(a) => a
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t,py::Expr::Name(n) if n.id.as_str()==name)),
+                py::Stmt::AnnAssign(a) => {
+                    matches!(a.target.as_ref(),py::Expr::Name(n) if n.id.as_str()==name)
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some(helper)
+    }
+}
+
+// Parser maps and literal sequences have a known finite representation.
+// A bare sequence parameter might refer to a user-defined iterable.
+fn constructed_sequence(expr: &Expr) -> bool {
+    match expr {
+        Expr::NoneLit | Expr::SeqMap { .. } | Expr::SeqLit(_) => true,
+        Expr::If {
+            then_br, else_br, ..
+        } => constructed_sequence(then_br) && constructed_sequence(else_br),
+        Expr::Let { body, .. } | Expr::Assert { body, .. } | Expr::Some(body) => {
+            constructed_sequence(body)
+        }
+        _ => false,
+    }
+}
+
 impl Path<'_, '_> {
     fn value(&self, expr: &py::Expr) -> Option<&Expr> {
         let field = self.ctx.data_field(expr)?;
@@ -154,68 +201,7 @@ impl Path<'_, '_> {
     }
 
     fn optional_annotation(&self, key: &str) -> Option<&py::Expr> {
-        let module = self.ctx.module;
-        let py::Stmt::ClassDef(class) = &module.stmts[self.ctx.meta.class_stmt_idx] else {
-            return None;
-        };
-        let mut declarations = class.body.iter().filter_map(|stmt| {
-            let py::Stmt::AnnAssign(a) = stmt else {
-                return None;
-            };
-            matches!(a.target.as_ref(), py::Expr::Name(n) if n.id.as_str() == key)
-                .then_some(a.annotation.as_ref())
-        });
-        let annotation = declarations.next()?;
-        if declarations.next().is_some() {
-            return None;
-        }
-        let py::Expr::BinOp(union) = annotation else {
-            return None;
-        };
-        if union.op != py::Operator::BitOr
-            || !matches!(union.right.as_ref(), py::Expr::NoneLiteral(_))
-        {
-            return None;
-        }
-        Some(union.left.as_ref())
-    }
-
-    // A concrete sequence literal is a finite list or tuple. Its tuple
-    // snapshot preserves order and elements in the sequence representation.
-    // Refuse annotations promising a mutable list, and unknown iterables.
-    fn optional_tuple(&mut self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
-        let py::Expr::Call(call) = rhs else {
-            return None;
-        };
-        let [arg] = call.arguments.args.as_ref() else {
-            return None;
-        };
-        if !matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "tuple")
-            || !self.ctx.unshadowed("tuple")
-            || scope.locals.contains("tuple")
-            || !call.arguments.keywords.is_empty()
-            || self.ctx.data_field(arg)?.py_name != key
-            || !matches!(self.ctx.field(arg)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
-            || self.literal_length(arg).is_none()
-        {
-            return None;
-        }
-        let module = self.ctx.module;
-        let py::Expr::Subscript(collection) = self.optional_annotation(key)? else {
-            return None;
-        };
-        let py::Expr::Name(base) = collection.value.as_ref() else {
-            return None;
-        };
-        let name = base.id.as_str();
-        if name == "tuple" {
-            return Some(());
-        }
-        module.require_unique(name).ok()?;
-        let import = module.imports.get(name)?;
-        (matches!(import.module.as_str(), "collections.abc" | "typing")
-            && import.name == "Sequence")
-            .then_some(())
+        self.ctx.optional_annotation(key)
     }
 
     fn sequence_length(&mut self, expr: &py::Expr) -> Option<usize> {
@@ -230,6 +216,79 @@ impl Path<'_, '_> {
             "{name}.Some? && |{name}.value| == {length}"
         )));
         Some(length)
+    }
+
+    // A read-only property is a separate scope. In particular a generator
+    // over an empty input cannot evaluate its filters or projections.
+    fn property(&mut self, attr: &py::ExprAttribute) -> Option<bool> {
+        if !matches!(attr.value.as_ref(), py::Expr::Name(n) if n.id.as_str()=="self")
+            || !self.ctx.unshadowed("property")
+        {
+            return None;
+        }
+        let name = attr.attr.as_str();
+        let f = self.ctx.helper(name)?;
+        let [decorator] = f.decorator_list.as_slice() else {
+            return None;
+        };
+        if !self_only(f)
+            || !matches!(&decorator.expression,py::Expr::Name(n) if n.id.as_str()=="property")
+            || !self.active.insert(name.to_owned())
+        {
+            return None;
+        }
+        self.budget = self.budget.checked_sub(1)?;
+        let mut body = f.body.as_slice();
+        if body.first().is_some_and(is_docstring_stmt) {
+            body = &body[1..];
+        }
+        let [py::Stmt::Return(r)] = body else {
+            return None;
+        };
+        let expr = r.value.as_deref()?;
+        if py::helpers::any_over_body(body, |e| {
+            matches!(
+                e,
+                py::Expr::Named(_)
+                    | py::Expr::Yield(_)
+                    | py::Expr::YieldFrom(_)
+                    | py::Expr::Await(_)
+            )
+        }) {
+            return None;
+        }
+        let result = if let py::Expr::Call(call) = expr
+            && let Some(n) = call.func.as_name_expr()
+            && matches!(
+                n.id.as_str(),
+                "any" | "all" | "tuple" | "frozenset" | "list" | "set"
+            )
+            && self.ctx.unshadowed(n.id.as_str())
+            && call.arguments.keywords.is_empty()
+            && let [py::Expr::Generator(g)] = call.arguments.args.as_slice()
+            && g.generators.iter().all(|c| !c.is_async)
+        {
+            let outer = &g.generators.first()?.iter;
+            let py::Expr::BoolOp(b) = outer else {
+                return None;
+            };
+            let [field, fallback] = b.values.as_slice() else {
+                return None;
+            };
+            if b.op != py::BoolOp::Or
+                || !(matches!(fallback, py::Expr::Tuple(t) if t.elts.is_empty())
+                    || matches!(fallback, py::Expr::List(l) if l.elts.is_empty()))
+                || !matches!(self.ctx.field(field)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
+                || self.choose(&Scope::default(), &HashMap::new(), field)?
+            {
+                return None;
+            }
+            n.id.as_str() == "all"
+        } else {
+            self.choose(&Scope::default(), &HashMap::new(), expr)?
+        };
+        self.active.remove(name);
+        Some(result)
     }
 
     fn choose(
@@ -253,6 +312,9 @@ impl Path<'_, '_> {
             }
             py::Expr::Name(n) => return Some(!filtered.get(n.id.as_str())?.is_empty()),
             py::Expr::Call(call) => return self.finite_test(scope, filtered, call),
+            py::Expr::Attribute(a) if self.ctx.data_field(expr).is_none() => {
+                return self.property(a);
+            }
             py::Expr::Attribute(_) => {
                 let truth = match self.value(expr)? {
                     Expr::Some(_) => return Some(self.sequence_length(expr)? != 0),
@@ -384,33 +446,7 @@ impl Path<'_, '_> {
         }
         if receiver.id.as_str() == "self" && call.arguments.args.is_empty() {
             let name = method.attr.as_str();
-            if name.starts_with("__") {
-                return None;
-            }
-            let py::Stmt::ClassDef(class) = &self.ctx.module.stmts[self.ctx.meta.class_stmt_idx]
-            else {
-                return None;
-            };
-            let mut matching = class.body.iter().filter_map(|s| match s {
-                py::Stmt::FunctionDef(f) if f.name.as_str() == name => Some(f),
-                _ => None,
-            });
-            let helper = matching.next()?;
-            if matching.next().is_some()
-                || self.ctx.meta.fields.iter().any(|f| f.py_name == name)
-                || class.body.iter().any(|s| match s {
-                    py::Stmt::Assign(a) => a
-                        .targets
-                        .iter()
-                        .any(|t| matches!(t,py::Expr::Name(n) if n.id.as_str()==name)),
-                    py::Stmt::AnnAssign(a) => {
-                        matches!(a.target.as_ref(),py::Expr::Name(n) if n.id.as_str()==name)
-                    }
-                    _ => false,
-                })
-            {
-                return None;
-            }
+            let helper = self.ctx.helper(name)?;
             return self.method(helper);
         }
         let [py::Expr::Name(this), py::Expr::StringLiteral(key), rhs] =
@@ -440,10 +476,18 @@ impl Path<'_, '_> {
             {
                 return None;
             }
-            if self.choose(scope, filtered, &choice.test)? {
-                return self.optional_tuple(scope, key, &choice.body);
+            // If absent, no conversion is evaluated. Otherwise validate
+            // both the origin of the sequence and the converter.
+            if matches!(self.value(field)?, Expr::NoneLit) {
+                self.choose(scope, filtered, &choice.test)?;
+                return Some(());
             }
-            return Some(());
+            if scope.locals.contains("tuple") || scope.locals.contains("frozendict") {
+                return None;
+            }
+            let finite =
+                self.literal_length(field).is_some() || constructed_sequence(self.value(field)?);
+            return self.ctx.optional_freeze(key, choice, finite);
         }
         let py::Expr::Call(freeze) = rhs else {
             return None;
