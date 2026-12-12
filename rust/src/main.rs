@@ -59,6 +59,19 @@ enum Command {
         #[arg(long)]
         entrypoint: Vec<String>,
     },
+    /// Inventory per-function branches, cyclomatic complexity and nesting (no manifest needed).
+    Complexity {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long,default_value="text",value_parser=["text","json"])]
+        format: String,
+        /// Functions shown in text output (0 = all); JSON always lists every function.
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+        #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
+    },
     Baseline {
         #[arg(long)]
         root: Option<PathBuf>,
@@ -440,6 +453,20 @@ fn execute(command: Command) -> Result<u8, String> {
                 )
             );
             Ok(0)
+        }
+        Command::Complexity {
+            paths,
+            root,
+            format,
+            top,
+            jobs,
+        } => {
+            set_jobs(jobs)?;
+            let root = root.map_or_else(
+                || workspace::find_root(&std::env::current_dir().unwrap()),
+                |p| absolute(&p),
+            );
+            leesh_rust::complexity::run(&paths, &root, &format, top)
         }
         Command::Baseline {
             root,

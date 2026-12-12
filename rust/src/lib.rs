@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod complexity;
 pub mod dead_code;
 pub mod dependencies;
 pub mod engine;
