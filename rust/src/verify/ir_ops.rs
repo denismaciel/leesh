@@ -2436,6 +2436,11 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             }
             "PySortInts" => p.sort_ints = true,
             "PySlice" => p.slice_seq = true,
+            "PyUtcDay" => {
+                p.utc_day = true;
+                p.datetime = true;
+                p.date = true;
+            }
             "PyLines" => p.split_lines = true,
             "PyEscapeHtml" => {
                 p.escape_html = true;

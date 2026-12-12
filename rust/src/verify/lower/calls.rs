@@ -2896,6 +2896,38 @@ impl Lowerer {
                             py::InterpolatedStringElement::Interpolation(interp) => {
                                 let (e, ty) =
                                     self.lower_expr(module, &interp.expression, env, None)?;
+                                if self.python_mode
+                                    && matches!(ty, Type::Date | Type::DateTime)
+                                    && interp.conversion == py::ConversionFlag::None
+                                    && interp.debug_text.is_none()
+                                    && let Some(spec) = &interp.format_spec
+                                    && let [py::InterpolatedStringElement::Literal(lit)] =
+                                        &spec.elements[..]
+                                {
+                                    let var = self.fresh_local_name(env, "iso_date");
+                                    let body = Self::numeric_date_format(&lit.value, &var)
+                                        .ok_or_else(|| {
+                                            self.err_at(
+                                                module,
+                                                _line,
+                                                "unsupported numeric date format",
+                                            )
+                                        })?;
+                                    let day = if ty == Type::Date {
+                                        e
+                                    } else {
+                                        Expr::Call {
+                                            callee: "PyUtcDay".into(),
+                                            args: vec![e],
+                                        }
+                                    };
+                                    parts.push(Expr::Let {
+                                        var,
+                                        val: Box::new(Expr::FormatDateIso(Box::new(day))),
+                                        body: Box::new(body),
+                                    });
+                                    continue;
+                                }
                                 let base_type = match &ty {
                                     Type::Option(inner) => inner.as_ref(),
                                     ty => ty,

@@ -642,7 +642,21 @@ impl Emitter {
         }
         if p.datetime {
             sep(self);
-            self.emit_line("  type DateTime = int");
+            if p.utc_day {
+                let units: i64 = if p.time_unit_us {
+                    86_400_000_000
+                } else {
+                    86_400
+                };
+                self.emit_line(format!(
+                    "  type DateTime = t: int | -719162 * {units} <= t < 2932897 * {units}"
+                ));
+                self.emit_line(format!(
+                    "  function PyUtcDay(t: DateTime): Date {{ t / {units} }}"
+                ));
+            } else {
+                self.emit_line("  type DateTime = int");
+            }
         }
         if p.time {
             sep(self);

@@ -214,8 +214,10 @@ Python proofs model exact `datetime.date` values from years 1 through 9999.
 They support `isoformat()` and literal ASCII `strftime` formats using `%Y`,
 `%y`, `%m`, `%d` and `%%`. The model uses CPython 3.14 numeric formatting
 with four digits for `%Y`, even before year 1000. Older runtimes can omit
-leading zeros. Locale-dependent names, platform flags and formatting dates
-derived from `datetime` values are unsupported.
+leading zeros. The same numeric directives work in f-strings for dates and
+UTC datetimes, such as `f"{stamp:%Y%m%d}"`. The proof assumes UTC input and
+does no timezone conversion. Locale-dependent names, platform flags and
+formatting the result of `stamp.date()` are unsupported.
 
 ### Bounded schedules
 

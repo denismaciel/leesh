@@ -34,10 +34,10 @@ def test_numeric_dates_match_python(project: Project, dafny: str) -> None:
     project.write(
         {
             CORE: """\
-                from datetime import date
+                from datetime import date, datetime
 
-                def render(d: date) -> str:
-                    return d.isoformat() + " " + d.strftime("%m/%d/%Y %Y%m%d %% %y")
+                def render(d: date, t: datetime) -> str:
+                    return f"{d:%Y-%m-%d} " + d.strftime("%m/%d/%Y %Y%m%d %% %y") + f" {t:%Y%m%d}"
             """
         }
     )
@@ -50,13 +50,14 @@ def test_numeric_dates_match_python(project: Project, dafny: str) -> None:
     expected = []
     for d in dates:
         days = (d - date(1970, 1, 1)).days
-        main.append(f'  print render({days}), "\\n";')
+        main.append(f'  print render({days}, {days * 86400 + 86399}), "\\n";')
         # CPython before 3.14 can delegate %Y padding to the platform.
         if sys.version_info >= (3, 14):
             expected.append(f"{d.isoformat()} {d:%m/%d/%Y %Y%m%d %% %y}")
         else:
             year = str(d.year).zfill(4)
             expected.append(f"{d.isoformat()} {d:%m/%d}/{year} {year}{d:%m%d %% %y}")
+        expected[-1] += " " + d.isoformat().replace("-", "")
     harness = project.root / "calendar.dfy"
     harness.write_text(generated.rsplit("}", 1)[0] + "\n".join([*main, "}", "}"]))
     run = subprocess.run(

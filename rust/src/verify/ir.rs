@@ -123,6 +123,7 @@ pub struct PreludeNeeds {
     pub time_unit_us: bool,
     pub opaque_types: Vec<String>,
     pub weekday: bool,
+    pub utc_day: bool,
     pub date_of: bool,
     pub format_date_iso: bool,
     pub date_max: bool,
