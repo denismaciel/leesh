@@ -1050,7 +1050,12 @@ impl Lowerer {
                     && matches!(&decl_ty,Type::Opaque(n) if n=="PyObject")
                     && matches!(
                         val_ty,
-                        Type::Union(_) | Type::Dataclass(_) | Type::Str | Type::Bool | Type::Int
+                        Type::Union(_)
+                            | Type::Dataclass(_)
+                            | Type::Enum(_)
+                            | Type::Str
+                            | Type::Bool
+                            | Type::Int
                     ) {
                     val_ty.clone()
                 } else {

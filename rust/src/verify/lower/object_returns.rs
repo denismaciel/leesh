@@ -7,11 +7,23 @@ use ruff_python_ast::visitor::{self, Visitor};
 #[derive(Default)]
 struct Returns<'a> {
     values: Vec<&'a py::StmtReturn>,
+    aliases: HashMap<&'a str, Option<&'a py::Expr>>,
     locals: HashSet<&'a str>,
 }
 
 impl<'a> Visitor<'a> for Returns<'a> {
     fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+        let alias = match stmt {
+            py::Stmt::AnnAssign(a) => a.value.as_deref().map(|value| (a.target.as_ref(), value)),
+            py::Stmt::Assign(a) if a.targets.len() == 1 => Some((&a.targets[0], a.value.as_ref())),
+            _ => None,
+        };
+        if let Some((py::Expr::Name(n), value)) = alias {
+            self.aliases
+                .entry(n.id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(value));
+        }
         match stmt {
             py::Stmt::FunctionDef(f) => {
                 self.locals.insert(f.name.as_str());
@@ -51,10 +63,84 @@ impl<'a> Visitor<'a> for Returns<'a> {
 }
 
 impl Lowerer {
+    // Keep an annotated local alias transparent when its source is a
+    // parameter or field. Candidate types are validated at every return.
+    fn projected_return(
+        &self,
+        expr: &py::Expr,
+        params: &[FnParamMeta],
+        facts: &Returns<'_>,
+    ) -> Option<Type> {
+        let expr = if let py::Expr::Name(n) = expr {
+            if let Some(p) = params.iter().find(|p| p.py_name == n.id.as_str()) {
+                return (!self.contains_dynamic_object(&p.ty)).then(|| p.ty.clone());
+            }
+            facts.aliases.get(n.id.as_str())?.as_ref().copied()?
+        } else {
+            expr
+        };
+        let py::Expr::Attribute(a) = expr else {
+            return None;
+        };
+        let py::Expr::Name(root) = a.value.as_ref() else {
+            return None;
+        };
+        let p = params.iter().find(|p| p.py_name == root.id.as_str())?;
+        let subject = match &p.ty {
+            Type::Option(t) => t.as_ref(),
+            ty => ty,
+        };
+        let variants = match subject {
+            Type::Union(name) => self.unions[*self.union_indices.get(name)?]
+                .member_types
+                .as_slice(),
+            ty => std::slice::from_ref(ty),
+        };
+        let mut candidate = None;
+        for variant in variants {
+            let Type::Dataclass(name) = variant else {
+                continue;
+            };
+            let Some(field) = self
+                .dataclass_meta
+                .get(name)?
+                .fields
+                .iter()
+                .find(|f| f.py_name == a.attr.as_str())
+            else {
+                continue;
+            };
+            if self.contains_dynamic_object(&field.ty)
+                || candidate.is_some_and(|ty| ty != &field.ty)
+            {
+                return None;
+            }
+            candidate = Some(&field.ty);
+        }
+        candidate.cloned()
+    }
+
+    pub(super) fn refine_helper_return(&mut self, meta: &mut FnMeta) -> Result<(), VerifyError> {
+        let result = match &mut meta.ret_ty {
+            Type::Result(ok, _) => ok.as_mut(),
+            other => other,
+        };
+        if !Self::dynamic_object(result) || meta.class_body_idx.is_some() {
+            return Ok(());
+        }
+        let function =
+            Self::get_fn_def_stmt(self.loader.get(&meta.module), meta.stmt_idx, None).clone();
+        if let Some(ty) = self.concrete_object_return(&meta.module, &function, &meta.params)? {
+            *result = ty;
+        }
+        Ok(())
+    }
+
     pub(super) fn concrete_object_return(
         &mut self,
         module: &str,
         function: &py::StmtFunctionDef,
+        params: &[FnParamMeta],
     ) -> Result<Option<Type>, VerifyError> {
         let mut returns = Returns::default();
         returns.visit_body(&function.body);
@@ -65,11 +151,20 @@ impl Lowerer {
                 .map(|param| param.name().as_str()),
         );
         let mut inferred = None;
-        for ret in returns.values {
+        let mut nullable = false;
+        for ret in &returns.values {
             let Some(expr) = ret.value.as_deref() else {
                 return Ok(None);
             };
-            let Some(ty) = self.return_candidate(module, expr, &returns.locals)? else {
+            if matches!(expr, py::Expr::NoneLiteral(_)) {
+                nullable = true;
+                continue;
+            }
+            let ty = if let Some(value) = self.projected_return(expr, params, &returns) {
+                value
+            } else if let Some(ty) = self.return_candidate(module, expr, &returns.locals)? {
+                ty
+            } else {
                 return Ok(None);
             };
             if inferred.as_ref().is_some_and(|prev| prev != &ty) {
@@ -77,7 +172,13 @@ impl Lowerer {
             }
             inferred = Some(ty);
         }
-        Ok(inferred)
+        Ok(inferred.map(|ty| {
+            if nullable && !matches!(ty, Type::Option(_) | Type::NoneOnly) {
+                Type::Option(Box::new(ty))
+            } else {
+                ty
+            }
+        }))
     }
 
     fn return_candidate(

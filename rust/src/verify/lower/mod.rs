@@ -2068,7 +2068,7 @@ impl Lowerer {
         if self.python_mode
             && class_body_idx.is_none()
             && matches!(&raw_ret_ty, Type::Opaque(name) if name == "PyObject")
-            && let Some(concrete) = self.concrete_object_return(module, &func)?
+            && let Some(concrete) = self.concrete_object_return(module, &func, &params)?
         {
             raw_ret_ty = concrete;
         }

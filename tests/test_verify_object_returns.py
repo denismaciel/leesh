@@ -179,3 +179,55 @@ def test_match_preserves_unreachable_obligation(project: Project, dafny: str, va
         assert result.returncode == 0 and "PASS" in output, output
     else:
         assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_specialized_projection(project: Project, dafny: str, valid: bool) -> None:
+    project.write(
+        {
+            "core.py": f"""
+                from dataclasses import dataclass
+                from enum import Enum
+
+                class State(Enum):
+                    active = "a"
+                    closed = "b"
+
+                @dataclass(frozen=True)
+                class Missing:
+                    pass
+
+                @dataclass(frozen=True)
+                class Found:
+                    state: State
+
+                def payload(obj: object) -> object:
+                    if isinstance(obj, Missing):
+                        return None
+                    if isinstance(obj, Found):
+                        state: object = obj.state
+                        return state
+                    raise TypeError("unknown variant")
+
+                def identity(value: object) -> object:
+                    return value
+
+                def check(item: Found | Missing, n: int) -> bool:
+                    state = payload(item)
+                    assert identity(n) == n
+                    if isinstance(item, Found):
+                        assert state {"==" if valid else "!="} item.state
+                        return True
+                    assert state is None
+                    return False
+            """
+        }
+    )
+    result = project.run(
+        "verify", "check", "--auto", "--function", "check", "--dafny", dafny, "core.py"
+    )
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output

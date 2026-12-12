@@ -158,6 +158,7 @@ impl Lowerer {
                 format!("too many object specializations for `{name}`"),
             ));
         }
+        self.refine_helper_return(&mut meta)?;
         let key = (meta.module.clone(), format!("#{}#{count}", meta.stmt_idx));
         meta.name = format!("{}'typed'{count}", meta.name);
         self.fn_meta.insert(key.clone(), meta.clone());
