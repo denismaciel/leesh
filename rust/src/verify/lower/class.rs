@@ -1236,6 +1236,24 @@ impl Lowerer {
         let Some(ret_ty) = common_ret_ty else {
             return Ok(None);
         };
+        // A stored field can implement the same readable attribute as
+        // another variant's property. Only include compatible projections.
+        let mut fields = HashMap::new();
+        let mut ret_ty = ret_ty;
+        if self.python_mode {
+            for member in &member_types {
+                if let Type::Dataclass(name) = member
+                    && !supported.contains(name)
+                    && let Some(meta) = self.dataclass_meta.get(name)
+                    && let Some(field) = meta.fields.iter().find(|f| f.py_name == prop_py)
+                    && let Some(unified) = unify_optional_types(&ret_ty, &field.ty)
+                {
+                    ret_ty = unified;
+                    fields.insert(name.clone(), (field.name.clone(), field.ty.clone()));
+                    supported.push(name.clone());
+                }
+            }
+        }
         let dafny_prop = sanitize_ident(prop_py);
 
         // Emit `{:axiom}` member function on the union datatype when any variant is
@@ -1261,7 +1279,6 @@ impl Lowerer {
             // Pure dispatch across each variant's property.
             let mut chain: Option<Expr> = None;
             for dc_name in supported.iter().rev() {
-                let (m_dafny, _, _) = self.ensure_dataclass_method(dc_name, prop_py)?;
                 let unwrapped = Expr::UnionUnwrap {
                     target: Box::new(Expr::This),
                     union_name: union_name.to_string(),
@@ -1269,11 +1286,26 @@ impl Lowerer {
                     field_name: String::new(),
                     is_merged: false,
                 };
-                let call = Expr::MethodCall {
-                    target: Box::new(unwrapped),
-                    method: m_dafny,
-                    args: Vec::new(),
+                let (projection, ty) = if let Some((field, ty)) = fields.get(dc_name) {
+                    (
+                        Expr::FieldAccess {
+                            target: Box::new(unwrapped),
+                            field: field.clone(),
+                        },
+                        ty.clone(),
+                    )
+                } else {
+                    let (method, _, ty) = self.ensure_dataclass_method(dc_name, prop_py)?;
+                    (
+                        Expr::MethodCall {
+                            target: Box::new(unwrapped),
+                            method,
+                            args: Vec::new(),
+                        },
+                        ty,
+                    )
                 };
+                let call = self.coerce_expr(projection, &ty, &ret_ty, 0)?;
                 chain = Some(match chain {
                     None => call,
                     Some(else_br) => Expr::If {

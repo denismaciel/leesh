@@ -100,3 +100,33 @@ def test_nested_record_domains_cross_calls(project: Project) -> None:
     )
     assert "PASS logic::first " in output, output
     assert "FAIL logic::bad " in output and "precondition" in output, output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_union_of_field_and_property(project: Project, valid: bool) -> None:
+    output = verify(
+        project,
+        f"""
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Stored:
+            ready: bool
+
+        @dataclass(frozen=True)
+        class Computed:
+            count: int
+
+            @property
+            def ready(self) -> bool:
+                return self.count > 0
+
+        def ready(item: Computed | Stored) -> bool:
+            return item.ready
+
+        def check(n: int, b: bool) -> None:
+            assert ready(Computed(n)) == (n > 0)
+            assert ready(Stored(b)) == {"b" if valid else "(not b)"}
+        """,
+    )
+    assert ("PASS logic::check" if valid else "FAIL logic::check") in output, output
