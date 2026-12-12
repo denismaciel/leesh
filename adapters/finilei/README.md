@@ -99,6 +99,10 @@ The adapter handles `length`, `append`, `concat`, `map`, `filter` and the bundle
 pure. They may capture values the adapter can translate.
 
 List patterns can check an exact length or match a prefix and bind the tail.
+The adapter checks whether exact lengths and a prefix pattern together cover
+every possible length. For integer lists, `get` with `std.option.unwrap_or`
+uses the fallback for negative and out-of-range indices. A match on the
+lookup result requires a known integer list and a constant index.
 The adapter unrolls folds over known elements. For dynamic lists it recognizes
 boolean folds starting at `False` with `acc or predicate(item)` or at `True`
 with `acc and predicate(item)`. The predicate cannot depend on the accumulator.

@@ -18,6 +18,13 @@ mod records;
 use model::Model;
 
 #[derive(Clone)]
+enum LookupResult {
+    Dynamic,
+    Present(String),
+    Absent,
+}
+
+#[derive(Clone)]
 enum Value {
     Code(String),
     Record(usize, String),
@@ -26,12 +33,22 @@ enum Value {
     Closure(usize, Vec<Value>),
     Native(NativeId),
     List(Vec<Value>),
+    IntList(String),
+    // A lookup is internal until consumed by the bundled unwrap_or or
+    // matched against a statically known integer list and index.
+    Lookup {
+        source: String,
+        index: String,
+        known: LookupResult,
+    },
 }
 
 impl Value {
     fn code(self) -> Check<String> {
         match self {
-            Self::Code(c) | Self::Record(_, c) | Self::OptionalRecord(_, c) => Ok(c),
+            Self::Code(c) | Self::IntList(c) | Self::Record(_, c) | Self::OptionalRecord(_, c) => {
+                Ok(c)
+            }
             Self::Chars(s) => Ok(format!("tuple(char for char in {s})")),
             Self::List(items) => {
                 let items = items
@@ -140,6 +157,39 @@ impl Translator<'_> {
                 let words =
                     format!("''.join(' ' if {item} in {space} else {item} for {item} in {s})");
                 format!("tuple(word{depth} for word{depth} in ({words}).split(' ') if word{depth})")
+            }
+            (NativeId::Get, [xs, Code(index)]) => {
+                // Only prune a match if all operands are integer constants.
+                // Dynamic input is retained for the checked bounds helper.
+                let known = match xs {
+                    IntList(_) => LookupResult::Dynamic,
+                    List(items)
+                        if !items.is_empty()
+                            && items
+                                .iter()
+                                .all(|v| matches!(v, Code(s) if s.parse::<i64>().is_ok())) =>
+                    {
+                        if let Ok(i) = index.parse::<i64>() {
+                            match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                                Some(Code(s)) => LookupResult::Present(s.clone()),
+                                None => LookupResult::Absent,
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            LookupResult::Dynamic
+                        }
+                    }
+                    _ => return Err("unsupported native Get".into()),
+                };
+                let source = xs.clone().code()?;
+                if source.len() + index.len() > 100_000 {
+                    return Err("expression budget".into());
+                }
+                return Ok(Lookup {
+                    source,
+                    index: index.clone(),
+                    known,
+                });
             }
             (NativeId::Length, [xs]) => format!("len({})", xs.clone().code()?),
             (NativeId::Append, [xs, x]) => {
@@ -313,12 +363,21 @@ impl Translator<'_> {
             return Err("unsupported depth, effect or arity".into());
         }
         // std.* is reserved and bundled into the pinned 0.6.0 compiler.
-        // Match its pure quantifiers only, never workspace functions by name.
+        // Never specialize a workspace function by its short name.
         if func.meta.module == "std.list"
             && matches!(func.meta.name.as_str(), "any" | "all")
             && let [items, callback] = args.as_slice()
         {
             return self.quantify(&func.meta.name, items, callback, vec![], depth);
+        }
+        if let [Value::Lookup { source, index, .. }, Value::Code(fallback)] = args.as_slice()
+            && func.meta.module == "std.option"
+            && func.meta.name == "unwrap_or"
+        {
+            return Ok(Value::Code(self.model.get_int(source, index, fallback)));
+        }
+        if args.iter().any(|arg| matches!(arg, Value::Lookup { .. })) {
+            return Err("unsupported consumer of list lookup".into());
         }
         match &func.body {
             FuncBodyIr::Native(n) => self.native(*n, args, depth),
@@ -374,8 +433,10 @@ impl Translator<'_> {
                 Op::LocalSet(i) => {
                     let mut value = frame.pop()?;
                     if self.straight_line
-                        && let Code(s) | Value::Record(_, s) | Value::OptionalRecord(_, s) =
-                            &mut value
+                        && let Code(s)
+                        | Value::IntList(s)
+                        | Value::Record(_, s)
+                        | Value::OptionalRecord(_, s) = &mut value
                     {
                         let name = format!("temp{}", self.bindings.len());
                         self.bindings.push(format!("    {name} = {s}\n"));
@@ -399,10 +460,13 @@ impl Translator<'_> {
                 }),
                 Op::NegInt | Op::Not => {
                     let a = frame.pop()?.code()?;
-                    Code(format!(
-                        "({} {a})",
-                        if matches!(op, Op::Not) { "not" } else { "-" }
-                    ))
+                    if matches!(op, Op::Not) {
+                        Code(format!("(not {a})"))
+                    } else if let Some(i) = a.parse::<i64>().ok().and_then(i64::checked_neg) {
+                        Code(i.to_string())
+                    } else {
+                        Code(format!("(- {a})"))
+                    }
                 }
                 Op::ModInt => {
                     let divisor = frame.pop()?.code()?;
@@ -428,6 +492,15 @@ impl Translator<'_> {
                 | Op::MulInt => {
                     let b = frame.pop()?.code()?;
                     let a = frame.pop()?.code()?;
+                    // Preserve literal induction variables through addition.
+                    // Overflow leaves the operation symbolic, never wrapped.
+                    if matches!(op, Op::AddInt)
+                        && let (Ok(x), Ok(y)) = (a.parse::<i64>(), b.parse::<i64>())
+                        && let Some(n) = x.checked_add(y)
+                    {
+                        frame.stack.push(Code(n.to_string()));
+                        continue;
+                    }
                     let symbol = match op {
                         Op::Eq => "==",
                         Op::Ne => "!=",
@@ -485,6 +558,7 @@ impl Translator<'_> {
                         for value in &mut items {
                             if let Code(s) = value
                                 && !s.starts_with('\'')
+                                && s.parse::<i64>().is_err()
                             {
                                 let name = format!("temp{}", self.bindings.len());
                                 self.bindings.push(format!("    {name}{hint} = {s}\n"));
@@ -605,6 +679,14 @@ impl Translator<'_> {
                     let name = self.model.wrapper("Nothing", "", "");
                     Code(format!("{name}()"))
                 }
+                Op::UnpackWrapper
+                    if let Some(Value::Lookup {
+                        known: LookupResult::Present(v),
+                        ..
+                    }) = frame.stack.last() =>
+                {
+                    Code(v.clone())
+                }
                 Op::UnpackWrapper => {
                     let wrapped = frame.stack.last().ok_or("missing wrapper")?;
                     let value = wrapped.clone().code()?;
@@ -620,6 +702,24 @@ impl Translator<'_> {
                     }
                 }
                 Op::JumpIfNoMatch { tag, offset } if offset >= 0 => {
+                    if let Some(Value::Lookup { known: value, .. }) = frame.stack.last() {
+                        let present = match value {
+                            LookupResult::Dynamic => {
+                                return Err("unsupported dynamic list match".into());
+                            }
+                            LookupResult::Present(_) => true,
+                            LookupResult::Absent => false,
+                        };
+                        let matches = match tag {
+                            finilei_ir::MatchTag::Some => present,
+                            finilei_ir::MatchTag::Nothing => !present,
+                            _ => return Err("expected option match".into()),
+                        };
+                        if !matches {
+                            pc += offset as usize;
+                        }
+                        continue;
+                    }
                     if let Some(Value::List(items)) = frame.stack.last() {
                         use finilei_ir::MatchTag;
                         let matches = match tag {
@@ -657,7 +757,7 @@ impl Translator<'_> {
                 Op::Return if frame.stack.len() == 1 => return frame.pop(),
                 _ => return Err(format!("unsupported instruction {op:?}")),
             };
-            if matches!(&value,Code(s)|Value::Record(_, s)|Value::OptionalRecord(_, s)|Value::Chars(s) if s.len()>100_000)
+            if matches!(&value,Code(s)|Value::IntList(s)|Value::Record(_, s)|Value::OptionalRecord(_, s)|Value::Chars(s) if s.len()>100_000)
             {
                 return Err("expression budget".into());
             }

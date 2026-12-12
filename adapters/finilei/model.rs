@@ -70,6 +70,22 @@ def FiniFoldParseInt(text: str, /) -> {some} | {none}:
         format!("FiniFoldParseInt({text})")
     }
 
+    // Eager helper arguments preserve both the list and the fallback.
+    // Finilei get rejects negative offsets instead of indexing from the end.
+    pub fn get_int(&mut self, xs: &str, index: &str, fallback: &str) -> String {
+        self.declarations
+            .entry("FiniFoldGetInt".into())
+            .or_insert_with(|| {
+                "def FiniFoldGetInt(xs: tuple[int, ...], index: int, fallback: int, /) -> int:
+    if index < 0 or index >= len(xs):
+        return fallback
+    return xs[index]
+"
+                .into()
+            });
+        format!("FiniFoldGetInt({xs}, {index}, {fallback})")
+    }
+
     pub fn render(&self) -> String {
         let mut text = String::from(
             "from __future__ import annotations\nfrom dataclasses import dataclass\nfrom enum import Enum\n",
@@ -331,9 +347,29 @@ def FiniFoldParseInt(text: str, /) -> {some} | {none}:
                     .collect::<Vec<_>>();
                 (cond, others)
             }
-            ListExact(n) => return Result::Ok(Option::Some(format!("len({subject}) == {n}"))),
-            ListAtLeast(0) => return Result::Ok(Option::None),
-            ListAtLeast(n) => return Result::Ok(Option::Some(format!("len({subject}) >= {n}"))),
+            ListExact(_) | ListAtLeast(_) => {
+                // A failed prefix pattern excludes all lengths at or above
+                // its threshold. Every shorter length must be covered by an
+                // exact arm for the *same subject* before pruning the miss.
+                let covered = |t| t == tag || excluded.contains(&t);
+                let cutoff = excluded
+                    .iter()
+                    .chain([&tag])
+                    .filter_map(|t| match t {
+                        ListAtLeast(n) => Option::Some(*n),
+                        _ => Option::None,
+                    })
+                    .min();
+                if cutoff.is_some_and(|n| (0..n).all(|i| covered(ListExact(i)))) {
+                    return Result::Ok(Option::None);
+                }
+                let cond = match tag {
+                    ListExact(n) => format!("len({subject}) == {n}"),
+                    ListAtLeast(n) => format!("len({subject}) >= {n}"),
+                    _ => unreachable!(),
+                };
+                return Result::Ok(Option::Some(cond));
+            }
             Some | Nothing => {
                 self.wrapper("Nothing", "", "");
                 let neg = if tag == Some { "not " } else { "" };

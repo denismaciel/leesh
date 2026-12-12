@@ -23,6 +23,11 @@ pub fn identifier(name: &str) -> bool {
 // Only attach a declaration from a compiler-checked signature, field or
 // constructor. A raw expression with no provenance cannot select a field.
 pub fn typed(p: &Program, ty: &Ty, value: Value) -> Check<Value> {
+    if matches!(ty, Ty::List(inner) if **inner == Ty::Int)
+        && let Value::Code(xs) = value
+    {
+        return Ok(Value::IntList(xs));
+    }
     let (wrapped, inner) = match ty {
         Ty::Option(inner) => (true, inner.as_ref()),
         other => (false, other),
