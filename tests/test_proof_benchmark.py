@@ -151,3 +151,27 @@ def test_blocker_summary_counts_each_target_once_without_source(
     assert "unclassified" not in output
     assert "private source snippet" not in output
     assert "BELOW TARGET" in output
+
+
+def test_unknown_callback_diagnostics_share_a_category(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", a="blocked", b="blocked", c="blocked")
+    data = json.loads(raw.read_text())
+    for row, diagnostic in zip(
+        data["targets"],
+        [
+            "callback has no statically verified implementation",
+            "expected a workspace callback function",
+            "Python object identity is not represented by value equality",
+        ],
+        strict=True,
+    ):
+        row["diagnostic"] = diagnostic + " private source snippet"
+    raw.write_text(json.dumps(data))
+    args = ["--openlexi-report", str(raw), "--min-verified-percent", "80"]
+    assert main([*args, "--top-blockers", "2"]) == 1
+    output = capsys.readouterr().out
+    assert "2  unknown callbacks" in output
+    assert "1  object identity" in output
+    assert "private source snippet" not in output
