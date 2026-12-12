@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
@@ -167,6 +168,15 @@ def test_rule_reference_is_up_to_date() -> None:
     assert reference == generated.stdout, (
         "regenerate with: uv run leesh rules --format markdown > docs/rules.md"
     )
+
+
+def test_rule_reference_links_have_headers() -> None:
+    generated = run_cli("rules", "--format", "markdown")
+    assert generated.returncode == 0
+    links = re.findall(r"\]\(#(lit\d+)\)", generated.stdout)
+    headers = re.findall(r"^### (LIT\d+)$", generated.stdout, flags=re.MULTILINE)
+    assert links
+    assert links == [code.lower() for code in headers]
 
 
 def test_module_entry_point_runs_the_cli(project: Project) -> None:

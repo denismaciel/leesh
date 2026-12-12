@@ -65,6 +65,9 @@
 | [LIT512](#lit512) | `dead-member` | A class method, property, Protocol method, or pure core dataclass field is unused (opt-in via `workspace.dead_code`). |
 | [LIT513](#lit513) | `unreachable-code` | Statements or branches can never execute (opt-in via `workspace.dead_code`). |
 | [LIT514](#lit514) | `unused-parameter` | A function or method parameter is never read in its body (opt-in via `workspace.dead_code`). |
+| [LIT601](#lit601) | `verified-immutable` | Verified core code uses mutable containers or state. Use immutable values and compute a new value for each update. |
+| [LIT602](#lit602) | `verified-declaration` | Verified core code needs static declarations, typed synchronous functions and explicit outcomes. Move effects and dynamic setup to a boundary. |
+| [LIT603](#lit603) | `verified-translation` | The automatic Python proof translator cannot model this function without assumptions. Run leesh verify check --auto for proof obligations. |
 
 ## Workspace
 
@@ -626,3 +629,19 @@ Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports statements
 `unused-parameter`: A function or method parameter is never read in its body (opt-in via `workspace.dead_code`).
 
 Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported only when the function's signature is not constrained by an external contract: `self`/`cls`, `_`-prefixed names, `*args`/`**kwargs`, abstract/stub bodies, `Protocol` definitions and implementations, overrides, third-party base subclasses, registration-decorated handlers, and functions passed as callback values are exempt.
+
+## Verified profile
+
+Core code the proof translator can model (opt-in via `workspace.profile = "verified"`).
+
+### LIT601
+
+`verified-immutable`: Verified core code uses mutable containers or state. Use immutable values and compute a new value for each update.
+
+### LIT602
+
+`verified-declaration`: Verified core code needs static declarations, typed synchronous functions and explicit outcomes. Move effects and dynamic setup to a boundary.
+
+### LIT603
+
+`verified-translation`: The automatic Python proof translator cannot model this function without assumptions. Run leesh verify check --auto for proof obligations.

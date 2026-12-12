@@ -44,6 +44,11 @@ const FAMILIES: &[(&str, &str, &str)] = &[
         "Dead code",
         "Static analyzability and unreachable modules, symbols, members, and statements (opt-in via `workspace.dead_code`).",
     ),
+    (
+        "6",
+        "Verified profile",
+        "Core code the proof translator can model (opt-in via `workspace.profile = \"verified\"`).",
+    ),
 ];
 pub fn rule_reference() -> String {
     let rules = registry();
