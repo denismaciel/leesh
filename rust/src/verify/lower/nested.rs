@@ -3,6 +3,8 @@
 //! or an operand whose own evaluation might fail.
 use super::*;
 
+mod mapped;
+
 struct Lift<'a> {
     lower: &'a mut Lowerer,
     module: &'a str,
@@ -111,6 +113,10 @@ impl Lift<'_> {
             }
             py::Expr::ListComp(g) => {
                 self.visit(&mut g.generators[0].iter, true)?;
+                if let Some(value) = self.mapped(&g.generators, &mut g.elt, g.range, false)? {
+                    *expr = value;
+                    return Ok(true);
+                }
             }
             py::Expr::SetComp(g) => {
                 self.visit(&mut g.generators[0].iter, true)?;
@@ -123,6 +129,10 @@ impl Lift<'_> {
             }
             py::Expr::If(i) => {
                 self.visit(&mut i.test, true)?;
+                if self.named_method(&i.body)? || self.named_method(&i.orelse)? {
+                    *expr = self.choice(i)?;
+                    return Ok(true);
+                }
             }
             py::Expr::BoolOp(b) => {
                 self.visit(&mut b.values[0], true)?;
@@ -145,6 +155,21 @@ impl Lift<'_> {
             py::Expr::Tuple(t) => self.sequence(&mut t.elts)?,
             py::Expr::List(l) => self.sequence(&mut l.elts)?,
             py::Expr::Call(call) => {
+                // A literal separator has no evaluation obligations. The
+                // builtin join consumes every string from its generator.
+                if let py::Expr::Attribute(a) = call.func.as_ref()
+                    && a.attr.as_str() == "join"
+                    && matches!(a.value.as_ref(), py::Expr::StringLiteral(_))
+                    && call.arguments.keywords.is_empty()
+                    && let [arg] = call.arguments.args.as_mut_slice()
+                    && let py::Expr::Generator(g) = arg
+                {
+                    self.visit(&mut g.generators[0].iter, true)?;
+                    if let Some(value) = self.mapped(&g.generators, &mut g.elt, g.range, true)? {
+                        *arg = value;
+                    }
+                    return Ok(false);
+                }
                 let named = match call.func.as_mut() {
                     py::Expr::Name(n) => Some(n.id.to_string()),
                     py::Expr::Attribute(a) => {
@@ -222,9 +247,134 @@ impl Lift<'_> {
         Ok(false)
     }
 
+    // Only switch to statement lowering when a branch itself is an
+    // imperative helper. Pure expressions keep their ordinary type context.
+    fn named_method(&mut self, expr: &py::Expr) -> Result<bool, VerifyError> {
+        let py::Expr::Call(call) = expr else {
+            return Ok(false);
+        };
+        let py::Expr::Name(n) = call.func.as_ref() else {
+            return Ok(false);
+        };
+        let name = n.id.as_str();
+        if self.env.vars.contains_key(name) || self.env.local_fns.contains_key(name) {
+            return Ok(false);
+        }
+        let Some(ResolvedSymbol::Function { module, stmt_idx }) =
+            self.lower.loader.resolve_symbol(self.module, name)?
+        else {
+            return Ok(false);
+        };
+        self.lower
+            .compute_is_method(&module, name, stmt_idx, &mut HashSet::new())
+    }
+
+    fn arm(
+        &mut self,
+        expr: &mut py::Expr,
+        mut env: LocalEnv,
+    ) -> Result<(Vec<Stmt>, Expr, Type), VerifyError> {
+        let mut body = Vec::new();
+        Lift {
+            lower: self.lower,
+            module: self.module,
+            env: &mut env,
+            out: &mut body,
+        }
+        .visit(expr, true)?;
+        let (value, ty) = self.lower.lower_expr(self.module, expr, &env, None)?;
+        if matches!(ty, Type::Result(..) | Type::Unit)
+            || (ty == Type::NoneOnly && !matches!(value, Expr::NoneLit))
+        {
+            return Err(self.lower.err_node(
+                self.module,
+                expr.range(),
+                "conditional helper must return a value without raising",
+            ));
+        }
+        Ok((body, value, ty))
+    }
+
+    // Keep each arm's calls, argument checks and narrowing inside that arm.
+    // The test executes once and the result is definitely assigned on both paths.
+    fn choice(&mut self, expr: &mut py::ExprIf) -> Result<py::Expr, VerifyError> {
+        let range = expr.range();
+        let line = self
+            .lower
+            .loader
+            .get(self.module)
+            .line_index
+            .line_of(range.start().to_usize());
+        let cond = self
+            .lower
+            .lower_as_bool(self.module, &expr.test, self.env)?;
+        let mut yes = self.env.with_narrowed(&extract_positive_some(&expr.test));
+        let mut no = self.env.with_narrowed(&extract_negative_some(&expr.test));
+        self.lower
+            .apply_isinstance_narrowing(self.module, &expr.test, self.env, &mut yes)?;
+        self.lower.apply_negative_isinstance_narrowing(
+            self.module,
+            &expr.test,
+            self.env,
+            &mut no,
+        )?;
+        let (mut then_body, left, a) = self.arm(&mut expr.body, yes)?;
+        let (mut else_body, right, b) = self.arm(&mut expr.orelse, no)?;
+        // Sequences need container-class provenance across the join.
+        if matches!(a, Type::Seq(_)) || matches!(b, Type::Seq(_)) {
+            return Err(self.lower.err_node(
+                self.module,
+                range,
+                "conditional method cannot merge sequence classes",
+            ));
+        }
+        let ty = unify_optional_types(&a, &b).ok_or_else(|| {
+            self.lower.err_node(
+                self.module,
+                range,
+                "incompatible conditional method result types",
+            )
+        })?;
+        let var = self
+            .lower
+            .fresh_local_name(self.env, &format!("choice'{}", range.start().to_usize()));
+        then_body.push(Stmt::Assign {
+            var: var.clone(),
+            val: self.lower.coerce_expr(left, &a, &ty, line)?,
+        });
+        else_body.push(Stmt::Assign {
+            var: var.clone(),
+            val: self.lower.coerce_expr(right, &b, &ty, line)?,
+        });
+        self.out.push(Stmt::VarDeclUninit {
+            var: var.clone(),
+            ty: ty.clone(),
+        });
+        self.out.push(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        });
+        self.env.insert_method_var(var.clone(), var.clone(), ty);
+        Ok(py::Expr::Name(py::ExprName {
+            node_index: Default::default(),
+            range,
+            id: var.into(),
+            ctx: py::ExprContext::Load,
+        }))
+    }
+
     // Formatting an unadorned string is an identity operation. Do not
     // move later calls before other formatting operations.
     fn visit_fstring(&mut self, s: &mut py::ExprFString) -> Result<bool, VerifyError> {
+        let mut ordered = false;
+        for part in &mut s.value {
+            if let py::FStringPartMut::FString(f) = part {
+                for i in f.elements.interpolations() {
+                    ordered |= self.named_method(&i.expression)?;
+                }
+            }
+        }
         for part in &mut s.value {
             let py::FStringPartMut::FString(f) = part else {
                 continue;
@@ -236,16 +386,41 @@ impl Lift<'_> {
                 if i.format_spec.is_some()
                     || i.debug_text.is_some()
                     || i.conversion != py::ConversionFlag::None
-                    || !self.visit(&mut i.expression, true)?
                 {
                     return Ok(false);
                 }
-                let Some(name) = i.expression.as_name_expr() else {
-                    return Ok(false);
-                };
-                if !matches!(self.env.vars.get(name.id.as_str()), Some((_, Type::Str))) {
+                self.visit(&mut i.expression, true)?;
+                if let Some(name) = i.expression.as_name_expr()
+                    && matches!(self.env.vars.get(name.id.as_str()), Some((_, Type::Str)))
+                {
+                    continue;
+                }
+                if !ordered {
                     return Ok(false);
                 }
+                // Evaluate even pure calls before a later method. In particular,
+                // all argument bounds and preconditions stay in source order.
+                let (val, ty) =
+                    self.lower
+                        .lower_expr(self.module, &i.expression, self.env, None)?;
+                if ty != Type::Str {
+                    return Ok(false);
+                }
+                let range = i.expression.range();
+                let var = format!("interpolation'{}", range.start().to_usize());
+                self.out.push(Stmt::VarDecl {
+                    var: var.clone(),
+                    ty: Some(Type::Str),
+                    val,
+                });
+                self.env
+                    .insert_method_var(var.clone(), var.clone(), Type::Str);
+                *i.expression = py::Expr::Name(py::ExprName {
+                    node_index: Default::default(),
+                    range,
+                    id: var.into(),
+                    ctx: py::ExprContext::Load,
+                });
             }
         }
         Ok(true)
