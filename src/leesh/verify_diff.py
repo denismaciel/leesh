@@ -26,8 +26,9 @@ import shutil
 import sys
 import tempfile
 import types
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -2910,7 +2911,7 @@ def _minimize_witness(
 # ---------------------------------------------------------------------------
 
 
-def _compute_import_target(module_path: Path, root: Path) -> tuple[list[Path], str | None]:
+def _compute_import_target(module_path: Path, root: Path) -> tuple[Path, str | None]:
     resolved = module_path.resolve()
     candidates: list[Path] = []
     src_dir = (root / "src").resolve()
@@ -2935,33 +2936,56 @@ def _compute_import_target(module_path: Path, root: Path) -> tuple[list[Path], s
                 is_pkg = False
                 break
         if is_pkg:
-            return [base], ".".join(parts)
-    return [resolved.parent], None
+            if len(parts) > 1 and parts[-1] == "__init__":
+                parts.pop()
+            return base, ".".join(parts)
+    return resolved.parent, None
 
 
-def _load_python_module(
-    module_path: Path, root: Path
-) -> tuple[types.ModuleType, list[str], str | None]:
-    extra_paths, dotted = _compute_import_target(module_path, root)
-    added_sys_paths: list[str] = []
-    for p in extra_paths:
-        p_str = str(p)
-        if p_str not in sys.path:
-            sys.path.insert(0, p_str)
-            added_sys_paths.append(p_str)
+@contextmanager
+def _isolated_imports(base: Path, names: set[str]) -> Generator[None, None, None]:
+    """Shadow local module trees for the duration of a run, including lazy imports."""
+    original_path = sys.path
+    saved = {
+        key: module for key, module in sys.modules.copy().items() if key.partition(".")[0] in names
+    }
+    try:
+        for key in saved:
+            del sys.modules[key]
+        sys.path = [str(base), *original_path]
+        yield
+    finally:
+        sys.path = original_path
+        for key in list(sys.modules):
+            if key.partition(".")[0] in names:
+                del sys.modules[key]
+        sys.modules.update(saved)
 
-    if dotted is not None:
-        mod = importlib.import_module(dotted)
-        return mod, added_sys_paths, None
 
-    synth_name = f"_leesh_diff_target_{abs(hash(str(module_path.resolve())))}"
-    spec = importlib.util.spec_from_file_location(synth_name, str(module_path.resolve()))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create module spec for {module_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[synth_name] = mod
-    spec.loader.exec_module(mod)
-    return mod, added_sys_paths, synth_name
+@contextmanager
+def _load_python_module(module_path: Path, root: Path) -> Generator[types.ModuleType, None, None]:
+    base, dotted = _compute_import_target(module_path, root)
+    # Sibling modules and parent packages can also be cached from another project.
+    names = {
+        entry.stem if entry.is_file() else entry.name
+        for entry in base.iterdir()
+        if entry.suffix == ".py" or entry.is_dir()
+    }
+    name = dotted or f"_leesh_diff_target_{abs(hash(str(module_path.resolve())))}"
+    names.add(name.partition(".")[0])
+    with _isolated_imports(base, names):
+        if dotted is not None:
+            module = importlib.import_module(dotted)
+            if not module.__file__ or Path(module.__file__).resolve() != module_path.resolve():
+                raise ImportError(f"{dotted} did not resolve to {module_path}")
+        else:
+            spec = importlib.util.spec_from_file_location(name, str(module_path.resolve()))
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create module spec for {module_path}")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        yield module
 
 
 def _find_python_callable(py_mod: types.ModuleType, dafny_name: str) -> Callable[..., Any] | None:
@@ -3280,51 +3304,21 @@ def _fuzz_single_function(
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
 def _import_compiled_dafny(
     py_out_dir: Path, dafny_module_name: str
-) -> tuple[types.ModuleType, Any, dict[str, Any]]:
+) -> Generator[tuple[types.ModuleType, types.ModuleType], None, None]:
     mangled_mod = _dafny_py_mangle(dafny_module_name)
-    managed_prefixes = (
+    names = {
         "_dafny",
         "System_",
         "module_",
         mangled_mod,
         _dafny_py_mangle(dafny_module_name + "Unicode16"),
-    )
-    saved_modules: dict[str, Any] = {}
-    for key in list(sys.modules.keys()):
-        if key in managed_prefixes or any(key.startswith(p + ".") for p in managed_prefixes):
-            saved_modules[key] = sys.modules.pop(key)
-
-    out_str = str(py_out_dir)
-    sys.path.insert(0, out_str)
-    try:
+    }
+    with _isolated_imports(py_out_dir, names):
         dafny_rt = importlib.import_module("_dafny")
-        dafny_mod = importlib.import_module(mangled_mod)
-    except ImportError:
-        _cleanup_compiled_dafny(py_out_dir, dafny_module_name, saved_modules)
-        raise
-    return dafny_mod, dafny_rt, saved_modules
-
-
-def _cleanup_compiled_dafny(
-    py_out_dir: Path, dafny_module_name: str, saved_modules: dict[str, Any]
-) -> None:
-    mangled_mod = _dafny_py_mangle(dafny_module_name)
-    managed_prefixes = (
-        "_dafny",
-        "System_",
-        "module_",
-        mangled_mod,
-        _dafny_py_mangle(dafny_module_name + "Unicode16"),
-    )
-    for key in list(sys.modules.keys()):
-        if key in managed_prefixes or any(key.startswith(p + ".") for p in managed_prefixes):
-            sys.modules.pop(key, None)
-    sys.modules.update(saved_modules)
-    out_str = str(py_out_dir)
-    if out_str in sys.path:
-        sys.path.remove(out_str)
+        yield importlib.import_module(mangled_mod), dafny_rt
 
 
 def diff_module(
@@ -3365,7 +3359,7 @@ def diff_module(
             errors=("Dafny binary not found; pass --dafny or install Dafny 4.11",),
         )
 
-    with tempfile.TemporaryDirectory(prefix="leesh_verify_diff_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="leesh_verify_diff_") as tmp_str, ExitStack() as stack:
         tmp_dir = Path(tmp_str)
 
         # Step 1: Resolve or generate `.dfy.gen`
@@ -3481,10 +3475,8 @@ def diff_module(
 
         load_capture = _OutcomeCapture()
         py_mod: types.ModuleType | None = None
-        added_paths: list[str] = []
-        synth_name: str | None = None
         with load_capture:
-            py_mod, added_paths, synth_name = _load_python_module(mod_file, project_root)
+            py_mod = stack.enter_context(_load_python_module(mod_file, project_root))
         if load_capture.error is not None or py_mod is None:
             return ModuleDiffReport(
                 module_path=str(mod_file),
@@ -3498,11 +3490,7 @@ def diff_module(
             )
 
         # Step 4: Load compiled Dafny module, bind externs, and fuzz each function
-        saved_modules: dict[str, Any] = {}
-        try:
-            dafny_mod, dafny_rt, saved_modules = _import_compiled_dafny(
-                py_out_dir, schema.module_name
-            )
+        with _import_compiled_dafny(py_out_dir, schema.module_name) as (dafny_mod, dafny_rt):
             _bind_prelude_externs(dafny_mod, dafny_rt)
             _bind_user_axiom_externs(dafny_mod, dafny_rt, schema, py_mod)
 
@@ -3529,14 +3517,6 @@ def diff_module(
                         seed=seed + idx * 997,
                     )
                 )
-        finally:
-            if saved_modules or py_out_dir.is_dir():
-                _cleanup_compiled_dafny(py_out_dir, schema.module_name, saved_modules)
-            if synth_name is not None:
-                sys.modules.pop(synth_name, None)
-            for p_str in added_paths:
-                if p_str in sys.path:
-                    sys.path.remove(p_str)
 
         return ModuleDiffReport(
             module_path=str(mod_file),

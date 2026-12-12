@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 from leesh.verify_diff import (
     DafnyType,
+    _load_python_module,
     diff_module,
     generate_boundary_values,
     main,
@@ -612,3 +615,68 @@ def double(x: int) -> int:
     assert rc_fail == 1
     assert payload_fail["total_divergences"] == 1
     assert payload_fail["functions"][0]["divergences"][0]["kind"] == "VALUE_MISMATCH"
+
+
+def test_same_module_name_in_distinct_projects(tmp_path: Path) -> None:
+    dafny = _find_dafny()
+    if dafny is None:
+        pytest.skip("dafny not installed in test environment")
+
+    for offset in (1, 2):
+        root = tmp_path / str(offset)
+        root.mkdir()
+        target = root / "diff_probe.py"
+        target.write_text(f"def bump(x: int) -> int:\n    return x + {offset}\n")
+        model = root / "probe.dfy.gen"
+        model.write_text(f"module Probe {{\n  function bump(x: int): int {{ x + {offset} }}\n}}\n")
+        report = diff_module(target, root=root, dafny_bin=dafny, dfy_gen_path=model, samples=3)
+        assert not report.errors, report.format_human()
+        assert [f.status for f in report.functions] == ["passed"], report.format_human()
+
+
+def test_package_imports_shadow_then_restore_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src"
+    pkg = src / "diff_package"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from .helper import value\n")
+    (pkg / "helper.py").write_text("value = 7\n")
+    (src / "diff_sibling.py").write_text("value = 3\n")
+    target = pkg / "probe.py"
+    target.write_text(
+        "from . import value\n"
+        "def compute():\n"
+        "    import diff_sibling\n"
+        "    return value + diff_sibling.value\n"
+    )
+    saved = {
+        key: ModuleType(key)
+        for key in ("diff_package", "diff_package.helper", "diff_package.probe", "diff_sibling")
+    }
+    for key, module in saved.items():
+        monkeypatch.setitem(sys.modules, key, module)
+    monkeypatch.setattr(sys, "path", [*sys.path, str(src)])
+    path = sys.path.copy()
+    with _load_python_module(target, tmp_path) as probe:
+        assert probe.compute() == 10
+        assert sys.modules["diff_package"].probe is probe
+    assert sys.path == path
+    for key, module in saved.items():
+        assert sys.modules[key] is module
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_failed_project_import_restores_state(tmp_path: Path, nested: bool) -> None:
+    base = tmp_path / "loose" if nested else tmp_path
+    base.mkdir(exist_ok=True)
+    target = base / "diff_broken.py"
+    target.write_text("import diff_partial\nraise RuntimeError('broken')\n")
+    (base / "diff_partial.py").write_text("value = 1\n")
+    path = sys.path.copy()
+    with pytest.raises(RuntimeError, match="broken"), _load_python_module(target, tmp_path):
+        pytest.fail("import succeeded")
+    assert sys.path == path
+    assert "diff_partial" not in sys.modules
+    assert "diff_broken" not in sys.modules
+    assert f"_leesh_diff_target_{abs(hash(str(target.resolve())))}" not in sys.modules
