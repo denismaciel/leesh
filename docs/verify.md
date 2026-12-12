@@ -135,6 +135,17 @@ pass verification, including any indexing checks. Dafny treats that function
 as opaque when proving the filter's properties. This limits what callers
 can infer about individual elements.
 
+### Searching strings and sequences
+
+String searches support `find`, `rfind`, `index`, `rindex` and `count` with
+optional positional bounds. Counts use non-overlapping matches. A search
+starting past the end fails even for the empty string. For example,
+`"abc".find("", 4)` returns `-1`.
+
+For lists and tuples of supported scalar values, `count(item)` can establish
+the membership required by `index(item)`. An unguarded index lookup must
+still prove the item is present.
+
 ### Iterating over mappings and sets
 
 Leesh recognizes `groups.setdefault(key, []).append(value)` on a fresh
@@ -159,12 +170,29 @@ each continuing step consumes a previously unvisited input key.
 
 A field annotated as `Literal["ready", "waiting"]` tells Leesh which keys
 can reach a lookup. Leesh collects field reads across the call graph and
-records the relevant domains as preconditions on the input
-record. Callers must prove it, including when a record arrives inside an
+records the relevant domains as preconditions on the input record.
+Callers must prove those preconditions, including when a record arrives inside an
 optional field, sequence or mapping value. Generated filter helpers must
 prove the same conditions. This rule stops at recursive record references.
 An attribute can be a stored field on one union variant and a checked
 property on another.
+
+Leesh can read `get_args(Shade)` when `Shade = Literal["red", "blue"]`.
+It preserves the tuple order and drops repeated strings. A
+`type Shade = ...` declaration creates a different runtime object and is
+excluded. Leesh can also read `[f.name for f in fields(cls)]` for plain
+dataclasses whose field order is statically known.
+
+For a helper such as `def first[T](xs: tuple[T, ...]) -> T`, a caller can
+supply the element type. Leesh verifies the specialized body and checks
+the index is valid. For an eager nested call that can raise, Leesh checks
+success before using the returned value. A helper with insufficient
+postconditions may leave the caller unable to prove success.
+
+Frozen constructors can use immutable literal tuples and exact integer
+bounds converted to floats through supported validation helpers. Leesh
+checks each selected guard and refuses to infer a fixed length from a
+mutable module list.
 
 When a helper takes `object` or `Any`, a call with a concrete typed argument
 can supply enough information to verify the helper. For example, Leesh checks
@@ -185,8 +213,7 @@ def test_display(name: str, count: int) -> None:
 Checking `display` directly covers strings and every other input. For an
 `object` or `Any` input, Leesh distinguishes strings, booleans, integers,
 finite acyclic lists and mappings, concrete frozen dataclasses, `None` and
-an unrestricted group of
-other values. A classmethod can narrow a value with `isinstance(value, cls)`.
+an unrestricted group of other values. A classmethod can narrow a value with `isinstance(value, cls)`.
 Record tags assume no subclass overlap, cycles or spoofed classes.
 A boolean satisfies `isinstance(value, int)` and keeps its
 boolean tag. Inside an `isinstance(value, Mapping)` branch, lookup on a
