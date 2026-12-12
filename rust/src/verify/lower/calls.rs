@@ -10,6 +10,8 @@ mod literal_args;
 mod range;
 #[path = "search.rs"]
 mod search;
+#[path = "utf16.rs"]
+mod utf16;
 
 impl Lowerer {
     // -------------------------------------------------------------------------
@@ -2206,6 +2208,12 @@ impl Lowerer {
                 ));
             }
             "len" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                if self.python_mode
+                    && let Some(n) =
+                        self.utf16_length(module, &call.arguments.args[0], env, line)?
+                {
+                    return Ok((n, Type::Int));
+                }
                 let (arg_expr, ty) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
                 if let Some(length) =
                     self.container_union_cases(&arg_expr, &ty, Some(self.loc_at(module, line)))

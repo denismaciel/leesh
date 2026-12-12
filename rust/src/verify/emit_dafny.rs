@@ -475,6 +475,7 @@ impl Emitter {
             || p.ascii
             || p.char_at
             || p.ord
+            || p.utf16_bytes
             || p.split_lines
             || !p.patterns.is_empty()
             || !p.unicode_predicates.is_empty()
@@ -565,6 +566,7 @@ impl Emitter {
             ),
             (p.char_at, include_str!("strings/char_at.dfy")),
             (p.ord, include_str!("unicode/ord.dfy")),
+            (p.utf16_bytes, include_str!("unicode/utf16.dfy")),
             (p.split_lines, include_str!("strings/lines.dfy")),
             (p.escape_html, include_str!("strings/html.dfy")),
             (
