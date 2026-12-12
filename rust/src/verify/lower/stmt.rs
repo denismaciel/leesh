@@ -2672,20 +2672,35 @@ impl Lowerer {
                 let val_expr = self.coerce_expr(val_expr, &val_ty, subj_ty, line)?;
                 // Datatype discriminators expose exhaustiveness directly to
                 // the solver, including on nested fields and guarded arms.
+                let (ty, value, optional) = match (subj_ty, &val_expr) {
+                    (Type::Option(inner), Expr::Some(v)) => (inner.as_ref(), v.as_ref(), true),
+                    _ => (subj_ty, &val_expr, false),
+                };
                 if self.python_mode
-                    && let Type::Enum(name) = subj_ty
-                    && let Expr::EnumLit { enum_name, member } = &val_expr
+                    && let Type::Enum(name) = ty
+                    && let Expr::EnumLit { enum_name, member } = value
                     && enum_name == name
                 {
-                    return Ok((
-                        Some(Expr::UnionVariantTest {
-                            target: Box::new(scrut_expr.clone()),
-                            union_name: name.clone(),
-                            ctor_name: member.clone(),
-                        }),
-                        env.clone(),
-                        Vec::new(),
-                    ));
+                    let target = Box::new(scrut_expr.clone());
+                    let test = Expr::UnionVariantTest {
+                        target: if optional {
+                            Box::new(Expr::OptionValue(target))
+                        } else {
+                            target
+                        },
+                        union_name: name.clone(),
+                        ctor_name: member.clone(),
+                    };
+                    let test = if optional {
+                        Expr::BinOp {
+                            op: BinOp::And,
+                            left: Box::new(Expr::OptionIsSome(Box::new(scrut_expr.clone()))),
+                            right: Box::new(test),
+                        }
+                    } else {
+                        test
+                    };
+                    return Ok((Some(test), env.clone(), Vec::new()));
                 }
                 Ok((
                     Some(Expr::BinOp {

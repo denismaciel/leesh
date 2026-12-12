@@ -112,3 +112,31 @@ def outer(n: int) -> int:
     project.manifest(PROFILE)
     status, output = verify(project, source)
     assert status == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_optional_enum_coverage(project: Project, complete: bool) -> None:
+    project.manifest(PROFILE)
+    source = """\
+from enum import StrEnum
+
+class Source(StrEnum):
+    WEB = "web"
+    CLI = "cli"
+    API = "api"
+    TASK = "task"
+
+def outer(source: Source | None) -> int:
+    match source:
+        case Source.WEB:
+            return 0
+        case Source.CLI:
+            return 1
+        case Source.API | Source.TASK | None:
+            return 2
+    return 3
+"""
+    if not complete:
+        source = source.replace("Source.TASK | ", "")
+    status, output = verify(project, source)
+    assert (status == 0) == complete and "BLOCKED" not in output, output
