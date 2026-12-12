@@ -66,6 +66,7 @@ mod parser;
 mod patterns;
 mod pop;
 mod results;
+mod runtime;
 mod selection;
 mod sequence_class;
 mod sequence_parser;
@@ -244,6 +245,7 @@ pub struct LowerReport {
 
 struct Lowerer {
     static_only: bool,
+    verified_profile: bool,
     active_hooks: HashSet<String>,
     python_mode: bool,
     loader: ModuleLoader,
@@ -298,6 +300,7 @@ impl Lowerer {
     fn new(loader: ModuleLoader, target_module: String) -> Self {
         Self {
             static_only: false,
+            verified_profile: false,
             active_hooks: HashSet::new(),
             python_mode: false,
             loader,
@@ -691,6 +694,7 @@ pub(super) fn lower_target(
 ) -> Result<LowerReport, VerifyError> {
     let target_module = rel_module_no_ext.replace(['/', '\\'], ".");
     let mut loader = ModuleLoader::new(src_roots, workspace_root.map(Path::to_path_buf));
+    loader.python_mode = mode != Selection::Contracts;
     loader.load_file(&target_module, target_path)?;
     let targets = if mode == Selection::Contracts {
         vec![]
@@ -699,6 +703,7 @@ pub(super) fn lower_target(
     };
     let mut lowerer = Lowerer::new(loader, target_module);
     lowerer.static_only = static_only;
+    lowerer.verified_profile = mode == Selection::Verified;
     lowerer.python_mode = mode != Selection::Contracts;
     let mut report = lowerer.run(rel_module_no_ext, source_rel_path)?;
     report.ir.prelude.python_proof = mode != Selection::Contracts;
@@ -2398,6 +2403,9 @@ impl Lowerer {
         }
         let spec_ctx = self.build_spec_ctx(&meta.params, &meta.ret_ty, None);
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
+        if self.python_mode {
+            self.runtime_contracts(meta, &mut fn_spec, def_line)?;
+        }
 
         let fn_loc = Some(self.loc_at(&meta.module, def_line));
         let mut requires_locs: Vec<Option<SourceLoc>> = fn_spec

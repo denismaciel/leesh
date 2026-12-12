@@ -1669,7 +1669,10 @@ impl Lowerer {
             Type::Result(ok, _) => ok.as_ref(),
             other => other,
         };
-        self.python_mode && rest.is_empty() && !matches!(result, Type::Unit | Type::Option(_))
+        self.verified_profile
+            || self.python_mode
+                && rest.is_empty()
+                && !matches!(result, Type::Unit | Type::Option(_))
     }
 
     #[allow(clippy::too_many_arguments)]

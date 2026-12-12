@@ -290,6 +290,27 @@ impl Lowerer {
                 self.lower_union_type(module, &members, preferred_union_name)
             }
             py::Expr::Subscript(sub) => {
+                if self.python_mode
+                    && let Some(kind) = runtime::collection(self.loader.get(module), &sub.value)
+                {
+                    let args = unpack_subscript_tuple(&sub.slice);
+                    return match (kind, args.as_slice()) {
+                        ("FrozenMap", [key, value]) => Ok(Type::Map(
+                            Box::new(self.lower_type(module, key)?),
+                            Box::new(self.lower_type(module, value)?),
+                        )),
+                        ("SortedTuple" | "UniqueTuple", [item]) => {
+                            let ty = self.lower_type(module, item)?;
+                            runtime::sequence_check(kind, &ty, "xs")?;
+                            Ok(Type::Seq(Box::new(ty)))
+                        }
+                        _ => Err(self.err_node(
+                            module,
+                            expr.range(),
+                            "invalid leesh_core collection annotation",
+                        )),
+                    };
+                }
                 let base_name = self.resolve_type_constructor(module, &sub.value)?;
                 match base_name.as_str() {
                     "typing.Annotated" | "Annotated" => {
@@ -2071,6 +2092,17 @@ impl Lowerer {
     ) -> Result<Expr, VerifyError> {
         if actual == expected {
             return Ok(expr);
+        }
+        // The projection is partial. Dafny must prove the integer tag,
+        // including exclusion of Python bool, at this precise use site.
+        if self.python_mode
+            && matches!(actual, Type::Opaque(n) if n=="PyObject")
+            && *expected == Type::Int
+        {
+            return Ok(Expr::FieldAccess {
+                target: Box::new(expr),
+                field: "py_int".into(),
+            });
         }
         // Preserve the runtime tag at object-valued returns and in
         // heterogeneous records. An optional scalar has two possible tags.

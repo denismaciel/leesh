@@ -2239,6 +2239,9 @@ impl Lowerer {
         exhaustive_union: bool,
     ) -> Result<Vec<Stmt>, VerifyError> {
         let Some((first, tail)) = cases.split_first() else {
+            if self.verified_profile {
+                return Ok(vec![Stmt::Assert("false".into())]);
+            }
             return Ok(Vec::new());
         };
         let case_line = self

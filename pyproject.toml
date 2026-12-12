@@ -41,7 +41,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "build_backend.py" }, { file
 
 [tool.uv.build-backend]
 module-name = "leesh"
-source-include = ["build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "native-artifacts.json", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
+source-include = ["leesh-core/src/**", "leesh-core/pyproject.toml", "leesh-core/LICENSE", "build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "native-artifacts.json", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
 source-exclude = ["_bin/**", "**/target/**", "**/__pycache__/**"]
 
 [dependency-groups]
@@ -49,7 +49,7 @@ dev = ["uv_build==0.12.4", "pytest>=9,<10", "ruff>=0.16,<1", "ty>=0.0.70"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "leesh-core/src"]
 
 [tool.ruff]
 line-length = 100
@@ -60,3 +60,6 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["leesh"]
+
+[tool.ty.environment]
+extra-paths = ["leesh-core/src"]

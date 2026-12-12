@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 from conftest import ManifestError, Project
+from test_verify_results import verify
 
 CORE = "src/example/domains/orders/core.py"
 PROFILE = '[workspace]\nprofile = "verified"\n'
@@ -12,7 +13,7 @@ PROFILE = '[workspace]\nprofile = "verified"\n'
     [
         'profile = "strict"',
         "profile = true",
-        'profile = "verified"\nstrict = false',
+        'profile = "verified"\nimmutable_signatures = false',
         'profile = "verified"\nstrict_typing = false',
     ],
 )
@@ -21,10 +22,7 @@ def test_profile_config(project: Project, setting: str) -> None:
         project.manifest("[workspace]\n" + setting).lint(CORE, "")
 
 
-def test_verified_pure_code_needs_no_solver(
-    project: Project, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("LEESH_DAFNY", "/unavailable")
+def test_verified_pure_code_needs_no_solver(project: Project) -> None:
     project.manifest(PROFILE)
     assert (
         project.lint(
@@ -77,3 +75,40 @@ def test_method_cannot_evade_proof_selection(project: Project) -> None:
     assert "LIT602" in project.manifest(PROFILE).lint(
         CORE, "class Tool:\n    def run(self) -> int:\n        return missing()"
     )
+
+
+def test_profile_understands_runtime(project: Project) -> None:
+    project.manifest(PROFILE).write(
+        {
+            CORE: """
+        from leesh_core import record, invariant, transition
+
+        @record
+        class Balance:
+            amount: int
+
+            @invariant
+            def valid(self) -> bool:
+                return self.amount >= 0
+
+        @transition(lambda before, after: after.amount >= before.amount)
+        def deposit(balance: Balance, amount: int) -> Balance:
+            return Balance(balance.amount + amount)
+        """
+        }
+    )
+    assert project.findings(CORE) == []
+
+
+def test_profile_requires_match_coverage_even_with_fallback_return(project: Project) -> None:
+
+    source = """\
+def outer(n: int) -> int:
+    match n:
+        case 0:
+            return 0
+    return 1
+"""
+    project.manifest(PROFILE)
+    status, output = verify(project, source)
+    assert status == 1 and "assertion might not hold" in output, output

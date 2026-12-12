@@ -494,6 +494,9 @@ fn boolean_policy(
             }
         }
         if aliases.has_bool(child(n, "returns"), syms)
+            && !items(n, "decorator_list")
+                .iter()
+                .any(|d| syms.only(d, "leesh_core.invariant"))
             && !policy
                 .predicate_prefixes
                 .iter()
@@ -648,6 +651,10 @@ fn frozen(
         } else {
             d
         };
+        if syms.only(target, "leesh_core.record") {
+            has_dataclass = true;
+            is_frozen = true;
+        }
         if syms.only(target, "dataclasses.dataclass") {
             has_dataclass = true;
             if kind(d) == "Call"

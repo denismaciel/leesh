@@ -75,6 +75,7 @@ def download_run(run_id: str, destination: Path) -> dict[str, object]:
     run("git", "merge-base", "--is-ancestor", info["head_sha"], "FETCH_HEAD")
     inputs = [
         "rust",
+        "leesh-core",
         "src",
         "build_backend.py",
         "pyproject.toml",

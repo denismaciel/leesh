@@ -1385,13 +1385,23 @@ pub fn run_selected_check(
         return Err("--changed only supports contract verification".into());
     }
     let mut targets = Vec::new();
+    let workspace = if mode == Selection::Automatic {
+        Some(workspace::load_metadata(&resolved_root)?)
+    } else {
+        None
+    };
+    let translation_mode = if workspace.as_ref().is_some_and(|w| w.policy.verified) {
+        Selection::Verified
+    } else {
+        mode
+    };
     let py_files = if mode == Selection::Contracts {
         if !names.is_empty() {
             return Err("--function requires --auto or --python-tests".into());
         }
         collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?
     } else {
-        targets = python_targets(&opts.paths, &resolved_root, mode, names)?;
+        targets = python_targets(&opts.paths, &resolved_root, mode, names, workspace.as_ref())?;
         targets
             .iter()
             .map(|(path, _)| path.clone())
@@ -1490,7 +1500,7 @@ pub fn run_selected_check(
                     &src_roots,
                     &out_dir,
                     fallback_companion_root.as_deref(),
-                    mode,
+                    translation_mode,
                     names,
                 )?;
                 let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
@@ -2305,12 +2315,8 @@ fn python_targets(
     root: &Path,
     mode: lower::Selection,
     names: &[String],
+    workspace: Option<&workspace::Workspace>,
 ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
-    let workspace = if mode == lower::Selection::Automatic {
-        Some(workspace::load_metadata(root)?)
-    } else {
-        None
-    };
     let mut files = BTreeSet::new();
     let roots = if paths.is_empty() {
         vec![root.to_path_buf()]

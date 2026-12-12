@@ -1192,7 +1192,7 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
         if opts.changed.is_some() {
             return Err("--changed only supports contract verification".into());
         }
-        super::python_targets(&opts.paths, &resolved_root, mode, &opts.functions)?
+        super::python_targets(&opts.paths, &resolved_root, mode, &opts.functions, None)?
     } else {
         let files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
         apply_changed_filter(files, &resolved_root, &opts.changed)?

@@ -638,7 +638,7 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
         Some(_) => return Err("workspace.profile must be \"verified\"".into()),
     };
     let enabled = |key: &str| {
-        if verified {
+        if verified && key != "record_style" {
             if w.get(key).is_some_and(|v| v.as_bool() != Some(true)) {
                 return Err(format!(
                     "workspace.{key} must be true with the verified profile"
@@ -1447,10 +1447,6 @@ fn load_impl(
     }
     let d: Value = serde_json::from_str(DEFAULTS).unwrap();
     let policy = policy(&raw, w, &d)?;
-    if policy.verified && w.get("strict").is_some() && !strict {
-        return Err("workspace.strict must be true with the verified profile".into());
-    }
-    let strict = strict || policy.verified;
     let names: Vec<String> = LAYERS
         .iter()
         .map(|s| s.to_string())

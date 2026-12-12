@@ -17,6 +17,7 @@ pub(super) struct ImportTarget {
 }
 
 pub(super) struct ParsedModule {
+    pub(super) runtime: super::runtime::Contracts,
     #[allow(dead_code)]
     pub(super) module_name: String,
     #[allow(dead_code)]
@@ -45,6 +46,7 @@ pub(super) enum ResolvedSymbol {
 }
 
 pub(super) struct ModuleLoader {
+    pub(super) python_mode: bool,
     pub(super) src_roots: Vec<PathBuf>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) modules: HashMap<String, ParsedModule>,
@@ -54,6 +56,7 @@ pub(super) struct ModuleLoader {
 impl ModuleLoader {
     pub(super) fn new(src_roots: Vec<PathBuf>, workspace_root: Option<PathBuf>) -> Self {
         Self {
+            python_mode: false,
             src_roots,
             workspace_root,
             modules: HashMap::new(),
@@ -218,6 +221,7 @@ impl ModuleLoader {
         self.modules.insert(
             module_name.to_string(),
             ParsedModule {
+                runtime: Default::default(),
                 module_name: module_name.to_string(),
                 path: path.to_path_buf(),
                 display_path,
@@ -235,11 +239,37 @@ impl ModuleLoader {
                 unsupported_exports: HashMap::new(),
             },
         );
+        if self.python_mode {
+            if self.modules[module_name]
+                .imports
+                .values()
+                .any(|i| i.module == "leesh_core")
+                && self.src_roots.iter().any(|r| {
+                    r.join("leesh_core.py").exists() || r.join("leesh_core/__init__.py").exists()
+                })
+            {
+                return Err(VerifyError::new("workspace shadows the leesh_core runtime"));
+            }
+            super::runtime::prepare(self.modules.get_mut(module_name).unwrap())?;
+        }
         Ok(())
     }
 
     pub(super) fn load_module(&mut self, module_name: &str) -> Result<bool, VerifyError> {
         if self.modules.contains_key(module_name) {
+            return Ok(true);
+        }
+        if self.python_mode && module_name == "leesh_core" {
+            if self.src_roots.iter().any(|r| {
+                r.join("leesh_core.py").exists() || r.join("leesh_core/__init__.py").exists()
+            }) {
+                return Err(VerifyError::new("workspace shadows the leesh_core runtime"));
+            }
+            self.load_source(
+                module_name,
+                Path::new("leesh_core/__init__.py"),
+                super::runtime::SOURCE.to_owned(),
+            )?;
             return Ok(true);
         }
         let rel = module_name.replace('.', "/");

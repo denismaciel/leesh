@@ -15,6 +15,7 @@ import tempfile
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from inspect import isfunction
 from pathlib import Path
 
 type Cursor = tuple[int, ...]
@@ -79,6 +80,25 @@ class Model:
             if type(actor) is not str or not actor or type(events) is not tuple or not events:
                 raise ValueError("each actor needs a name and a nonempty tuple of events")
             _key(events)
+        transitions = {
+            value
+            for value in data.values()
+            if isfunction(value) and vars(value).get("__leesh_transition__") is True
+        }
+        if len(transitions) > 1:
+            raise ValueError("model contains multiple decorated transitions")
+        named = data.get("transition")
+        if (
+            isfunction(named)
+            and named.__module__ == "leesh_core.contracts"
+            and named.__name__ == "transition"
+        ):
+            del data["transition"]
+        if transitions:
+            step = transitions.pop()
+            if "transition" in data and data["transition"] is not step:
+                raise ValueError("model defines both named and decorated transitions")
+            data["transition"] = step
         if "INITIAL" not in data or not callable(data.get("transition")):
             raise ValueError("model must define INITIAL and transition(state, actor, event)")
         _key(data["INITIAL"])

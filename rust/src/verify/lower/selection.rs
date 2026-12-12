@@ -6,6 +6,7 @@ use crate::verify::strategies;
 pub enum Selection {
     Contracts,
     Automatic,
+    Verified,
     PythonTests,
 }
 
@@ -65,7 +66,7 @@ pub(super) fn select(
         spec.verify = false;
     }
     let mut selected = Vec::new();
-    for stmt in &mut pm.stmts {
+    for (idx, stmt) in pm.stmts.iter_mut().enumerate() {
         let py::Stmt::FunctionDef(f) = stmt else {
             continue;
         };
@@ -83,6 +84,11 @@ pub(super) fn select(
         }
         let spec = pm.specs.fn_specs.entry(line).or_default();
         if mode == Selection::PythonTests {
+            if pm.runtime.functions.contains_key(&idx) {
+                return Err(err(
+                    "runtime decorators cannot restrict a Python test domain",
+                ));
+            }
             prepare_test(f, &pm.source, spec, line).map_err(|why| err(&why))?;
         } else if !f.decorator_list.is_empty() || spec.assume_pure {
             return Err(err("automatic targets cannot be decorated or assumed pure"));

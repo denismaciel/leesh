@@ -27,6 +27,45 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         if self.python_mode
+            && let Some(kind) = runtime::collection(self.loader.get(module), &call.func)
+        {
+            let id = call.func.as_name_expr().unwrap().id.as_str();
+            self.check_helper_name(module, id, call.func.range())?;
+            if env.vars.contains_key(id)
+                || call.arguments.args.len() != 1
+                || !call.arguments.keywords.is_empty()
+            {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "expected an unshadowed collection constructor with one input",
+                ));
+            }
+            let (e, t) =
+                self.lower_bound_value(module, &call.arguments.args[0], env, expected_ty, None)?;
+            if kind == "FrozenMap" && matches!(t, Type::Map(..)) {
+                return Ok((e, t));
+            }
+            let (e, t) = self.coerce_tuple_to_seq_if_unifiable(e, t, line)?;
+            let Type::Seq(inner) = &t else {
+                return Err(self.err_at(module, line, "unsupported leesh_core collection source"));
+            };
+            let var = self.fresh_local_name(env, "snapshot");
+            let check = runtime::sequence_check(kind, inner, &var)?;
+            return Ok((
+                Expr::Let {
+                    var: var.clone(),
+                    val: Box::new(e),
+                    body: Box::new(Expr::Assert {
+                        expr: check,
+                        loc: Some(self.loc_at(module, line)),
+                        body: Box::new(Expr::Var(var)),
+                    }),
+                },
+                t,
+            ));
+        }
+        if self.python_mode
             && ["to_enum", "from_enum"].iter().any(|name| {
                 self.loader
                     .get(module)

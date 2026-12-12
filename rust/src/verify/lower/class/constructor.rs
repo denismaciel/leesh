@@ -589,6 +589,28 @@ impl Lowerer {
             return Err(unsupported("custom or disabled __init__"));
         }
         let name = self.fresh_local_name(env, "post_init_value");
+        if self
+            .loader
+            .get(&meta.module)
+            .runtime
+            .records
+            .contains_key(&meta.class_stmt_idx)
+        {
+            let checks = self.runtime_invariants(dc, &name)?;
+            let mut body = Expr::Var(name.clone());
+            for expr in checks.into_iter().rev() {
+                body = Expr::Assert {
+                    expr,
+                    body: Box::new(body),
+                    loc: Some(self.loc_at(module, line)),
+                };
+            }
+            return Ok(Expr::Let {
+                var: name,
+                val: Box::new(value),
+                body: Box::new(body),
+            });
+        }
         let mut hook = None;
         let mut ctx = GuardContext {
             meta,

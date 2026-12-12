@@ -3,7 +3,7 @@ kind = "library"
 layout = "leesh"
 
 [conventions]
-extend_allowed_bases = ["html.parser.HTMLParser"]
+extend_allowed_bases = ["html.parser.HTMLParser", "collections.abc.Mapping"]
 
 [layouts.leesh]
 extends = "flat"

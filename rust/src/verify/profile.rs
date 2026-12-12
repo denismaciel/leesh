@@ -57,7 +57,7 @@ pub(crate) fn check(root: &Path, sources: &[&Source]) -> Vec<Finding> {
                                     &relative,
                                     roots.clone(),
                                     Some(root),
-                                    lower::Selection::Automatic,
+                                    lower::Selection::Verified,
                                     std::slice::from_ref(&name),
                                     true,
                                 )

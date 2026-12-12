@@ -75,6 +75,7 @@ const EXEMPT_CLASS_BASES: &[&str] = &[
     "typing_extensions.TypedDict",
 ];
 const ALLOWED_METHOD_DECORATORS: &[&str] = &[
+    "leesh_core.invariant",
     "builtins.classmethod",
     "builtins.property",
     "builtins.staticmethod",
@@ -610,14 +611,15 @@ fn is_broad_except(handler_type: &Node, syms: &symbols::Symbols) -> bool {
 
 fn is_dataclass(node: &Node, syms: &symbols::Symbols) -> bool {
     items(node, "decorator_list").iter().any(|dec| {
-        syms.only(
-            if kind(dec) == "Call" {
-                child(dec, "func")
-            } else {
-                dec
-            },
-            "dataclasses.dataclass",
-        )
+        syms.only(dec, "leesh_core.record")
+            || syms.only(
+                if kind(dec) == "Call" {
+                    child(dec, "func")
+                } else {
+                    dec
+                },
+                "dataclasses.dataclass",
+            )
     })
 }
 
