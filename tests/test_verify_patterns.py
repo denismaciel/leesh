@@ -175,3 +175,26 @@ def test_unicode_requires_checked_inputs(project: Project, dafny: str) -> None:
     assert "FAIL norm::unchecked" in output, output
     for name in ("dynamic", "invalid", "shadow"):
         assert f"BLOCKED norm.py::{name}" in output, output
+
+
+def test_normalized_name_has_tokens(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "tokens.py": """
+                def safe(raw: str) -> float:
+                    name = " ".join(raw.split())
+                    if not name:
+                        return 0.0
+                    return 1 / len(set(name.split()))
+
+                def unsafe(raw: str) -> float:
+                    if not raw:
+                        return 0.0
+                    return 1 / len(set(raw.split()))
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "tokens.py")
+    output = result.stdout + result.stderr
+    assert "PASS tokens::safe" in output, output
+    assert "FAIL tokens::unsafe" in output and "division by zero" in output, output

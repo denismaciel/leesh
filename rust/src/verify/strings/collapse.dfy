@@ -1,4 +1,6 @@
-function PyWords(s: string, seen: bool, gap: bool): string
+function PyWords(s: string, seen: bool, gap: bool): (r: string)
+  ensures !seen && !gap && r != "" ==> !PySpace(r[0])
+  ensures s != "" && !PySpace(s[0]) ==> r != ""
   decreases |s|
 {
   if s == "" then ""

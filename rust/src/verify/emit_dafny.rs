@@ -1362,6 +1362,10 @@ impl Emitter {
         if p.seq_to_set {
             sep(self);
             self.emit_line("  function SeqToSet<T(==, !new)>(s: seq<T>): (r: set<T>)");
+            if p.python_proof {
+                self.emit_line("    ensures |s| > 0 ==> s[0] in r");
+                self.emit_line("    ensures |s| > 0 ==> |r| > 0");
+            }
             self.emit_line("    ensures forall x :: x in r <==> x in s");
             self.emit_line("  {");
             self.emit_line("    set x | x in s");
