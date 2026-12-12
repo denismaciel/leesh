@@ -67,3 +67,55 @@ def test_reject_runtime_alias_and_shadowed_value(project: Project) -> None:
     )
     assert "BLOCKED logic.py::alias" in output, output
     assert "BLOCKED logic.py::shadow" in output, output
+
+
+def test_generic_sequence_choices(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import get_args
+        from choices import Shade
+
+        def first[T](values: tuple[T, ...]) -> T:
+            assert len(values) > 0
+            return values[0]
+
+        def check() -> None:
+            assert first(get_args(Shade)) == "red"
+            assert first((2, 1)) == 2
+
+        def wrong() -> None:
+            assert first(get_args(Shade)) == "blue"
+
+        def unsafe(values: tuple[str, ...]) -> str:
+            return first(values)
+    """,
+    )
+    assert "PASS logic::check " in output, output
+    for target in ("wrong", "unsafe"):
+        assert f"FAIL logic::{target} " in output, output
+
+
+def test_generic_raising_helper_keeps_failure(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import get_args
+        from choices import Shade
+
+        def pick[T](values: tuple[T, ...], index: int) -> T:
+            if index < 0 or index >= len(values):
+                raise ValueError("outside range")
+            return values[index]
+
+        def check() -> None:
+            value = pick(get_args(Shade), 1)
+            assert value == "blue"
+
+        def wrong() -> None:
+            value = pick(get_args(Shade), 2)
+            assert value == "blue"
+    """,
+    )
+    assert "PASS logic::check " in output, output
+    assert "FAIL logic::wrong " in output, output

@@ -1408,7 +1408,7 @@ impl Lowerer {
             arguments,
             env,
             line,
-            Binding::Declared,
+            &Binding::Declared,
         )
     }
 
@@ -1664,10 +1664,11 @@ impl Lowerer {
         arguments: &py::Arguments,
         env: &LocalEnv,
         line: usize,
-        binding: Binding,
+        binding: &Binding,
     ) -> Result<Vec<Expr>, VerifyError> {
         let lower_argument = |this: &mut Self, arg: &py::Expr, ty: &mut Type| {
-            if matches!(binding, Binding::Specialize) && matches!(ty, Type::Callable { .. }) {
+            if matches!(binding, Binding::Specialize { .. }) && matches!(ty, Type::Callable { .. })
+            {
                 return this.bind_callback(call_module, arg, env, ty, line);
             }
             let argument = |this: &mut Self, expected: Option<&Type>| {
@@ -1677,7 +1678,7 @@ impl Lowerer {
                     this.lower_expr(call_module, arg, env, expected)
                 }
             };
-            if matches!(binding, Binding::Specialize)
+            if matches!(binding, Binding::Specialize { .. })
                 && matches!(ty, Type::Opaque(n) if n == "PyObject")
             {
                 let (expr, actual) = argument(this, None)?;
@@ -1690,6 +1691,27 @@ impl Lowerer {
                 }
                 *ty = actual;
                 return Ok(expr);
+            }
+            if let Binding::Specialize {
+                element: Some(variable),
+            } = binding
+                && matches!(ty, Type::Seq(inner) if inner.as_ref() == variable)
+            {
+                let (expr, actual) = argument(this, None)?;
+                let element = match &actual {
+                    Type::Seq(inner) => Some(inner.as_ref()),
+                    Type::Tuple(items) => items
+                        .first()
+                        .filter(|first| items.iter().all(|t| t == *first)),
+                    _ => None,
+                };
+                if let Some(
+                    t @ (Type::Str | Type::Int | Type::Bool | Type::Dataclass(_) | Type::Enum(_)),
+                ) = element
+                {
+                    *ty = Type::Seq(Box::new(t.clone()));
+                }
+                return this.coerce_expr_with_env(expr, &actual, ty, Some(arg), env, line);
             }
             let (expr, actual) = argument(this, Some(ty))?;
             if this.python_mode

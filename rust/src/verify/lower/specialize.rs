@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) enum Binding {
     Declared,
-    Specialize,
+    Specialize { element: Option<Type> },
 }
 
 impl Lowerer {
@@ -50,6 +50,31 @@ impl Lowerer {
                     format!("invalid argument binding for `{name}`"),
                 ));
             }
+            // For a helper returning T, infer T from concrete sequence
+            // arguments. Keep the selected root's generic signature intact.
+            let result = match &meta.ret_ty {
+                Type::Result(ok, _) => ok.as_ref(),
+                other => other,
+            };
+            let element = match function
+                .type_params
+                .as_ref()
+                .map(|tp| tp.type_params.as_slice())
+            {
+                Some([py::TypeParam::TypeVar(tv)])
+                    if tv.bound.is_none()
+                        && tv.default.is_none()
+                        && function
+                            .returns
+                            .as_deref()
+                            .and_then(py::Expr::as_name_expr)
+                            .is_some_and(|n| n.id.as_str() == tv.name.as_str())
+                        && *result == Type::Opaque(sanitize_ident(tv.name.as_str())) =>
+                {
+                    Some(result.clone())
+                }
+                _ => None,
+            };
             // Infer a single unconstrained T from a statically resolved
             // constructor in Callable[[...], T]. Re-lower the annotated return
             // with that binding before checking the specialized helper body.
@@ -105,7 +130,7 @@ impl Lowerer {
                     break;
                 }
             }
-            Binding::Specialize
+            Binding::Specialize { element }
         } else {
             Binding::Declared
         };
@@ -117,8 +142,35 @@ impl Lowerer {
             &call.arguments,
             env,
             line,
-            binding,
+            &binding,
         )?;
+        if let Binding::Specialize {
+            element: Some(variable),
+        } = binding
+        {
+            let mut selected = None;
+            for (p, (_, ty, _, _)) in meta.params.iter().zip(&params) {
+                if let (Type::Seq(before), Type::Seq(after)) = (&p.ty, ty)
+                    && **before == variable
+                {
+                    if selected.is_some_and(|t| t != after.as_ref()) {
+                        return Err(self.err_at(
+                            caller,
+                            line,
+                            "inconsistent generic sequence elements",
+                        ));
+                    }
+                    selected = Some(after.as_ref());
+                }
+            }
+            if let Some(ty) = selected {
+                match &mut meta.ret_ty {
+                    Type::Result(ok, _) => **ok = ty.clone(),
+                    other if *other == variable || *other == *ty => *other = ty.clone(),
+                    _ => return Err(self.err_at(caller, line, "inconsistent generic result")),
+                }
+            }
+        }
         self.check_sequence_arguments(&meta, env, call, &args, line)?;
         if meta
             .params
