@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,7 @@ class Report:
     verified_obligations: int
     partial_obligations: int
     blockers: Counter[str]
+    locations: Counter[str]
 
     @classmethod
     def load(cls, path: Path) -> Report:
@@ -112,6 +114,7 @@ class Report:
             raise ValueError(f"{path}: missing or empty target list")
         outcomes: Outcomes = {}
         blockers: Counter[str] = Counter()
+        locations: Counter[str] = Counter()
         complete = partial = 0
         for row in raw["targets"]:
             if not isinstance(row, dict):
@@ -130,13 +133,17 @@ class Report:
             if count and status in (Outcome.EMPTY, Outcome.BLOCKED):
                 raise ValueError(f"{name}: inconsistent obligation count")
             outcomes[name] = status
-            if status == Outcome.BLOCKED and (category := blocker_category(row.get("diagnostic"))):
-                blockers[category] += 1
+            diagnostic = row.get("diagnostic")
+            if status == Outcome.BLOCKED and isinstance(diagnostic, str):
+                if category := blocker_category(diagnostic):
+                    blockers[category] += 1
+                if match := re.match(r"([\w./-]+\.py:[1-9][0-9]*):", diagnostic):
+                    locations[match[1]] += 1
             if status == Outcome.PASSED:
                 complete += count
             else:
                 partial += count
-        return cls(outcomes, complete, partial, blockers)
+        return cls(outcomes, complete, partial, blockers, locations)
 
     def summarize(self, label: str) -> int:
         counts = Counter(self.targets.values())
@@ -299,6 +306,11 @@ def main(argv: list[str] | None = None) -> int:
                 ranked = sorted(report.blockers.items(), key=lambda item: (-item[1], item[0]))
                 for category, count in ranked[: args.top_blockers]:
                     print(f"  {count:5d}  {category}")
+                for location, count in sorted(
+                    report.locations.items(), key=lambda item: (-item[1], item[0])
+                )[: args.top_blockers]:
+                    if count > 1:
+                        print(f"  {count:5d}  shared location {location}")
             if threshold is not None and 100 * passed < threshold * len(report.targets):
                 gap = math.ceil(threshold * len(report.targets) / 100) - passed
                 print(

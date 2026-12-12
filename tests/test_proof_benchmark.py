@@ -208,3 +208,19 @@ def test_unknown_callback_diagnostics_share_a_category(
 )
 def test_finilei_reasons_precede_generic_export(reason: str, category: str) -> None:
     assert blocker_category(f"unsupported Finilei export `private`: {reason}") == category
+
+
+def test_shared_blocker_locations_exclude_failures_and_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", a="blocked", b="blocked", c="failed", d="blocked")
+    data = json.loads(raw.read_text())
+    for row, line in zip(data["targets"], [12, 12, 12, 20], strict=True):
+        row["diagnostic"] = f"lib/helper.py:{line}: private source snippet"
+    raw.write_text(json.dumps(data))
+    args = ["--coverwatch-report", str(raw), "--min-verified-percent", "80"]
+    assert main([*args, "--top-blockers", "2"]) == 1
+    output = capsys.readouterr().out
+    assert "2  shared location lib/helper.py:12" in output
+    assert "lib/helper.py:20" not in output
+    assert "private source snippet" not in output

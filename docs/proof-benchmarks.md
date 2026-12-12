@@ -61,7 +61,9 @@ Use `--top-blockers 10` to rank common translation blockers separately for
 each consumer. The runner matches diagnostics against fixed labels and counts
 each blocked target at most once. Unrecognized diagnostics stay in the
 blocked total. The ranking is approximate and leaves the gate unchanged.
-It prints no source excerpts. Baselines still contain only target statuses.
+The same option ranks file and line locations shared by multiple blocked
+targets. A shared location can point to a helper used by many callers. Fixing
+it may expose another blocker. The report prints no source excerpts. Baselines still contain only target statuses.
 
 Add `--min-verified-percent 80` to require at least 80% of **all targets in each
 consumer** to have successful proofs. The gate uses unrounded ratios. It also
