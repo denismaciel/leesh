@@ -1948,6 +1948,7 @@ impl Lowerer {
         in_loop: bool,
         out: &mut Vec<Stmt>,
     ) -> Result<(), VerifyError> {
+        self.check_value_handler(module, try_stmt, env, stmt_line)?;
         if !try_stmt.finalbody.is_empty() {
             return Err(VerifyError::new(format!(
                 "line {stmt_line}: `try ... finally` is not supported"
@@ -1964,7 +1965,7 @@ impl Lowerer {
                     value: Some(ret_val),
                     ..
                 }) => match ret_val.as_ref() {
-                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call)? => {
+                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call, env)? => {
                         Some((None, &call.arguments.args[0]))
                     }
                     _ => None,
@@ -1972,7 +1973,7 @@ impl Lowerer {
                 py::Stmt::Assign(a) if a.targets.len() == 1 => {
                     match (&a.targets[0], a.value.as_ref()) {
                         (py::Expr::Name(tn), py::Expr::Call(call))
-                            if self.is_uuid_ctor_call(module, call)? =>
+                            if self.is_uuid_ctor_call(module, call, env)? =>
                         {
                             Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
                         }
@@ -1981,7 +1982,7 @@ impl Lowerer {
                 }
                 py::Stmt::AnnAssign(a) => match (a.target.as_ref(), a.value.as_deref()) {
                     (py::Expr::Name(tn), Some(py::Expr::Call(call)))
-                        if self.is_uuid_ctor_call(module, call)? =>
+                        if self.is_uuid_ctor_call(module, call, env)? =>
                     {
                         Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
                     }

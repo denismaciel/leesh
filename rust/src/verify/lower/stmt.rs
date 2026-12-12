@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod handlers;
 mod walrus;
 
 pub(super) type LoweredMatchPattern = (Option<Expr>, LocalEnv, Vec<(String, Expr)>);
@@ -302,22 +303,31 @@ impl Lowerer {
         &mut self,
         module: &str,
         call: &py::ExprCall,
+        env: &LocalEnv,
     ) -> Result<bool, VerifyError> {
         if call.arguments.args.len() != 1 || !call.arguments.keywords.is_empty() {
             return Ok(false);
         }
         match call.func.as_ref() {
             py::Expr::Name(n) => {
-                if n.id.as_str() == "UUID" {
-                    return Ok(true);
+                if env.vars.contains_key(n.id.as_str()) || env.local_fns.contains_key(n.id.as_str())
+                {
+                    return Ok(false);
                 }
                 Ok(matches!(
                     self.loader.resolve_symbol(module, n.id.as_str())?,
                     Some(ResolvedSymbol::Stdlib(ref fqn)) if fqn == "uuid.UUID"
                 ))
             }
-            py::Expr::Attribute(_) => Ok(self.resolve_qualified_attr_fqn(module, &call.func)
-                == Some(("uuid".to_string(), "UUID".to_string()))),
+            py::Expr::Attribute(attr)
+                if attr.value.as_name_expr().is_some_and(|n| {
+                    !env.vars.contains_key(n.id.as_str())
+                        && !env.local_fns.contains_key(n.id.as_str())
+                }) =>
+            {
+                Ok(self.resolve_qualified_attr_fqn(module, &call.func)
+                    == Some(("uuid".to_string(), "UUID".to_string())))
+            }
             _ => Ok(false),
         }
     }
@@ -333,6 +343,7 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
+        self.check_value_handler(module, try_stmt, env, stmt_line)?;
         if !try_stmt.finalbody.is_empty() {
             return Err(VerifyError::new(format!(
                 "line {stmt_line}: `try ... finally` is not supported"
@@ -343,6 +354,19 @@ impl Lowerer {
                 "line {stmt_line}: `try ... else` is not supported"
             )));
         }
+        if self.python_mode
+            && let Some(value) = self.try_workspace_result(
+                module,
+                try_stmt,
+                rest,
+                env,
+                ret_ty,
+                inline_asserts,
+                stmt_line,
+            )?
+        {
+            return Ok(value);
+        }
         // Support:
         // 1. `try: return UUID(expr) except ValueError: <fallback>`
         // 2. `try: x = UUID(expr) except ValueError: <fallback>` (and `x: UUID = UUID(expr)`)
@@ -352,7 +376,7 @@ impl Lowerer {
                     value: Some(ret_val),
                     ..
                 }) => match ret_val.as_ref() {
-                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call)? => {
+                    py::Expr::Call(call) if self.is_uuid_ctor_call(module, call, env)? => {
                         Some((None, &call.arguments.args[0]))
                     }
                     _ => None,
@@ -360,7 +384,7 @@ impl Lowerer {
                 py::Stmt::Assign(a) if a.targets.len() == 1 => {
                     match (&a.targets[0], a.value.as_ref()) {
                         (py::Expr::Name(tn), py::Expr::Call(call))
-                            if self.is_uuid_ctor_call(module, call)? =>
+                            if self.is_uuid_ctor_call(module, call, env)? =>
                         {
                             Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
                         }
@@ -369,7 +393,7 @@ impl Lowerer {
                 }
                 py::Stmt::AnnAssign(a) => match (a.target.as_ref(), a.value.as_deref()) {
                     (py::Expr::Name(tn), Some(py::Expr::Call(call)))
-                        if self.is_uuid_ctor_call(module, call)? =>
+                        if self.is_uuid_ctor_call(module, call, env)? =>
                     {
                         Some((Some(tn.id.as_str().to_string()), &call.arguments.args[0]))
                     }
@@ -480,6 +504,8 @@ impl Lowerer {
             }) = &try_stmt.body[0]
             && let py::Expr::Call(call) = ret_val.as_ref()
             && let py::Expr::Name(enum_cls) = call.func.as_ref()
+            && !env.vars.contains_key(enum_cls.id.as_str())
+            && !env.local_fns.contains_key(enum_cls.id.as_str())
             && call.arguments.args.len() == 1
             && call.arguments.keywords.is_empty()
         {
