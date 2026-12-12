@@ -1780,6 +1780,30 @@ impl Lowerer {
             return Err(self.err_at(module, line, "cannot compare an opaque value"));
         }
 
+        // A record update or frozen copy can preserve every value yet
+        // change identity. Only compare singletons structurally.
+        if self.python_mode
+            && matches!(op, py::CmpOp::Is | py::CmpOp::IsNot)
+            && !matches!(lhs_ty, Type::NoneOnly)
+            && !matches!(rhs_ty, Type::NoneOnly)
+        {
+            fn present(ty: &Type) -> &Type {
+                match ty {
+                    Type::Option(inner) => inner,
+                    _ => ty,
+                }
+            }
+            if !matches!(present(&lhs_ty), Type::Bool | Type::Enum(_))
+                || present(&lhs_ty) != present(&rhs_ty)
+            {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "Python object identity is not represented by value equality",
+                ));
+            }
+        }
+
         // A structural comparison of tags cannot implement Python's
         // True == 1 == 1.0, including inside nested JSON lists and dicts.
         if self.python_mode

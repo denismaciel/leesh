@@ -295,7 +295,7 @@ def test_dynamic_list_alias_mutation_is_blocked(project: Project) -> None:
             return False
         """),
         valid=False,
-        blocked="cannot mutate a sequence containing opaque values",
+        blocked="mutation of possibly borrowed list or dict",
     )
 
 

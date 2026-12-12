@@ -839,8 +839,8 @@ impl Lowerer {
                             "line {stmt_line}: variable `{target_py}` used in augmented assignment before declaration"
                         )));
                     };
-                    if self.python_mode && matches!(target_ty, Type::Seq(_)) {
-                        mutations::augmented(self, module, stmt.range())?;
+                    if self.python_mode && matches!(target_ty, Type::Seq(_) | Type::Set(_)) {
+                        mutations::augmented(self, module, stmt.range(), &target_ty)?;
                     }
                     let op = match aug.op {
                         py::Operator::Add => BinOp::Add,

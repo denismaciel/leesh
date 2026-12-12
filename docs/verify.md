@@ -78,6 +78,13 @@ Leesh infers bounds for simple counting loops and tracks narrowed types in
 supported unions. It checks field comparisons, boolean conditions, collection
 lengths and simple arithmetic in `__post_init__` at constructor and
 `dataclasses.replace` calls. Incoming records still need their own checks.
+The verifier applies supported `object.__setattr__` steps in source order.
+These include stripping a string field and freezing an existing collection
+with `tuple`, `frozenset` or `frozendict`. The latter requires a Python runtime
+with the builtin, such as Python 3.15. A tuple freeze needs an explicit tuple
+field annotation. Unsupported hooks report the class and statement line.
+Python proofs reject writes through possibly shared collections and identity
+comparisons on collections, since the model represents their contents.
 
 ### Iterating over mappings and sets
 

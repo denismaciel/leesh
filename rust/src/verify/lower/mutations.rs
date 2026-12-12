@@ -1,5 +1,5 @@
-//! Append and extend lower to rebinding an immutable sequence. This preserves
-//! Python behavior only while the list is fresh and no other reference can
+//! Collection writes lower to rebinding immutable values. This preserves
+//! Python behavior only while the container is fresh and no other reference can
 //! observe the write. Check the original AST before aliases disappear.
 use super::*;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -9,21 +9,68 @@ fn name(expr: &py::Expr) -> Option<&str> {
     expr.as_name_expr().map(|n| n.id.as_str())
 }
 
-fn list_write(stmt: &py::Stmt) -> Option<(&py::Expr, &py::ExprCall)> {
-    let py::Stmt::Expr(e) = stmt else { return None };
-    let call = e.value.as_call_expr()?;
-    let py::Expr::Attribute(a) = call.func.as_ref() else {
-        return None;
-    };
-    matches!(a.attr.as_str(), "append" | "extend").then_some((&a.value, call))
+#[derive(Clone, Copy)]
+pub(super) enum WriteKind {
+    List,
+    Set,
+    Map,
+    Indexed,
+    Update,
+}
+
+impl WriteKind {
+    fn method(name: &str) -> Option<Self> {
+        match name {
+            "append" | "extend" => Some(Self::List),
+            "add" => Some(Self::Set),
+            "update" => Some(Self::Update),
+            "setdefault" => Some(Self::Map),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Set => "set",
+            Self::Map => "dict",
+            Self::Indexed => "list or dict",
+            Self::Update => "set or dict",
+        }
+    }
+
+    fn fresh(self, rhs: &py::Expr, builtin: impl Fn(&str) -> bool + Copy) -> bool {
+        let kind = match rhs {
+            py::Expr::If(branch) => {
+                return self.fresh(&branch.body, builtin) && self.fresh(&branch.orelse, builtin);
+            }
+            py::Expr::List(_) | py::Expr::ListComp(_) => Self::List,
+            py::Expr::Set(_) | py::Expr::SetComp(_) => Self::Set,
+            py::Expr::Dict(_) | py::Expr::DictComp(_) => Self::Map,
+            py::Expr::Call(c) => match name(&c.func).filter(|id| builtin(id)) {
+                Some("list" | "sorted") => Self::List,
+                Some("dict") => Self::Map,
+                Some("set") => Self::Set,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(
+            (self, kind),
+            (Self::List | Self::Indexed, Self::List)
+                | (Self::Map | Self::Indexed | Self::Update, Self::Map)
+                | (Self::Set | Self::Update, Self::Set)
+        )
+    }
 }
 
 // Keep each write's enclosing blocks and statement positions. A fresh
-// initializer must dominate the write. A list created inside a loop can be
+// initializer must dominate the write. A container created inside a loop can be
 // local to that iteration, while one created outside must stay unaliased
 // across the entire loop, including statements after the write.
 struct Write<'a> {
-    list: &'a str,
+    container: &'a str,
+    kind: WriteKind,
     range: TextRange,
     region: Option<(&'a py::Expr, &'a [py::Stmt])>,
 }
@@ -33,7 +80,7 @@ struct Writes<'a> {
     blocks: Vec<(&'a [py::Stmt], usize)>,
     writes: Vec<Write<'a>>,
     shadowed: HashSet<&'a str>,
-    augmented: Option<TextRange>,
+    augmented: Option<(TextRange, WriteKind)>,
 }
 
 impl<'a> Visitor<'a> for Writes<'a> {
@@ -46,35 +93,38 @@ impl<'a> Visitor<'a> for Writes<'a> {
     }
 
     fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
-        let target = match stmt {
-            py::Stmt::AugAssign(a) if Some(stmt.range()) == self.augmented => {
-                Some(a.target.as_ref())
+        match stmt {
+            py::Stmt::AugAssign(a) => {
+                if let Some((range, kind)) = self.augmented
+                    && range == stmt.range()
+                {
+                    self.write(&a.target, range, kind);
+                }
             }
             py::Stmt::FunctionDef(f) => {
                 self.shadowed.insert(f.name.as_str());
-                None
             }
-            _ if self.augmented.is_none() => list_write(stmt).map(|(target, _)| target),
-            _ => None,
-        };
-        if let Some(target) = target {
-            let list = name(target).unwrap_or_default();
-            let region =
-                self.blocks.iter().rev().find_map(|&(body, end)| {
-                    body[..end].iter().enumerate().rev().find_map(|(i, s)| {
-                        initializer(s, list).map(|rhs| (rhs, &body[i + 1..=end]))
-                    })
-                });
-            self.writes.push(Write {
-                list,
-                range: stmt.range(),
-                region,
-            });
+            _ => {}
         }
         visitor::walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &'a py::Expr) {
+        if self.augmented.is_none() {
+            match expr {
+                py::Expr::Subscript(s) if s.ctx == py::ExprContext::Store => {
+                    self.write(&s.value, expr.range(), WriteKind::Indexed)
+                }
+                py::Expr::Call(c) => {
+                    if let py::Expr::Attribute(a) = c.func.as_ref()
+                        && let Some(kind) = WriteKind::method(a.attr.as_str())
+                    {
+                        self.write(&a.value, expr.range(), kind);
+                    }
+                }
+                _ => {}
+            }
+        }
         if let py::Expr::Name(n) = expr
             && n.ctx == py::ExprContext::Store
         {
@@ -84,22 +134,34 @@ impl<'a> Visitor<'a> for Writes<'a> {
     }
 }
 
+impl<'a> Writes<'a> {
+    fn write(&mut self, target: &'a py::Expr, range: TextRange, kind: WriteKind) {
+        let container = name(target).unwrap_or_default();
+        let region =
+            self.blocks.iter().rev().find_map(|&(body, end)| {
+                body[..end].iter().enumerate().rev().find_map(|(i, s)| {
+                    initializer(s, container).map(|rhs| (rhs, &body[i + 1..=end]))
+                })
+            });
+        self.writes.push(Write {
+            container,
+            kind,
+            range,
+            region,
+        });
+    }
+}
+
 struct Uses<'a> {
-    list: &'a str,
+    container: &'a str,
     builtin_len: bool,
     escape: Option<TextRange>,
 }
 
 impl<'a> Visitor<'a> for Uses<'_> {
     fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
-        if let Some((target, call)) = list_write(stmt)
-            && name(target) == Some(self.list)
-        {
-            self.visit_arguments(&call.arguments);
-            return;
-        }
         if let py::Stmt::AugAssign(a) = stmt
-            && name(&a.target) == Some(self.list)
+            && name(&a.target) == Some(self.container)
         {
             self.visit_expr(&a.value);
             return;
@@ -113,17 +175,30 @@ impl<'a> Visitor<'a> for Uses<'_> {
         }
         match expr {
             // Reading an element, a slice or a length does not expose the container.
-            py::Expr::Subscript(s)
-                if s.ctx == py::ExprContext::Load && name(&s.value) == Some(self.list) =>
-            {
+            py::Expr::Subscript(s) if name(&s.value) == Some(self.container) => {
                 self.visit_expr(&s.slice)
+            }
+            py::Expr::Call(c)
+                if matches!(c.func.as_ref(),py::Expr::Attribute(a)
+                    if name(&a.value)==Some(self.container)
+                    && (a.attr.as_str()=="get" || WriteKind::method(a.attr.as_str()).is_some())) =>
+            {
+                self.visit_arguments(&c.arguments)
+            }
+            py::Expr::Compare(c)
+                if matches!(c.ops.as_ref(), [py::CmpOp::In | py::CmpOp::NotIn])
+                    && name(&c.operands[1]) == Some(self.container) =>
+            {
+                self.visit_expr(&c.operands[0])
             }
             py::Expr::Call(c)
                 if self.builtin_len
                     && name(&c.func) == Some("len")
-                    && matches!(c.arguments.args.as_slice(), [arg] if name(arg) == Some(self.list))
+                    && matches!(c.arguments.args.as_slice(), [arg] if name(arg) == Some(self.container))
                     && c.arguments.keywords.is_empty() => {}
-            py::Expr::Name(n) if n.id.as_str() == self.list => self.escape = Some(expr.range()),
+            py::Expr::Name(n) if n.id.as_str() == self.container => {
+                self.escape = Some(expr.range())
+            }
             _ => visitor::walk_expr(self, expr),
         }
     }
@@ -135,19 +210,22 @@ impl<'a> Visitor<'a> for Uses<'_> {
             py::Pattern::MatchMapping(p) => &p.rest,
             _ => &None,
         };
-        if binding.as_ref().is_some_and(|id| id.as_str() == self.list) {
+        if binding
+            .as_ref()
+            .is_some_and(|id| id.as_str() == self.container)
+        {
             self.escape = Some(p.range());
         }
         visitor::walk_pattern(self, p);
     }
 }
 
-fn initializer<'a>(stmt: &'a py::Stmt, list: &str) -> Option<&'a py::Expr> {
+fn initializer<'a>(stmt: &'a py::Stmt, container: &str) -> Option<&'a py::Expr> {
     match stmt {
-        py::Stmt::Assign(a) if matches!(a.targets.as_slice(), [t] if name(t)==Some(list)) => {
+        py::Stmt::Assign(a) if matches!(a.targets.as_slice(), [t] if name(t)==Some(container)) => {
             Some(&a.value)
         }
-        py::Stmt::AnnAssign(a) if name(&a.target) == Some(list) => a.value.as_deref(),
+        py::Stmt::AnnAssign(a) if name(&a.target) == Some(container) => a.value.as_deref(),
         _ => None,
     }
 }
@@ -156,7 +234,7 @@ pub(super) fn validate(
     lowerer: &Lowerer,
     module: &str,
     f: &py::StmtFunctionDef,
-    augmented: Option<TextRange>,
+    augmented: Option<(TextRange, WriteKind)>,
 ) -> Result<(), VerifyError> {
     let pm = lowerer.loader.get(module);
     let mut scan = Writes {
@@ -165,7 +243,8 @@ pub(super) fn validate(
     };
     scan.visit_body(&f.body);
     let builtin = |id: &str| {
-        !scan.shadowed.contains(id)
+        pm.require_unique(id).is_ok()
+            && !scan.shadowed.contains(id)
             && !f.parameters.iter().any(|p| p.name().as_str() == id)
             && !pm.imports.contains_key(id)
             && !pm.module_imports.contains_key(id)
@@ -173,35 +252,31 @@ pub(super) fn validate(
             && !pm.classes.contains_key(id)
             && !pm.constants.contains_key(id)
     };
-    if let Some(range) = augmented
+    if let Some((range, _)) = augmented
         && scan.writes.is_empty()
     {
-        return Err(lowerer.err_node(module, range, "cannot resolve list mutation"));
+        return Err(lowerer.err_node(module, range, "cannot resolve collection mutation"));
     }
     for Write {
-        list,
+        container,
+        kind,
         range,
         region,
     } in scan.writes
     {
-        if list.is_empty() {
+        let label = kind.label();
+        if container.is_empty() {
             return Err(lowerer.err_node(
                 module,
                 range,
-                "list mutation requires a fresh local list",
+                format!("{label} mutation requires a fresh local {label}"),
             ));
         }
-        let Some((_, statements)) = region.filter(|(rhs, _)| match rhs {
-            py::Expr::List(_) | py::Expr::ListComp(_) => true,
-            py::Expr::Call(c) => {
-                name(&c.func).is_some_and(|id| matches!(id, "list" | "sorted") && builtin(id))
-            }
-            _ => false,
-        }) else {
-            return Err(lowerer.err_node(module, range, format!("mutation of possibly borrowed list `{list}`; construct a fresh local list first")));
+        let Some((_, statements)) = region.filter(|(rhs, _)| kind.fresh(rhs, builtin)) else {
+            return Err(lowerer.err_node(module, range, format!("mutation of possibly borrowed {label} `{container}`; construct a fresh local {label} first")));
         };
         let mut uses = Uses {
-            list,
+            container,
             builtin_len: builtin("len"),
             escape: None,
         };
@@ -210,7 +285,7 @@ pub(super) fn validate(
             return Err(lowerer.err_node(
                 module,
                 location,
-                format!("possible alias or rebinding of `{list}` before list mutation"),
+                format!("possible alias or rebinding of `{container}` before {label} mutation"),
             ));
         }
     }
@@ -221,6 +296,7 @@ pub(super) fn augmented(
     lowerer: &Lowerer,
     module: &str,
     range: TextRange,
+    ty: &Type,
 ) -> Result<(), VerifyError> {
     let f = lowerer
         .loader
@@ -235,8 +311,13 @@ pub(super) fn augmented(
             lowerer.err_node(
                 module,
                 range,
-                "cannot establish ownership for list mutation",
+                "cannot establish ownership for collection mutation",
             )
         })?;
-    validate(lowerer, module, f, Some(range))
+    let kind = if matches!(ty, Type::Set(_)) {
+        WriteKind::Set
+    } else {
+        WriteKind::List
+    };
+    validate(lowerer, module, f, Some((range, kind)))
 }

@@ -251,3 +251,264 @@ def test_shadowed_len_in_guard_is_blocked(project: Project, dafny: str, binding:
     result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
     output = result.stdout + result.stderr
     assert result.returncode == 1 and "unrecognized __post_init__ guard" in output, output
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected", "valid"),
+    [
+        ('Label(" a ")', "a", True),
+        ('Label(" a ")', " a ", False),
+        ('Label(" ")', "", False),
+        ('Label("  a ")', "a", False),
+        ('Label(" ab")', "ab", False),
+        ('replace(Label("a"), text=" b")', "b", True),
+        ('replace(Label("a"), text=" ")', "", False),
+        ('Label("a", "ab")', "a", False),
+    ],
+)
+def test_normalization_keeps_guard_order(
+    project: Project, dafny: str, expr: str, expected: str, valid: bool
+) -> None:
+    project.write(
+        {
+            MODEL: """\
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Label:
+                    text: str
+                    description: str | None = None
+
+                    def __post_init__(self) -> None:
+                        if not self.text.strip() or len(self.text) > 3:
+                            raise ValueError("invalid input")
+                        object.__setattr__(self, "text", self.text.strip())
+                        if len(self.text) > 1 or len(self.description or "") > 1:
+                            raise ValueError("invalid output")
+            """,
+            CORE: f"""\
+                from dataclasses import replace
+                from example.domains.orders.model import Label
+
+                def check() -> None:
+                    label = {expr}
+                    assert label.text == {expected!r}
+            """,
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+FROZEN = """\
+    from collections.abc import Mapping
+    from dataclasses import dataclass
+
+    _LIMIT = 2
+
+    @dataclass(frozen=True)
+    class Snapshot:
+        values: tuple[int, ...]
+        labels: frozenset[int]
+        ids: Mapping[str, int]
+
+        def __post_init__(self) -> None:
+            object.__setattr__(self, "values", tuple(self.values))
+            object.__setattr__(self, "labels", frozenset(self.labels))
+            object.__setattr__(self, "ids", frozendict(self.ids))
+            if len(self.values) > _LIMIT:
+                raise ValueError("too long")
+"""
+
+
+def check_snapshot(
+    project: Project, dafny: str, statement: str, model: str = FROZEN
+) -> tuple[int, str]:
+    project.write(
+        {
+            MODEL: model,
+            CORE: f"""\
+                from example.domains.orders.model import Snapshot
+
+                def check() -> None:
+                    snap = Snapshot((1, 2), frozenset([1]), {{"a": 1}})
+                    {statement}
+            """,
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_freezing_preserves_collection_values(project: Project, dafny: str) -> None:
+    status, output = check_snapshot(
+        project, dafny, 'assert snap.values[1] == 2 and 1 in snap.labels and snap.ids["a"] == 1'
+    )
+    assert status == 0 and "PASS" in output, output
+    status, output = check_snapshot(
+        project, dafny, "assert len(snap.values) == 2", FROZEN.replace("_LIMIT = 2", "_LIMIT = 1")
+    )
+    assert status == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("tuple(self.values)", "tuple(self.labels)"),
+        ("tuple(self.values)", "sorted(self.values)"),
+        ("tuple[int, ...]", "list[int]"),
+        ("_LIMIT = 2", "object = other"),
+        ("_LIMIT = 2", "frozendict = other"),
+        ("_LIMIT = 2", "_LIMIT = 2\n    _LIMIT = 3"),
+        ('"values", tuple', '"labels", tuple'),
+        ('"ids", frozendict(self.ids)', '"ids", frozendict()'),
+    ],
+)
+def test_block_unmodeled_hooks(project: Project, dafny: str, change: tuple[str, str]) -> None:
+    status, output = check_snapshot(project, dafny, "assert True", FROZEN.replace(*change))
+    assert status == 1 and "BLOCKED" in output, output
+    assert "Snapshot.__post_init__" in output and "model.py:" in output, output
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "alias = snap.ids; alias['x'] = 1",
+        "alias = snap.ids; alias.setdefault('x', 1)",
+        "alias = snap.labels; alias.add(9)",
+        "alias = snap.labels; alias.update([9])",
+        "alias = snap.values; alias[1] = 9",
+    ],
+)
+def test_block_mutation_of_frozen_aliases(project: Project, dafny: str, statement: str) -> None:
+    status, output = check_snapshot(project, dafny, statement)
+    assert status == 1 and "BLOCKED" in output and "borrowed" in output, output
+
+
+@pytest.mark.parametrize(
+    ("expr", "valid"),
+    [
+        ('Block("address", "suite")', True),
+        ('Block("address", None)', False),
+        ('Block("card", "suite")', False),
+        ('Block("card", None)', True),
+    ],
+)
+def test_check_optional_presence(project: Project, dafny: str, expr: str, valid: bool) -> None:
+    project.write(
+        {
+            CORE: f"""\
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Block:
+            kind: str
+            part: str | None
+
+            def __post_init__(self) -> None:
+                if (self.kind == "address") != (self.part is not None):
+                    raise ValueError("missing address part")
+
+        def check() -> Block:
+            return {expr}
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+def test_local_collection_writes_stay_supported(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """\
+        def copy(xs: list[int]) -> int:
+            counts: dict[int, int] = {}
+            seen: set[int] = set()
+            for item in xs:
+                counts[item] = counts.get(item, 0) + 1
+                if item not in seen:
+                    seen.add(item)
+            return len(counts) + len(seen)
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "seen = {1}; other = seen; seen.add(2)",
+        "seen = {1}; other = seen; seen -= {1}",
+        "counts = {1: 2}; other = counts; counts[1] = 3",
+        "counts = {1: 2}; other = counts; counts.setdefault(2, 3)",
+    ],
+)
+def test_block_observable_local_collection_mutations(
+    project: Project, dafny: str, body: str
+) -> None:
+    project.write({CORE: f"def check() -> None:\n    {body}\n"})
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and "possible alias" in output, output
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "snap.labels is labels",
+        "snap.ids is not ids",
+        "snap is snap",
+        "snap.values is items",
+        "text is not text.strip()",
+    ],
+)
+def test_block_identity_of_value_objects(project: Project, dafny: str, expr: str) -> None:
+    project.write(
+        {
+            MODEL: FROZEN,
+            CORE: f"""\
+            from example.domains.orders.model import Snapshot
+
+            def check(text: str) -> bool:
+                items = (1, 2)
+                labels = frozenset([1])
+                ids = {{"a": 1}}
+                snap = Snapshot(items, labels, ids)
+                return {expr}
+        """,
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and "Python object identity" in output, output
+
+
+def test_singleton_identity_still_supported(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """\
+        from enum import Enum
+
+        class State(Enum):
+            CLOSED = "closed"
+            OPEN = "open"
+
+        def check(state: State, enabled: bool | None) -> None:
+            assert state is State.CLOSED or state is State.OPEN
+            assert enabled is None or enabled is True or enabled is False
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    assert result.returncode == 0, result.stdout + result.stderr
