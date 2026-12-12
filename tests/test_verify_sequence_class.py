@@ -82,3 +82,42 @@ def test_incompatible_annotation_stays_blocked(project: Project, implementation:
     )
     output = result.stdout + result.stderr
     assert "BLOCKED " in output and "changes Python sequence class" in output, output
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("left == (n,) and right == [n]", "PASS"),
+        ("left == [n]", "BLOCKED"),
+        ("right == (n,)", "BLOCKED"),
+        ("row.values == tuple(row.values)", "PASS"),
+        ("row.values == list(row.values)", "BLOCKED"),
+    ],
+)
+def test_unpack_and_fields(project: Project, expr: str, expected: str) -> None:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    project.write(
+        {
+            "core.py": f"""
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Row:
+                    values: tuple[int, ...]
+
+                def check(n: int, row: Row) -> int:
+                    left = [n]
+                    right = (n,)
+                    left, right = right, left
+                    assert {expr}
+                    return n
+            """
+        }
+    )
+    result = project.run(
+        "verify", "check", "--auto", "--function", "check", "--dafny", dafny, "core.py"
+    )
+    output = result.stdout + result.stderr
+    assert expected + " " in output, output

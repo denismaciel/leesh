@@ -994,6 +994,14 @@ impl Lowerer {
                                     dafny_n.clone(),
                                     elem_tys[idx].clone(),
                                 );
+                                // All right-hand expressions see the original bindings, even in a swap.
+                                if let (py::Expr::Tuple(rhs), Expr::TupleLit(values)) =
+                                    (assign.value.as_ref(), &val_expr)
+                                    && rhs.elts.len() == values.len()
+                                    && values.len() == elem_tys.len()
+                                {
+                                    self.track_sequence(env, &mut next_env, py_n, &rhs.elts[idx], &values[idx]);
+                                }
                                 bindings.push((dafny_n, idx));
                             }
                         }
