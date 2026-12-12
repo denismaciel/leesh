@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod field_names;
 mod filters;
 
 pub(super) type LoweredGeneratorClauses = (Expr, Type, String, Option<Expr>, Expr, Type);
@@ -1383,6 +1384,11 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode
+            && let Some(names) = self.field_names(module, comp, elt_ast, env)?
+        {
+            return Ok((Expr::SeqLit(names), Type::Seq(Box::new(Type::Str))));
+        }
         // Direct `zip(a, b, ...)` comprehension lowering without intermediate tuple `iter_seq`:
         // emits `seq(MinInt(|a|, |b|), i requires 0 <= i < MinInt(|a|, |b|) => body[x := a[i], y := b[i]])`.
         if comp.ifs.is_empty()
