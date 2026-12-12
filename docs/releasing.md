@@ -83,8 +83,8 @@ its release. Published assets remain available independently of Actions retentio
 ## PyPI publication security
 
 The `leesh` PyPI trusted publisher is bound to `denismaciel/leesh`, `release.yml`, and
-GitHub environment `pypi`. That environment accepts only `v*` tags and requires
-Denis's approval; administrative approval bypass is disabled. Repository rules
+GitHub environment `pypi`. That environment accepts only `v*` tags. Publication
+runs automatically after the release checks pass. Repository rules
 restrict tag creation to admins and prohibit updating or deleting release tags.
 Default-branch changes require reviewed pull requests for non-admin contributors;
 CODEOWNERS assigns review to Denis. Published GitHub releases are immutable.
@@ -100,4 +100,4 @@ After a failed PyPI upload, inspect which files reached PyPI before retrying.
 Never replace a published file, disable verification, or overwrite a release.
 If only PyPI failed, rerun that job rather than the successful GitHub publisher.
 Account-owner compromise remains outside these controls: keep GitHub and PyPI
-2FA and recovery methods secure, and review the commit before approving a release.
+2FA and recovery methods secure, and review the commit before pushing a release tag.
