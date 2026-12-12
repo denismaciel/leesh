@@ -192,3 +192,17 @@ def test_unit_assertion_helper_keeps_call_preconditions(project: Project) -> Non
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert output.count("precondition") >= 2, output
+
+
+def test_nested_boolean_comparisons_are_not_dafny_chains(project: Project) -> None:
+    generated = emit(
+        project,
+        """\
+        #@ verify
+        def equivalence(answer: bool | None, a: int, b: int) -> None:
+            assert (answer is False) == (answer == False)
+            assert (a < b) == (b > a)
+        """,
+    )
+    assert "(a < b) == (b > a)" in generated
+    verify(project, succeeds=True)

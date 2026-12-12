@@ -2296,10 +2296,11 @@ impl Emitter {
             }
             Expr::BinOp { op, left, right } => {
                 let (sym, prec) = binop_info(*op);
-                // Dafny forbids mixing `&&` and `||` without explicit parentheses.
-                let left_req = if matches!(op, BinOp::And | BinOp::Or)
-                    && matches!(left.as_ref(), Expr::BinOp { op: lop, .. } if matches!(lop, BinOp::And | BinOp::Or) && lop != op)
-                {
+                // Dafny chains comparisons. Preserve Python's nested boolean operands
+                // on the left too, e.g. (a < b) == flag. Mixed && and || also need grouping.
+                let mixed_logic = matches!(op, BinOp::And | BinOp::Or)
+                    && matches!(left.as_ref(), Expr::BinOp { op: lop, .. } if matches!(lop, BinOp::And | BinOp::Or) && lop != op);
+                let left_req = if prec == COMPARISON_PREC || mixed_logic {
                     prec + 1
                 } else {
                     prec
@@ -2743,20 +2744,22 @@ impl Emitter {
     }
 }
 
+const COMPARISON_PREC: u8 = 3;
+
 fn binop_info(op: BinOp) -> (&'static str, u8) {
     match op {
         BinOp::Implies => ("==>", 0),
         // In Dafny, `&&` and `||` share the same precedence and cannot be mixed unparenthesized.
         BinOp::Or => ("||", 1),
         BinOp::And => ("&&", 1),
-        BinOp::Eq => ("==", 3),
-        BinOp::Ne => ("!=", 3),
-        BinOp::Lt => ("<", 3),
-        BinOp::Le => ("<=", 3),
-        BinOp::Gt => (">", 3),
-        BinOp::Ge => (">=", 3),
-        BinOp::In => ("in", 3),
-        BinOp::NotIn => ("!in", 3),
+        BinOp::Eq => ("==", COMPARISON_PREC),
+        BinOp::Ne => ("!=", COMPARISON_PREC),
+        BinOp::Lt => ("<", COMPARISON_PREC),
+        BinOp::Le => ("<=", COMPARISON_PREC),
+        BinOp::Gt => (">", COMPARISON_PREC),
+        BinOp::Ge => (">=", COMPARISON_PREC),
+        BinOp::In => ("in", COMPARISON_PREC),
+        BinOp::NotIn => ("!in", COMPARISON_PREC),
         BinOp::Add | BinOp::SetUnion => ("+", 4),
         BinOp::Sub | BinOp::SetDiff => ("-", 4),
         BinOp::Mul | BinOp::SetInter => ("*", 5),
