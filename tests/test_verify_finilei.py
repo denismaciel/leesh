@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from conftest import Project, binary_path
 
+from leesh.verify_diff import checked_main
+
 LOADER = """
     import importlib
 
@@ -310,3 +312,45 @@ def test_payload_match(project: Project, wrong: bool) -> None:
     """
     output = check(project, source.replace("a == b", "a != b") if wrong else source)
     assert ("1 failed" if wrong else "1 passed") in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+def test_runtime_agrees_with_dafny(project: Project) -> None:
+    pytest.importorskip("finilei")
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    project.write(
+        {
+            "finilei_test_loader.py": LOADER,
+            "proof_rules/__init__.py": "",
+            "proof_rules/validation.fini": RULES,
+            "finilei_test_client.py": """
+                from finilei_test_loader import load_rules
+                rules = load_rules("proof_rules", "validation")
+
+                def belongs(a: str, b: str, present: bool) -> bool:
+                    item = rules.Found(a) if present else rules.Missing()
+                    return rules.belongs(item, b)
+
+                def choose(flag: bool) -> bool:
+                    result = rules.choose(flag)
+                    if isinstance(result, rules.Some):
+                        return result.value == rules.TooShort()
+                    return False
+
+                def accepted(raw: str) -> bool:
+                    result = rules.check(raw)
+                    return isinstance(result, rules.Ok)
+            """,
+        }
+    )
+    args = [
+        str(project.root / "finilei_test_client.py"),
+        "--dafny",
+        dafny,
+        "--samples",
+        "32",
+        "--allow-exec",
+    ]
+    assert checked_main(args, binary_path()) == 0

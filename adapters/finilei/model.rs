@@ -12,7 +12,7 @@ pub struct Model {
 fn enum_variants(p: &Program, id: usize) -> Check<&[finilei_ir::VariantMeta]> {
     let decl = &p.declarations[id];
     let DeclKindMeta::Enum { variants } = &decl.kind else {
-        return Err("expected enum".into());
+        return Err("unsupported struct model".into());
     };
     if decl.opaque || !decl.type_parameters.is_empty() || variants.is_empty() {
         return Err("unsupported enum".into());

@@ -78,6 +78,10 @@ Leesh infers bounds for simple counting loops and tracks narrowed types in
 supported unions. It checks field comparisons, boolean conditions, collection
 lengths and simple arithmetic in `__post_init__` at constructor and
 `dataclasses.replace` calls. Incoming records still need their own checks.
+With concrete constructor arguments, Leesh can follow branches through
+no-argument validators called on `self`. It emits a proof obligation for
+each selected condition. Unknown branches and unsupported operations on a
+reachable path can still block verification.
 The verifier applies supported `object.__setattr__` steps in source order.
 These include stripping a string field and freezing an existing collection
 with `tuple`, `frozenset` or `frozendict`. The latter requires a Python runtime
@@ -130,6 +134,13 @@ lists, `None` and an unrestricted group of other values. It assumes ordinary
 builtin behavior without overrides or spoofed classes. Unmodeled runtime
 types, equality and truthiness on unknown objects still block verification.
 A caller's proof only covers its own inputs.
+
+A helper annotated to return `object` can retain a concrete enum or
+dataclass type when its explicit return expressions agree. Leesh checks
+the inferred signature against the entire body, including fallthrough and
+exceptions. A plain `Enum` containing exactly `True` and `False` and
+optionally `None` also supports typed construction and `.value`. A member
+with value `False` is still truthy.
 
 A frozen generic dataclass can have multiple concrete field specializations
 in one proof. Leesh uses the type arguments when checking supported properties
@@ -195,7 +206,11 @@ when a positional callback is a supported frozen dataclass constructor.
 The generated function checks constructor guards for all callback inputs.
 Supported `ValueError` subclasses preserve their concrete class and message
 through propagation. Selected structured constructors also preserve error
-pairs or a string enum field. Leesh blocks incompatible exception families
+pairs or a string enum field. For supported exception constructors that
+forward keyword context, Leesh retains keyword order, typed values and
+literal class metadata. It checks the constructor and its forwarding
+behavior before combining exceptions in one result.
+Leesh blocks incompatible exception families
 in a single result and refuses to discard additional arguments or an
 explicit cause. Other exception types use a simpler message model.
 
@@ -204,7 +219,9 @@ or consumed by a supported immediate generator. Capturing a collection for
 later iteration can still expose a subsequent mutation and stays blocked.
 
 For modules that import Finilei rules, the [optional compiler adapter](../adapters/finilei/README.md)
-checks supported functions and their Python callers together. It requires a
+checks supported functions and their Python callers together. It can follow
+variant matches, positional payloads and narrowed Option and Result wrappers
+across the language boundary. It requires a
 trusted local compiler checkout and explicit configuration.
 
 ### Audit a proof

@@ -18,6 +18,11 @@ export LEESH_FINILEI_ADAPTER="$HOME/.local/bin/leesh-finilei"
 uv run pytest -q tests/test_verify_finilei.py
 ```
 
+If the test interpreter has the Finilei 0.6.0 wheel installed, the suite
+also compares Python runtime results with generated Dafny on a synthetic
+module. That test executes only the local test fixture and skips when the
+runtime is unavailable.
+
 The variable must point to an absolute path. **Leesh executes this binary with
 your permissions** and passes it the rule file path. Set it only for a trusted
 adapter. Unset the variable to disable the integration. No private compiler
