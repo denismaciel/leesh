@@ -15,7 +15,7 @@ edition 2024. From the Leesh source root, run
 mkdir -p "$HOME/.local/bin"
 adapters/finilei/build.sh /path/to/finilei "$HOME/.local/bin/leesh-finilei"
 export LEESH_FINILEI_ADAPTER="$HOME/.local/bin/leesh-finilei"
-uv run pytest -q tests/test_verify_finilei.py
+uv run pytest -q tests/test_verify_finilei{,_structs,_lists}.py
 ```
 
 If the test interpreter has the Finilei 0.6.0 wheel installed, the suite
@@ -62,19 +62,49 @@ parameter names and import binding. Both arguments must be string literals.
 Ambiguous files, shadowed names, unsupported functions and arbitrary dynamic
 loaders stay blocked. The Finilei compiler resolves the rule's own imports.
 
+## Structs and lists
+
+The adapter models supported structs as frozen records. Two struct declarations
+remain distinct even when their fields match. Python callers can construct
+public structs using positional or named fields. Finilei field reads and
+record updates preserve declaration order. An update creates a new record
+and leaves the original unchanged. Opaque, generic and recursive structs
+remain unsupported.
+
+For a Finilei `List[T]` parameter, the Python runtime accepts a list or tuple
+of compatible elements. A Finilei function returns a Python **tuple**, including
+for list fields in returned records. For example, given the following rule
+
+```text
+pub def push(xs: List[Int], n: Int) -> List[Int]:
+    append(xs, n)
+```
+
+a Python test can check `assert rules.push([1], 2) == (1, 2)`. Direct Python
+construction of structs or enum variants with list fields remains blocked
+because those constructors store the original argument without converting it
+to a tuple.
+
+List element types can be `Int`, `String`, `Bool` or supported named types.
+The adapter handles `length`, `append`, `concat`, `map`, `filter` and the bundled
+`std.list.any` and `std.list.all`. Callbacks must be statically resolved and
+pure. They may capture values the adapter can translate.
+
+For lists whose elements are known during translation, the adapter can
+unroll folds and follow exact or prefix patterns, including tail bindings.
+For other lists it recognizes boolean folds starting at `False` with
+`acc or predicate(item)` or at `True` with `acc and predicate(item)`. The
+predicate cannot depend on the accumulator. Other dynamic folds stay blocked.
+
 ## Coverage and trust
 
-The translator supports positional scalar parameters, pure calls, forward
-branches, integer arithmetic, text operations, selected collection
-operations, enum constructors and matches with positional payloads, and
-multiple typed Option and Result signatures in one module. For lists of
-known length, the adapter can follow exact and prefix patterns, destructure
-tails and invoke statically resolved callbacks without captures. The usual
-recursion and instruction limits apply. Python callers can construct Some
-and Nothing for modeled payloads and narrow wrappers with isinstance. The
-adapter checks both directions of enum conversion. Python-to-Finilei
-conversion requires a public zero-field constructor for each source member,
-all in the same enum.
+The translator also supports positional scalar parameters, pure calls,
+forward branches, integer arithmetic, text operations, enum constructors
+and matches with positional payloads, and multiple typed Option and Result
+signatures in one module. Python callers can construct Some and Nothing for
+modeled payloads and narrow wrappers with isinstance. The adapter checks both
+directions of enum conversion. Python-to-Finilei conversion requires a public
+zero-field constructor for each source member, all in the same enum.
 
 The model distinguishes Finilei whitespace from Python's four extra
 information separators. A missing Python enum member creates a proof
