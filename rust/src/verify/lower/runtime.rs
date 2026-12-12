@@ -15,7 +15,9 @@ fn role<'a>(pm: &'a ParsedModule, expr: &py::Expr) -> Option<&'a str> {
     pm.require_unique(id).ok()?;
     let imp = pm.imports.get(id)?;
     (imp.module == "leesh_core"
-        || (pm.module_name == "leesh_core" && imp.module == "leesh_core.contracts"))
+        || (pm.module_name == "leesh_core"
+            && pm.source == SOURCE
+            && imp.module == "leesh_core.contracts"))
         .then_some(imp.name.as_str())
 }
 
@@ -157,6 +159,14 @@ impl Lowerer {
                 "unsupported runtime predicate binding or call",
             ));
         }
+        if py::helpers::any_over_expr(expr, |e| matches!(e, py::Expr::Call(_))) {
+            let line = self
+                .loader
+                .get(module)
+                .line_index
+                .line_of(expr.range().start().to_usize());
+            self.check_builtin(module, "len", env, line)?;
+        }
         let (e, t) = self.lower_expr(module, expr, env, Some(&Type::Bool))?;
         if t != Type::Bool {
             return Err(self.err_node(module, expr.range(), "contract predicate must return bool"));
@@ -242,7 +252,12 @@ impl Lowerer {
         else {
             return Ok(());
         };
-        for (kind, lambda) in contracts.into_iter().rev() {
+        // Outer wrappers check inputs first and outputs last. Preserve
+        // short-circuit guards for the definedness of later predicates.
+        let (pre, post): (Vec<_>, Vec<_>) = contracts
+            .into_iter()
+            .partition(|(kind, _)| kind == "requires");
+        for (kind, lambda) in pre.into_iter().chain(post.into_iter().rev()) {
             let error =
                 || VerifyError::new(format!("line {line}: invalid @{kind} predicate signature"));
             let Some(parameters) = lambda.parameters.as_ref() else {

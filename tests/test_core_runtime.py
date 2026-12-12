@@ -274,3 +274,35 @@ def test_local_runtime_shadow(project: Project) -> None:
         + "    assert n > 0\n    return n\n",
     )
     assert status == 1 and "shadows" in output, output
+
+
+def test_stacked_contract_guards(project: Project) -> None:
+    status, output = verify(
+        project,
+        IMPORTS
+        + """
+@requires(lambda n: n != 0)
+@requires(lambda n: 10 // n > 0)
+@ensures(lambda result: 10 // result > 0)
+@ensures(lambda result: result != 0)
+def outer(n: int) -> int:
+    return n
+""",
+    )
+    assert status == 0 and "PASS" in output, output
+
+
+def test_shadowed_predicate_builtin(project: Project) -> None:
+    status, output = verify(
+        project,
+        IMPORTS
+        + """
+def len(s: str) -> int:
+    return 1
+
+@requires(lambda s: len(s) > 0)
+def outer(s: str) -> str:
+    return s[0]
+""",
+    )
+    assert status == 1 and "shadowed builtin len" in output, output
