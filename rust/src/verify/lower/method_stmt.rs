@@ -1717,7 +1717,8 @@ impl Lowerer {
         stmt_line: usize,
         in_loop: bool,
     ) -> Result<Vec<Stmt>, VerifyError> {
-        let (subj_expr, subj_ty) = self.lower_expr(module, &match_stmt.subject, env, None)?;
+        let (subj_expr, subj_ty) =
+            self.lower_bound_value(module, &match_stmt.subject, env, None, None)?;
         let subj_path = expr_path(&match_stmt.subject);
 
         if let Type::Enum(ref enum_name) = subj_ty

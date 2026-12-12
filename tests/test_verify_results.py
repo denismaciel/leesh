@@ -161,3 +161,23 @@ def test_python_test_still_observes_propagated_errors(project: Project, body: st
     result = project.run("verify", "check", "--python-tests", "--dafny", dafny, CORE)
     output = result.stdout + result.stderr
     assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize("argument", ["n * n + 1", "n"])
+def test_match_checks_helper_success(project: Project, argument: str) -> None:
+    status, output = verify(
+        project,
+        HELPER
+        + f"""def outer(n: int) -> int:
+    match positive({argument}):
+        case 1:
+            return 1
+        case other:
+            assert other > 1
+            return other
+""",
+    )
+    if argument == "n":
+        assert status == 1 and "assertion might not hold" in output, output
+    else:
+        assert status == 0 and "PASS" in output, output

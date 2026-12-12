@@ -1545,7 +1545,8 @@ impl Lowerer {
         inline_asserts: &[(usize, String)],
         _stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
-        let (subj_expr, subj_ty) = self.lower_expr(module, &match_stmt.subject, env, None)?;
+        let (subj_expr, subj_ty) =
+            self.lower_bound_value(module, &match_stmt.subject, env, None, None)?;
         let subj_path = expr_path(&match_stmt.subject);
         let match_end_line = self
             .loader
