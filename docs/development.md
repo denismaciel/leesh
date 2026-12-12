@@ -82,7 +82,7 @@ uv run leesh rules --format markdown > docs/rules.md
 Git and source-distribution installs download the matching release binary and verify its pinned SHA-256 against `native-artifacts.json`; installed packages run offline:
 
 ```bash
-uv add --dev 'leesh @ git+https://github.com/denismaciel/leesh.git@v0.23.0'
+uv add --dev 'leesh @ git+https://github.com/denismaciel/leesh.git@v0.31.0'
 ```
 
 ## Further reading

@@ -23,6 +23,9 @@ When proposing a Leesh rule, ask **what can we prove, measure, or simplify once 
 For example, parsing an input into a positive integer at the boundary lets downstream functions rely on that guarantee. A second check for a negative value is then redundant. Removing it leaves fewer paths for developers and verification tools to reason about.
 
 Leesh's [verified profile](docs/verified-profile.md) restricts Python so that more of a program's behavior can be analyzed. Our goal is to use that analysis to identify unnecessary branches, prove that removing them preserves behavior, and make the simpler code easier to verify in turn.
+[Branch complexity](docs/complexity.md) measures branching, proves some guards
+removable in a small subset and reports a pilot where typed variants left more
+branches than the original code.
 
 ## Install
 
@@ -49,7 +52,7 @@ With [pre-commit](https://pre-commit.com/):
 ```yaml
 repos:
   - repo: https://github.com/denismaciel/leesh
-    rev: v0.24.0
+    rev: v0.31.0
     hooks:
       - id: leesh
 ```
@@ -70,6 +73,8 @@ leesh baseline                # record current findings so only new ones fail
 leesh classify src            # show each file's layer and matching glob
 leesh explain LIT101          # print a rule's documentation
 leesh rules                   # list all rules
+leesh complexity src          # rank functions by syntactic branching (experimental)
+leesh complexity src/mod.py --prove  # prove which branches can be removed
 leesh verify inspect src      # check formal-verification readiness (experimental)
 leesh verify summary          # show verified callables, sidecars, and trusted axioms
 leesh verify lint             # meta-lint sidecars and specs for proof escapes/drift
@@ -167,6 +172,7 @@ See [Formal verification guide](docs/verify.md) for the Pythonic `# @` specifica
 - [Configuration reference](docs/configuration.md)
 - [Verified Python profile and leesh-core](docs/verified-profile.md)
 - [Formal verification guide (experimental)](docs/verify.md)
+- [Branch complexity and removable-branch proofs (experimental)](docs/complexity.md)
 - [Changelog](CHANGELOG.md)
 
 ## Development
