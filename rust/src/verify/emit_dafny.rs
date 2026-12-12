@@ -706,7 +706,10 @@ impl Emitter {
         }
         if p.datetime {
             sep(self);
-            if p.utc_day {
+            if p.tzinfo_presence {
+                // Arbitrary tokens distinguish inputs independently of timezone presence.
+                self.emit_line("  datatype DateTime = PyDatetime'(token': int, hasTzinfo': bool)");
+            } else if p.utc_day {
                 let units: i64 = if p.time_unit_us {
                     86_400_000_000
                 } else {

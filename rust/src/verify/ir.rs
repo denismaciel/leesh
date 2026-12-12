@@ -160,6 +160,7 @@ pub struct PreludeNeeds {
     pub bytes: bool,
     pub date: bool,
     pub datetime: bool,
+    pub tzinfo_presence: bool,
     pub time: bool,
     pub timedelta: bool,
     pub time_unit_us: bool,

@@ -3430,6 +3430,19 @@ def diff_module(
             resolved_dfy_gen = generated_files[0]
 
         dfy_raw = resolved_dfy_gen.read_text(encoding="utf-8")
+        # _py_to_dafny converts datetimes to numeric timestamps. The presence
+        # model intentionally has no timestamp or executable token encoding.
+        if "datatype DateTime = PyDatetime'" in dfy_raw:
+            return ModuleDiffReport(
+                module_path=str(mod_file),
+                dfy_gen_path=str(resolved_dfy_gen),
+                dafny_module_name="",
+                seed=seed,
+                samples_per_function=samples,
+                axiom_functions=(),
+                functions=(),
+                errors=("Differential execution cannot encode datetime tzinfo presence",),
+            )
         schema = parse_dafny_module(dfy_raw)
 
         # Step 2: Preprocess & translate `.dfy` -> Python via `dafny translate py`

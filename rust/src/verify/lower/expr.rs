@@ -334,6 +334,26 @@ impl Lowerer {
                 Type::Seq(key) if matches!(value, Expr::DedupeSeq(_)) => Some(key.as_ref()),
                 _ => None,
             };
+            if self.datetime_operation.is_none()
+                && (hash_key.is_some_and(|key| self.contains_type(key, |t| *t == Type::DateTime))
+                    || matches!(
+                        &value,
+                        Expr::DateTimeCombine { .. } | Expr::DateTimeTimestamp(_)
+                    )
+                    || matches!(expr, py::Expr::Call(c) if ty == Type::DateTime
+                        && matches!(c.func.as_ref(), py::Expr::Attribute(a)
+                            if matches!(a.attr.as_str(), "replace" | "astimezone"))))
+            {
+                self.datetime_operation = Some(
+                    self.loc_at(
+                        module,
+                        self.loader
+                            .get(module)
+                            .line_index
+                            .line_of(expr.range().start().to_usize()),
+                    ),
+                );
+            }
             if hash_key.is_some_and(|key| self.contains_dynamic_object(key)) {
                 return Err(self.err_node(module, expr.range(), "cannot hash an opaque value"));
             }
@@ -658,6 +678,7 @@ impl Lowerer {
                         ));
                     }
                     if l_ty == Type::DateTime && r_ty == Type::DateTime {
+                        self.datetime_operation = Some(self.loc_at(module, line));
                         return Ok((
                             Expr::TimeDeltaDays(Box::new(Expr::BinOp {
                                 op: BinOp::Sub,
@@ -1713,12 +1734,18 @@ impl Lowerer {
     // Structural equality would equate two representations without
     // accounting for Python's user-defined equality or numeric coercion.
     pub(super) fn contains_dynamic_object(&self, ty: &Type) -> bool {
+        self.contains_type(ty, |t| {
+            matches!(t, Type::Opaque(name) if name == "PyObject" || name == "Py'ReHit")
+                || matches!(t, Type::Callable { .. })
+        })
+    }
+
+    fn contains_type(&self, ty: &Type, matches_type: impl Fn(&Type) -> bool) -> bool {
         let mut pending = vec![ty];
         let mut visited = HashSet::new();
         while let Some(t) = pending.pop() {
             match t {
-                Type::Opaque(name) if name == "PyObject" || name == "Py'ReHit" => return true,
-                Type::Callable { .. } => return true,
+                _ if matches_type(t) => return true,
                 Type::Option(t) | Type::Seq(t) | Type::Set(t) => pending.push(t),
                 Type::Map(k, v) | Type::Result(k, v) => {
                     pending.push(k);
@@ -1799,6 +1826,29 @@ impl Lowerer {
             } else {
                 rhs_ast
             };
+            // Only observe the attribute's presence, never infer UTC or a
+            // non-None utcoffset. Keep ordinary record fields named tzinfo.
+            if self.python_mode
+                && matches!(op, py::CmpOp::Is | py::CmpOp::IsNot)
+                && let py::Expr::Attribute(attr) = other
+                && attr.attr.as_str() == "tzinfo"
+                && expr_path(&attr.value).is_some()
+                && let (target, Type::DateTime) = self.lower_expr(module, &attr.value, env, None)?
+            {
+                self.prelude.tzinfo_presence = true;
+                let present = Expr::FieldAccess {
+                    target: Box::new(target),
+                    field: "hasTzinfo'".into(),
+                };
+                return Ok(if op == py::CmpOp::Is {
+                    Expr::UnaryOp {
+                        op: UnaryOp::Not,
+                        expr: Box::new(present),
+                    }
+                } else {
+                    present
+                });
+            }
             let (value, ty) = self.lower_un_narrowed_if_option(module, other, env)?;
             if self.python_mode
                 && matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq)
@@ -1916,6 +1966,15 @@ impl Lowerer {
             (py::CmpOp::In | py::CmpOp::NotIn, Type::Map(key, _)) => key.as_ref(),
             _ => &rhs_ty,
         };
+        // Datetimes with different tzinfo presence can compare equal
+        // (e.g. a tzinfo whose utcoffset returns None), even inside records.
+        if self.python_mode
+            && self.datetime_operation.is_none()
+            && (self.contains_type(&lhs_ty, |t| *t == Type::DateTime)
+                || self.contains_type(rhs_compared, |t| *t == Type::DateTime))
+        {
+            self.datetime_operation = Some(self.loc_at(module, line));
+        }
         if self.python_mode
             && (self.contains_dynamic_object(&lhs_ty) || self.contains_dynamic_object(rhs_compared))
         {
@@ -2624,6 +2683,9 @@ impl Lowerer {
         }
         let (rhs, rhs_ty) = self.lower_expr(module, &b.right, env, None)?;
 
+        if self.python_mode && (lhs_ty == Type::DateTime || rhs_ty == Type::DateTime) {
+            self.datetime_operation = Some(self.loc_at(module, line));
+        }
         match (&lhs_ty, &rhs_ty, b.op) {
             (
                 Type::Int | Type::Bool,
@@ -2891,7 +2953,7 @@ impl Lowerer {
         expected_ty: Option<&Type>,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
-        if is_tzinfo_none_check(&if_exp.test) {
+        if !self.python_mode && is_tzinfo_none_check(&if_exp.test) {
             let (then_e, then_ty) = self.lower_expr(module, &if_exp.body, env, expected_ty)?;
             let (else_e, else_ty) = self.lower_expr(module, &if_exp.orelse, env, expected_ty)?;
             if then_e == else_e && then_ty == else_ty {

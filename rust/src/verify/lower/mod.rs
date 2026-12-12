@@ -287,6 +287,7 @@ struct Lowerer {
     functions: Vec<FunctionDecl>,
     auto_axioms: Vec<String>,
     prelude: PreludeNeeds,
+    datetime_operation: Option<SourceLoc>,
 }
 
 impl Lowerer {
@@ -338,6 +339,7 @@ impl Lowerer {
             functions: Vec::new(),
             auto_axioms: Vec::new(),
             prelude: PreludeNeeds::default(),
+            datetime_operation: None,
         }
     }
 
@@ -949,7 +951,23 @@ impl Lowerer {
         let unions = self.finalize_unions();
 
         // 3. Recompute exact prelude needs across finalized IR.
+        let tzinfo_presence = self.prelude.tzinfo_presence;
         self.recompute_prelude(&unions, &spec_decls);
+        if tzinfo_presence {
+            if let Some(loc) = self.datetime_operation {
+                return Err(VerifyError::new(format!(
+                    "{}:{}: tzinfo presence cannot be combined with datetime operations, comparisons or hashing",
+                    loc.path, loc.line
+                )));
+            }
+            if self.prelude.utc_day || self.prelude.date_of {
+                return Err(VerifyError::new(
+                    "tzinfo presence cannot be combined with datetime formatting or date conversion",
+                ));
+            }
+            self.prelude.tzinfo_presence = true;
+            self.prelude.datetime = true;
+        }
         // Boolean enums use typed matches. Never route a payload through
         // the string/int enum helpers (including try/except parsing).
         for e in &self.enums {
