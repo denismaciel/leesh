@@ -937,6 +937,7 @@ impl Lowerer {
                         let mut next_env = env.clone();
                         next_env.insert(target_py.to_string(), dafny_var.clone(), val_ty);
                         self.track_sequence(
+                            module,
                             env,
                             &mut next_env,
                             target_py,
@@ -1001,6 +1002,7 @@ impl Lowerer {
                                     && values.len() == elem_tys.len()
                                 {
                                     self.track_sequence(
+                                        module,
                                         env,
                                         &mut next_env,
                                         py_n,
@@ -1102,7 +1104,7 @@ impl Lowerer {
                 let dafny_var = self.fresh_local_name(env, &sanitize_ident(target_py));
                 let mut next_env = env.clone();
                 next_env.insert(target_py.to_string(), dafny_var.clone(), decl_ty);
-                self.track_sequence(env, &mut next_env, target_py, val_ast, &val_expr);
+                self.track_sequence(module, env, &mut next_env, target_py, val_ast, &val_expr);
                 let body =
                     self.lower_stmts(module, rest, &next_env, ret_ty, inline_asserts, stmt_line)?;
                 Ok(Expr::Let {

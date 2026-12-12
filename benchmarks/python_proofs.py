@@ -60,6 +60,7 @@ _BLOCKERS = (
     ("flattening comprehension", "comprehensions"),
     ("type mismatch", "type mismatch"),
     ("unsupported method call", "method calls"),
+    ("unsupported imported call", "imported calls"),
     ("unsupported stdlib call", "standard library calls"),
     ("unsupported stdlib type", "standard library types"),
     ("unsupported attribute access", "attribute access"),

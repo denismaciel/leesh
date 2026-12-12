@@ -98,12 +98,19 @@ impl Lowerer {
 
     pub(super) fn track_sequence(
         &self,
+        module: &str,
         env: &LocalEnv,
         next: &mut LocalEnv,
         name: &str,
         source: &py::Expr,
         value: &Expr,
     ) {
+        if self.python_mode
+            && matches!(next.vars.get(name), Some((_, Type::Seq(inner))) if **inner == Type::Real)
+            && self.decimal_items(module, env, source)
+        {
+            next.decimal_sequences.insert(name.to_owned());
+        }
         if self.python_mode
             && matches!(next.vars.get(name), Some((_, Type::Seq(_))))
             && let Some(kind) = self.sequence_class(env, source, value)

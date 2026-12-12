@@ -173,15 +173,11 @@ impl Lowerer {
                     .get(mod_alias.id.as_str())
                     .cloned()
             {
-                if real_mod == "math"
-                    && method == "ceil"
-                    && call.arguments.args.len() == 1
-                    && call.arguments.keywords.is_empty()
-                {
-                    let (arg_e, arg_ty) =
-                        self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Real))?;
-                    let arg_real = self.coerce_expr(arg_e, &arg_ty, &Type::Real, line)?;
-                    return Ok((Expr::MathCeil(Box::new(arg_real)), Type::Int));
+                if real_mod == "math" && matches!(method, "ceil" | "floor") {
+                    self.loader
+                        .get(module)
+                        .require_unique(mod_alias.id.as_str())?;
+                    return self.math_bound(module, call, env, line, method == "floor");
                 }
                 if real_mod == "dataclasses" && method == "replace" {
                     return self.lower_dataclasses_replace(module, call, env, line);
@@ -603,6 +599,26 @@ impl Lowerer {
                         time: Box::new(t_expr),
                     },
                     Type::DateTime,
+                ));
+            }
+
+            // The import succeeded, but this operation has no verified model.
+            // Avoid reporting the module alias as an unbound local.
+            if self.python_mode
+                && let py::Expr::Name(base) = attr.value.as_ref()
+                && !env.vars.contains_key(base.id.as_str())
+                && !env.local_fns.contains_key(base.id.as_str())
+                && let Some(path) = self.loader.get(module).module_imports.get(base.id.as_str())
+            {
+                let kind = if is_stdlib_module(path) {
+                    "stdlib"
+                } else {
+                    "imported"
+                };
+                return Err(self.err_node(
+                    module,
+                    call.range(),
+                    format!("unsupported {kind} call `{path}.{method}(...)`"),
                 ));
             }
 
@@ -2098,28 +2114,27 @@ impl Lowerer {
                 };
                 return self.lower_next_call(module, gen_expr, &call.arguments.args[1], env, line);
             }
+            "sum" if self.python_mode => {
+                self.check_builtin(module, callee_name, env, line)?;
+                return self.python_sum(module, call, env, line);
+            }
             "sum" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
                 return self.lower_sum_call(module, &call.arguments.args[0], env, line);
             }
-            "any"
-                if call.arguments.args.len() == 1
-                    && call.arguments.keywords.is_empty()
-                    && matches!(call.arguments.args[0], py::Expr::Generator(_)) =>
+            "any" | "all"
+                if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() =>
             {
-                let py::Expr::Generator(gen_expr) = &call.arguments.args[0] else {
-                    unreachable!()
-                };
-                return self.lower_any_all_call(module, gen_expr, true, env, line);
-            }
-            "all"
-                if call.arguments.args.len() == 1
-                    && call.arguments.keywords.is_empty()
-                    && matches!(call.arguments.args[0], py::Expr::Generator(_)) =>
-            {
-                let py::Expr::Generator(gen_expr) = &call.arguments.args[0] else {
-                    unreachable!()
-                };
-                return self.lower_any_all_call(module, gen_expr, false, env, line);
+                if self.python_mode {
+                    self.check_builtin(module, callee_name, env, line)?;
+                }
+                let any = callee_name == "any";
+                let arg = &call.arguments.args[0];
+                if let py::Expr::Generator(generator) = arg {
+                    return self.lower_any_all_call(module, generator, any, env, line);
+                }
+                if self.python_mode {
+                    return self.collection_truth(module, arg, any, env, line);
+                }
             }
             "ord"
                 if self.python_mode
@@ -2447,14 +2462,8 @@ impl Lowerer {
                 {
                     return self.lower_expr(module, &call.arguments.args[0], env, expected_ty);
                 }
-                if fqn == "math.ceil"
-                    && call.arguments.args.len() == 1
-                    && call.arguments.keywords.is_empty()
-                {
-                    let (arg_e, arg_ty) =
-                        self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Real))?;
-                    let arg_real = self.coerce_expr(arg_e, &arg_ty, &Type::Real, line)?;
-                    return Ok((Expr::MathCeil(Box::new(arg_real)), Type::Int));
+                if matches!(fqn.as_str(), "math.ceil" | "math.floor") {
+                    return self.math_bound(module, call, env, line, fqn == "math.floor");
                 }
                 if fqn == "dataclasses.replace" {
                     return self.lower_dataclasses_replace(module, call, env, line);

@@ -592,7 +592,10 @@ impl super::Lowerer {
         let symbol = self
             .loader
             .resolve_symbol_inner(&path, attr.attr.as_str(), true)?;
-        if path.starts_with("fini'") && !matches!(symbol, Some(ResolvedSymbol::Function { .. })) {
+        if path.starts_with("fini'")
+            && (attr.attr.as_str().starts_with("FiniFold")
+                || !matches!(symbol, Some(ResolvedSymbol::Function { .. })))
+        {
             let reason = self
                 .loader
                 .get(&path)

@@ -43,6 +43,7 @@ impl std::fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
+mod aggregates;
 mod calls;
 mod class;
 mod comprehensions;
@@ -147,6 +148,7 @@ struct VariantNarrowing {
 
 #[derive(Clone, Default)]
 struct LocalEnv {
+    decimal_sequences: HashSet<String>,
     returned_sequence: Option<sequence_class::SequenceClass>,
     sequences: HashMap<String, sequence_class::SequenceClass>,
     bound_arguments: Option<ruff_text_size::TextRange>,
@@ -162,12 +164,14 @@ struct LocalEnv {
 
 impl LocalEnv {
     fn insert(&mut self, py_name: String, dafny_name: String, ty: Type) {
+        self.decimal_sequences.remove(&py_name);
         self.sequences.remove(&py_name);
         self.clear_narrowing_for(&py_name);
         self.vars.insert(py_name, (dafny_name, ty));
     }
 
     fn insert_method_var(&mut self, py_name: String, dafny_name: String, ty: Type) {
+        self.decimal_sequences.remove(&py_name);
         self.sequences.remove(&py_name);
         self.clear_narrowing_for(&py_name);
         self.declared_in_method.insert(py_name.clone());
@@ -2488,6 +2492,9 @@ impl Lowerer {
                 env.insert(p.py_name.clone(), p.name.clone(), p.ty.clone());
             }
             env.sequence_parameters(&func);
+            if self.python_mode {
+                env.decimal_parameters(&func, self.loader.get(&meta.module));
+            }
             let inline_asserts: Vec<(usize, String)> = inline_specs
                 .iter()
                 .filter(|s| s.kind == InlineSpecKind::Assert)
