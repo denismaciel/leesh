@@ -4,6 +4,11 @@ use super::*;
 
 pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
 
+#[path = "bucket_record.rs"]
+mod bucket_record;
+#[path = "set_hint.rs"]
+mod set_hint;
+
 fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
     match ty {
         Type::Bool
@@ -18,6 +23,7 @@ fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
         | Type::NoneOnly => true,
         Type::Tuple(parts) => parts.iter().all(|t| bucket_key(lowerer, t)),
         Type::Option(inner) => bucket_key(lowerer, inner),
+        Type::Dataclass(name) => bucket_record::valid(lowerer, name).is_some(),
         Type::Enum(name) => {
             // Exclude custom equality, hash implementations, and enum aliases.
             let Some(meta) = lowerer.enum_meta.get(name) else {
@@ -59,6 +65,46 @@ fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
                 .members
                 .iter()
                 .all(|(_, value)| values.insert(value))
+        }
+        _ => false,
+    }
+}
+
+// set.update consumes its generator incrementally. A sequence projection
+// that cannot observe the destination or fail while hashing can be materialized
+// before the union. Ownership is checked over the entire enclosing block.
+fn set_projection(
+    lowerer: &Lowerer,
+    generator: &py::ExprGenerator,
+    env: &LocalEnv,
+    element: &Type,
+) -> bool {
+    let [comp] = generator.generators.as_slice() else {
+        return false;
+    };
+    let (py::Expr::Name(item), py::Expr::Name(source)) = (&comp.target, &comp.iter) else {
+        return false;
+    };
+    let Some((_, Type::Seq(input))) = env.vars.get(source.id.as_str()) else {
+        return false;
+    };
+    if comp.is_async
+        || !comp.ifs.is_empty()
+        || env.vars.contains_key(item.id.as_str())
+        || matches!(item.id.as_str(), "self" | "cls")
+        || !matches!(
+            element,
+            Type::Int | Type::Str | Type::Bool | Type::Bytes | Type::Dataclass(_)
+        )
+        || !bucket_key(lowerer, element)
+    {
+        return false;
+    }
+    match (generator.elt.as_ref(), input.as_ref()) {
+        (py::Expr::Name(n), ty) => n.id == item.id && ty == element,
+        (py::Expr::Attribute(a), Type::Dataclass(name)) => {
+            matches!(a.value.as_ref(), py::Expr::Name(n) if n.id == item.id)
+                && bucket_record::projection(lowerer, name, a.attr.as_str()).is_some()
         }
         _ => false,
     }
@@ -751,12 +797,15 @@ impl Lowerer {
                             )? {
                                 // lowered `x = d.setdefault(k, default)`
                             } else {
-                                let existing_ty = env.vars.get(target_py).map(|(_, t)| t.clone());
+                                let expected =
+                                    env.vars.get(target_py).map(|(_, t)| t.clone()).or_else(|| {
+                                        set_hint::infer(self, env, target_py, &assign.value, rest)
+                                    });
                                 let (val_expr, val_ty) = self.lower_bound_value(
                                     module,
                                     &assign.value,
                                     env,
-                                    existing_ty.as_ref(),
+                                    expected.as_ref(),
                                     None,
                                 )?;
                                 let sequence = if self.python_mode
@@ -768,7 +817,7 @@ impl Lowerer {
                                 };
                                 let dafny_var = sanitize_ident(target_py);
                                 if env.declared_in_method.contains(target_py) {
-                                    let target_ty = existing_ty.unwrap_or_else(|| val_ty.clone());
+                                    let target_ty = expected.unwrap_or_else(|| val_ty.clone());
                                     let val_expr =
                                         self.coerce_expr(val_expr, &val_ty, &target_ty, stmt_line)?;
                                     env.clear_narrowing_for(target_py);
@@ -1246,7 +1295,22 @@ impl Lowerer {
                     {
                         let mut acc = Expr::Var(dafny_set.clone());
                         for arg in &call.arguments.args {
-                            let (raw, raw_ty) = self.lower_expr(module, arg, env, None)?;
+                            let (raw, raw_ty) = if self.python_mode
+                                && let py::Expr::Generator(g) = arg
+                            {
+                                if call.arguments.args.len() != 1
+                                    || !set_projection(self, g, env, &elem_ty)
+                                {
+                                    return Err(self.err_at(
+                                        module,
+                                        stmt_line,
+                                        "set.update requires a single hashable sequence projection",
+                                    ));
+                                }
+                                self.generator_sequence(module, g, env, stmt_line)?
+                            } else {
+                                self.lower_expr(module, arg, env, None)?
+                            };
                             let (other_expr, other_ty) =
                                 self.coerce_tuple_to_seq_if_unifiable(raw, raw_ty, stmt_line)?;
                             let other_set = match other_ty {

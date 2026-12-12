@@ -154,3 +154,84 @@ for value in values:
         assert status == 0 and "PASS" in output, output
     else:
         assert status == 1 and "invariant" in output, output
+
+
+KEY = """\
+from dataclasses import dataclass, field
+
+@dataclass(frozen=True, slots=True)
+class Key:
+    digits: str
+    formatted: str
+"""
+
+
+def verify_record(project: Project, model: str, body: str) -> tuple[int, str]:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    source = (
+        "from example.domains.orders.model import Key\n"
+        "def group(first: Key) -> int:\n"
+        "    groups: dict[Key, list[int]] = {}\n"
+        "    groups.setdefault(first, []).append(1)\n"
+        + textwrap.indent(body + "\nreturn 0", "    ")
+    )
+    project.write({CORE: source, "src/example/domains/orders/model.py": model})
+    result = project.run("verify", "check", "--auto", "--forbid-all-axioms", "--dafny", dafny, CORE)
+    return result.returncode, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_frozen_key_uses_all_fields(project: Project, valid: bool) -> None:
+    status, output = verify_record(
+        project,
+        KEY,
+        f"""same = Key(first.digits, first.formatted)
+other = Key(first.digits, first.formatted + "x")
+assert len(other.formatted) == len(first.formatted) + 1
+assert other != first
+groups.setdefault(same, []).append(2)
+groups.setdefault(other, []).append(3)
+assert len(groups[first]) == {2 if valid else 1}
+assert len(groups[other]) == 1
+assert groups[first][1] == 2""",
+    )
+    if valid:
+        assert status == 0 and "PASS" in output, output
+    else:
+        assert status == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        KEY.replace("frozen=True", "frozen=False"),
+        KEY.replace("slots=True", "eq=False"),
+        KEY.replace("slots=True", "unsafe_hash=True"),
+        KEY.replace("slots=True", "**options"),
+        KEY.replace("formatted: str", "formatted: list[str]"),
+        KEY.replace("formatted: str", "formatted: str = field(compare=False)"),
+        KEY.replace("formatted: str", "formatted: str = field(hash=False)"),
+        KEY.replace("@dataclass", "@other\n@dataclass"),
+        KEY.replace("@dataclass", "dataclass = custom\n@dataclass"),
+        KEY.replace("class Key:", "class Key(Base):"),
+        KEY + "    def __hash__(self): return 1\n",
+        KEY + "    def __eq__(self, other): return True\n",
+        KEY + "    __hash__ = None\n",
+        KEY + "Key.__hash__ = None\n",
+        KEY + 'setattr(Key, "__eq__", custom)\n',
+        KEY + "class Derived(Key): pass\n",
+        KEY + "Alias = Key\nclass Derived(Alias): pass\n",
+    ],
+)
+def test_custom_or_unsafe_key_is_blocked(project: Project, model: str) -> None:
+    status, output = verify_record(project, model, "assert len(groups[first]) == 1")
+    assert status == 1 and "BLOCKED" in output, output
+
+
+def test_record_key_does_not_permit_bucket_aliases(project: Project) -> None:
+    status, output = verify_record(
+        project, KEY, "alias = groups[first]\ngroups.setdefault(first, []).append(2)"
+    )
+    assert status == 1 and "BLOCKED" in output, output
