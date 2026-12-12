@@ -9,6 +9,9 @@ extend_allowed_bases = ["html.parser.HTMLParser"]
 extends = "flat"
 layers = [
   { glob = "build_backend.py", layer = "boundary" },
+  { glob = "src/leesh/_native.py", layer = "boundary" },
+  { glob = "docs/examples/**/*.py", layer = "test" },
+  { glob = "src/leesh/verify_state.py", layer = "boundary" },
   { glob = "benchmarks/**/*.py", layer = "test" },
 ]
 
@@ -16,8 +19,3 @@ layers = [
 rules = ["LIT304"]
 paths = ["tests/test_launcher.py", "tests/test_packaging.py"]
 reason = "Packaging tests isolate exec replacement, host platform detection and release downloads without replacing the test process or using the network."
-
-[[ignore]]
-rules = ["LIT303"]
-paths = ["src/leesh/_native.py"]
-reason = "The native launcher executes the bundled Rust binary via subprocess.run."

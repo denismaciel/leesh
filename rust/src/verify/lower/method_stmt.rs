@@ -4,64 +4,180 @@ use super::*;
 
 pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
 
-/// Recognize a zero-based unit-stride loop in lowered range/while code.
-/// Dafny still checks both initialization and preservation of this invariant.
-fn counter_bounds(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
-    fn bare(stmt: &Stmt) -> &Stmt {
-        if let Stmt::Located(_, inner) = stmt {
-            inner
-        } else {
-            stmt
+fn bare(stmt: &Stmt) -> &Stmt {
+    if let Stmt::Located(_, inner) = stmt {
+        bare(inner)
+    } else {
+        stmt
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Up,
+    Down,
+    Append,
+}
+
+struct Update {
+    step: Step,
+    conditional: bool,
+}
+
+// A second write (even in a different branch) invalidates the candidate.
+// Keep the map ordered so proof output is deterministic.
+type Updates<'a> = std::collections::BTreeMap<&'a str, Option<Update>>;
+
+fn collect_updates<'a>(
+    body: &'a [Stmt],
+    conditional: bool,
+    updates: &mut Updates<'a>,
+) -> Option<()> {
+    for stmt in body {
+        match bare(stmt) {
+            Stmt::Assign { var, val } => {
+                let step = match val {
+                    Expr::BinOp { op, left, right } if matches!(&**left, Expr::Var(v) if v == var) => {
+                        match (op, &**right) {
+                            (BinOp::Add, Expr::IntLit(1)) => Some(Step::Up),
+                            (BinOp::Sub, Expr::IntLit(1)) => Some(Step::Down),
+                            (BinOp::Add, Expr::SeqLit(items)) if items.len() == 1 => {
+                                Some(Step::Append)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                updates
+                    .entry(var)
+                    .and_modify(|v| *v = None)
+                    .or_insert_with(|| step.map(|step| Update { step, conditional }));
+            }
+            Stmt::VarDecl { var, .. } => {
+                updates.insert(var, None);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_updates(then_body, true, updates)?;
+                collect_updates(else_body, true, updates)?;
+            }
+            Stmt::Assert(_) => {}
+            _ => return None,
         }
     }
+    Some(())
+}
 
-    let Expr::BinOp {
-        op: BinOp::Lt,
-        left,
-        right,
-    } = cond
-    else {
+// Only re-use initial values that are still in scope and unchanged.
+fn stable_bound(expr: &Expr, changed: &HashSet<&str>) -> bool {
+    match expr {
+        Expr::IntLit(_) => true,
+        Expr::Var(name) => !changed.contains(name.as_str()),
+        Expr::Len(seq) => matches!(&**seq, Expr::Var(name) if !changed.contains(name.as_str())),
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+        } => stable_bound(expr, changed),
+        Expr::BinOp {
+            op: BinOp::Add | BinOp::Sub,
+            left,
+            right,
+        } => stable_bound(left, changed) && stable_bound(right, changed),
+        _ => false,
+    }
+}
+
+/// Derive candidate bounds from lowered unit steps. Dafny still checks every
+/// invariant on entry and every back edge, including the empty-loop case.
+fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Vec<String>> {
+    let Expr::BinOp { op, left, right } = cond else {
         return None;
     };
-    let Expr::Var(index) = left.as_ref() else {
+    let Expr::Var(index) = &**left else {
         return None;
     };
-    let (bound, upper) = match right.as_ref() {
-        // Negative stops produce empty ranges, with the index still at zero.
-        Expr::Var(stop) => (stop, format!("(if {stop} < 0 then 0 else {stop})")),
-        Expr::Len(seq) if let Expr::Var(name) = seq.as_ref() => (name, format!("|{name}|")),
+    let mut updates = Updates::new();
+    collect_updates(body, false, &mut updates)?;
+    let counter = updates.get(index.as_str())?.as_ref()?;
+    let ascending = match (op, counter.step) {
+        (BinOp::Lt | BinOp::Le, Step::Up) => true,
+        (BinOp::Gt | BinOp::Ge, Step::Down) => false,
         _ => return None,
     };
-    if !matches!(bare(before.last()?), Stmt::VarDecl { var, val: Expr::IntLit(0), .. }
-        | Stmt::Assign { var, val: Expr::IntLit(0) } if var == index)
-    {
+    let mut changed: HashSet<_> = updates.keys().copied().collect();
+    if !stable_bound(right, &changed) {
         return None;
     }
-    let (step, prefix) = body.split_last()?;
-    let Stmt::Assign {
-        var,
-        val:
-            Expr::BinOp {
-                op: BinOp::Add,
-                left: lhs,
-                right: rhs,
-            },
-    } = bare(step)
-    else {
-        return None;
+    let mut initial = HashMap::new();
+    for stmt in before.iter().rev() {
+        match bare(stmt) {
+            Stmt::VarDecl { var, val, .. } | Stmt::Assign { var, val } => {
+                if var == index && !stable_bound(val, &changed) {
+                    return None;
+                }
+                initial.entry(var.as_str()).or_insert(val);
+                changed.insert(var);
+            }
+            Stmt::Assert(_) => {}
+            _ => break,
+        }
+    }
+    let start = *initial.get(index.as_str())?;
+    let first = format_expr_for_spec(start);
+    let bound = format_expr_for_spec(right);
+    let stop = match op {
+        BinOp::Le => format!("({bound} + 1)"),
+        BinOp::Ge => format!("({bound} - 1)"),
+        _ => bound,
     };
-    if var != index || lhs != left || **rhs != Expr::IntLit(1) || index == bound {
-        return None;
+    // Empty ranges keep the initial counter, even when it lies past the stop.
+    let bounds = if ascending {
+        let upper = if *start == Expr::IntLit(0) && matches!(&**right, Expr::Len(_)) {
+            stop
+        } else {
+            format!("(if {stop} < {first} then {first} else {stop})")
+        };
+        format!("{first} <= {index} <= {upper}")
+    } else {
+        let lower = if matches!(start, Expr::Len(_)) && stop == "0" {
+            stop
+        } else {
+            format!("(if {first} < {stop} then {first} else {stop})")
+        };
+        format!("{lower} <= {index} <= {first}")
+    };
+    let mut predicates = vec![bounds];
+    if counter.conditional {
+        return Some(predicates);
     }
-    // Decline complex control flow and writes to the index or bound.
-    prefix
-        .iter()
-        .all(|stmt| match bare(stmt) {
-            Stmt::VarDecl { var, .. } | Stmt::Assign { var, .. } => var != index && var != bound,
-            Stmt::Assert(_) => true,
-            _ => false,
-        })
-        .then(|| format!("0 <= {index} <= {upper}"))
+    let distance = if !ascending {
+        format!("{first} - {index}")
+    } else if *start == Expr::IntLit(0) {
+        index.clone()
+    } else {
+        format!("{index} - ({first})")
+    };
+    for (name, update) in updates {
+        if name == index {
+            continue;
+        }
+        let Some(update) = update else { continue };
+        let measure = match (update.step, initial.get(name)) {
+            (Step::Up, Some(Expr::IntLit(0))) => name.to_owned(),
+            (Step::Append, Some(Expr::SeqLit(items))) if items.is_empty() => format!("|{name}|"),
+            _ => continue,
+        };
+        predicates.push(if update.conditional {
+            format!("0 <= {measure} <= {distance}")
+        } else {
+            format!("{measure} == {distance}")
+        });
+    }
+    Some(predicates)
 }
 
 impl Lowerer {
@@ -615,6 +731,9 @@ impl Lowerer {
                             "line {stmt_line}: variable `{target_py}` used in augmented assignment before declaration"
                         )));
                     };
+                    if self.python_mode && matches!(target_ty, Type::Seq(_)) {
+                        mutations::augmented(self, module, stmt.range())?;
+                    }
                     let op = match aug.op {
                         py::Operator::Add => BinOp::Add,
                         py::Operator::Sub => BinOp::Sub,
@@ -667,7 +786,7 @@ impl Lowerer {
                         // Skip docstring
                     } else if let py::Expr::Call(call) = e.value.as_ref()
                         && let py::Expr::Attribute(attr) = call.func.as_ref()
-                        && attr.attr.as_str() == "append"
+                        && matches!(attr.attr.as_str(), "append" | "extend")
                         && call.arguments.args.len() == 1
                         && call.arguments.keywords.is_empty()
                         && let py::Expr::Name(list_name) = attr.value.as_ref()
@@ -679,16 +798,13 @@ impl Lowerer {
                                 "line {stmt_line}: `.append(...)` target `{list_py}` must be a local sequence"
                             )));
                         };
-                        let (item_expr, item_ty) =
-                            self.lower_expr(module, &call.arguments.args[0], env, Some(&elem_ty))?;
-                        let item_expr =
-                            self.coerce_expr(item_expr, &item_ty, &elem_ty, stmt_line)?;
+                        let items = self.list_items(module, call, env, &elem_ty, stmt_line)?;
                         out.push(Stmt::Assign {
                             var: dafny_list.clone(),
                             val: Expr::BinOp {
                                 op: BinOp::Add,
                                 left: Box::new(Expr::Var(dafny_list)),
-                                right: Box::new(Expr::SeqLit(vec![item_expr])),
+                                right: Box::new(items),
                             },
                         });
                     } else if let py::Expr::Call(call) = e.value.as_ref()
@@ -961,6 +1077,26 @@ impl Lowerer {
                 }
             }
 
+            if let Some((
+                Stmt::While {
+                    cond,
+                    body,
+                    invariants,
+                    invariant_locs,
+                    ..
+                },
+                before,
+            )) = out.split_last_mut()
+                && matches!(stmt, py::Stmt::For(_) | py::Stmt::While(_))
+                && let Some(inferred) = inferred_invariants(before, cond, body)
+            {
+                for candidate in inferred {
+                    if !invariants.iter().any(|inv| inv.trim() == candidate) {
+                        invariants.push(candidate);
+                        invariant_locs.push(Some(stmt_loc.clone()));
+                    }
+                }
+            }
             wrap_stmts_located(&mut out, start_len, &stmt_loc);
 
             prev_line = stmt_end_line;
@@ -1861,14 +1997,50 @@ impl Lowerer {
             return Ok(());
         }
 
-        // Special case 2: `for v in range(stop):` / `for v in range(start, stop):`
+        // Special case 2: range(stop), range(start, stop), range(start, stop, -1)
         if let py::Expr::Call(range_call) = for_stmt.iter.as_ref()
             && let py::Expr::Name(fn_n) = range_call.func.as_ref()
             && fn_n.id.as_str() == "range"
             && !env.vars.contains_key("range")
             && range_call.arguments.keywords.is_empty()
-            && (range_call.arguments.args.len() == 1 || range_call.arguments.args.len() == 2)
+            && (matches!(range_call.arguments.args.len(), 1 | 2)
+                || matches!(range_call.arguments.args.as_slice(), [_, _, py::Expr::UnaryOp(step)]
+                    if step.op == py::UnaryOp::USub
+                    && matches!(step.operand.as_ref(), py::Expr::NumberLiteral(n)
+                        if matches!(&n.value, py::Number::Int(v) if *v == 1))))
         {
+            let descending = range_call.arguments.args.len() == 3;
+            let pm = self.loader.get(module);
+            if pm.imports.contains_key("range")
+                || pm.module_imports.contains_key("range")
+                || pm.classes.contains_key("range")
+                || pm.functions.contains_key("range")
+                || pm.constants.contains_key("range")
+                || pm.type_aliases.contains_key("range")
+            {
+                return Err(self.err_at(module, stmt_line, "cannot lower shadowed range"));
+            }
+            // The reverse iterator must be distinct from both the target and
+            // the captured stop, even if Python reassigns the target in the body.
+            let mut reserved = env.clone();
+            if descending {
+                let py::Expr::Name(n) = for_stmt.target.as_ref() else {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "descending range requires a simple target",
+                    ));
+                };
+                let name = sanitize_ident(n.id.as_str());
+                if env.has_dafny_name(&name) {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "descending range requires a fresh target",
+                    ));
+                }
+                reserved.declared_in_method.insert(name);
+            }
             let (start_expr, stop_expr) = if range_call.arguments.args.len() == 1 {
                 let (e, ty) =
                     self.lower_expr(module, &range_call.arguments.args[0], env, Some(&Type::Int))?;
@@ -1884,10 +2056,10 @@ impl Lowerer {
                 (start, stop)
             };
 
-            let stop_bound = if is_cheap_scrutinee(&stop_expr) {
+            let stop_bound = if !descending && is_cheap_scrutinee(&stop_expr) {
                 stop_expr
             } else {
-                let tmp = self.fresh_local_name(env, "range_stop");
+                let tmp = self.fresh_local_name(&reserved, "range_stop");
                 out.push(Stmt::VarDecl {
                     var: tmp.clone(),
                     ty: None,
@@ -1897,6 +2069,7 @@ impl Lowerer {
             };
 
             let idx_var = match for_stmt.target.as_ref() {
+                _ if descending => self.fresh_index_name(&reserved),
                 py::Expr::Name(n) if n.id.as_str() != "_" => {
                     let dn = sanitize_ident(n.id.as_str());
                     if env.has_dafny_name(&dn) {
@@ -1952,7 +2125,7 @@ impl Lowerer {
             body.push(Stmt::Assign {
                 var: idx_var.clone(),
                 val: Expr::BinOp {
-                    op: BinOp::Add,
+                    op: if descending { BinOp::Sub } else { BinOp::Add },
                     left: Box::new(Expr::Var(idx_var.clone())),
                     right: Box::new(Expr::IntLit(1)),
                 },
@@ -1962,21 +2135,19 @@ impl Lowerer {
             let mut decreases = user_decreases;
             let mut decreases_locs = user_dec_locs;
             if decreases.is_empty() {
-                decreases.push(format!("{stop_str} - {idx_var}"));
+                decreases.push(if descending {
+                    format!("{idx_var} - {stop_str}")
+                } else {
+                    format!("{stop_str} - {idx_var}")
+                });
                 decreases_locs.push(Some(self.loc_at(module, stmt_line)));
             }
 
             let cond = Expr::BinOp {
-                op: BinOp::Lt,
+                op: if descending { BinOp::Gt } else { BinOp::Lt },
                 left: Box::new(Expr::Var(idx_var)),
                 right: Box::new(stop_bound),
             };
-            if let Some(bounds) = counter_bounds(out, &cond, &body)
-                && !user_invariants.iter().any(|inv| inv.trim() == bounds)
-            {
-                user_invariants.push(bounds);
-                user_inv_locs.push(Some(self.loc_at(module, stmt_line)));
-            }
             out.push(Stmt::While {
                 cond,
                 invariants: user_invariants,
@@ -2717,12 +2888,6 @@ impl Lowerer {
             stmt_end_line,
             true,
         )?;
-        if let Some(bounds) = counter_bounds(out, &cond, &body)
-            && !invariants.iter().any(|inv| inv.trim() == bounds)
-        {
-            invariants.push(bounds);
-            invariant_locs.push(Some(self.loc_at(module, stmt_line)));
-        }
         out.push(Stmt::While {
             cond,
             invariants,

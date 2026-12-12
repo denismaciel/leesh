@@ -385,6 +385,9 @@ impl Emitter {
 
     fn has_prelude(&self, p: &PreludeNeeds) -> bool {
         p.unit
+            || p.slice_seq
+            || p.sort_ints
+            || p.ascii
             || p.option
             || p.result
             || p.uuid
@@ -446,6 +449,35 @@ impl Emitter {
             || p.dedupe_seq
             || p.str_lt
             || p.uuid_lt
+    }
+
+    // Python verification has no trusted prelude functions. Keep the legacy
+    // declaration signatures for hand-written proof sidecars in contract mode.
+    fn emit_python_models(&mut self, p: &PreludeNeeds) {
+        for (used, source) in [
+            (p.slice_seq, include_str!("slice.dfy")),
+            (p.sort_ints, include_str!("sort_ints.dfy")),
+            (p.split_all, include_str!("strings/split.dfy")),
+            (p.split_words, include_str!("strings/words.dfy")),
+            (p.ascii, include_str!("strings/ascii.dfy")),
+            (
+                p.strip || p.collapse_whitespace,
+                include_str!("strings/space.dfy"),
+            ),
+            (p.strip, include_str!("strings/strip.dfy")),
+            (p.lstrip, include_str!("strings/lstrip.dfy")),
+            (p.rstrip, include_str!("strings/rstrip.dfy")),
+            (p.replace_str, include_str!("strings/replace.dfy")),
+            (p.collapse_whitespace, include_str!("strings/collapse.dfy")),
+            (p.int_to_str, include_str!("strings/int.dfy")),
+        ] {
+            if used {
+                for line in source.lines() {
+                    self.emit_line(format!("  {line}"));
+                }
+                self.emit_blank();
+            }
+        }
     }
 
     fn emit_prelude(&mut self, p: &PreludeNeeds, spec_decls: &[String]) {
@@ -570,7 +602,10 @@ impl Emitter {
             sep(self);
             self.emit_line("  const UUID_NAMESPACE_X500: UUID");
         }
-        if p.int_to_str {
+        if p.python_proof {
+            self.emit_python_models(p);
+        }
+        if p.int_to_str && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} IntToString(n: int): string");
         }
@@ -602,7 +637,7 @@ impl Emitter {
             );
             self.emit_line("  }");
         }
-        if p.replace_str {
+        if p.replace_str && !p.python_proof {
             sep(self);
             self.emit_line(
                 "  function {:axiom} ReplaceStr(s: string, old_s: string, new_s: string): string",
@@ -612,7 +647,7 @@ impl Emitter {
                 "    ensures s == \"\" && old_s != \"\" ==> ReplaceStr(s, old_s, new_s) == \"\"",
             );
         }
-        if p.strip {
+        if p.strip && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} Strip(s: string): string");
             self.emit_line("    ensures |Strip(s)| <= |s|");
@@ -621,7 +656,7 @@ impl Emitter {
             self.emit_line("  lemma {:axiom} StripIdempotent(s: string)");
             self.emit_line("    ensures Strip(Strip(s)) == Strip(s)");
         }
-        if p.rstrip {
+        if p.rstrip && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} Rstrip(s: string, chars: string): string");
             self.emit_line("    ensures |Rstrip(s, chars)| <= |s|");
@@ -630,7 +665,7 @@ impl Emitter {
             self.emit_line("  lemma {:axiom} RstripIdempotent(s: string, chars: string)");
             self.emit_line("    ensures Rstrip(Rstrip(s, chars), chars) == Rstrip(s, chars)");
         }
-        if p.lstrip {
+        if p.lstrip && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} Lstrip(s: string, chars: string): string");
             self.emit_line("    ensures |Lstrip(s, chars)| <= |s|");
@@ -785,7 +820,7 @@ impl Emitter {
             self.emit_line("    |s| > 0 && forall i :: 0 <= i < |s| ==> IsAlnumChar(s[i])");
             self.emit_line("  }");
         }
-        if p.collapse_whitespace {
+        if p.collapse_whitespace && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} CollapseWhitespace(s: string): string");
             self.emit_line("    ensures s == \"\" ==> CollapseWhitespace(s) == \"\"");

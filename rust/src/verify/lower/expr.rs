@@ -90,7 +90,92 @@ impl Lowerer {
         }
     }
 
+    /// Dispatch on the runtime tag without re-evaluating the subject. For
+    /// len(), require proof that the non-sized branches are unreachable.
+    pub(super) fn container_union_cases(
+        &self,
+        expr: &Expr,
+        ty: &Type,
+        length_at: Option<SourceLoc>,
+    ) -> Option<Expr> {
+        let inner = match ty {
+            Type::Option(inner) => inner.as_ref(),
+            other => other,
+        };
+        let Type::Union(name) = inner else {
+            return None;
+        };
+        let spec = &self.unions[*self.union_indices.get(name)?];
+        if !spec.concrete_containers {
+            return None;
+        }
+        let var = "tagged_input".to_owned();
+        let value = Expr::Var(var.clone());
+        let target = if ty != inner {
+            Expr::OptionValue(Box::new(value.clone()))
+        } else {
+            value.clone()
+        };
+        let fallback = if let Some(loc) = length_at.as_ref() {
+            Expr::Assert {
+                expr: "false".into(),
+                loc: Some(loc.clone()),
+                body: Box::new(Expr::IntLit(0)),
+            }
+        } else {
+            Expr::BoolLit(false)
+        };
+        let mut result = fallback.clone();
+        for member in spec.member_types.iter().rev() {
+            if length_at.is_some()
+                && !matches!(
+                    member,
+                    Type::Seq(_) | Type::Map(_, _) | Type::Str | Type::Bytes
+                )
+            {
+                continue;
+            }
+            let ctor = member.union_member_name();
+            let payload = Expr::UnionUnwrap {
+                target: Box::new(target.clone()),
+                union_name: name.clone(),
+                ctor_name: ctor.clone(),
+                field_name: String::new(),
+                is_merged: false,
+            };
+            let branch = if length_at.is_some() {
+                Expr::Len(Box::new(payload))
+            } else {
+                self.truthy_to_bool(payload, member)
+            };
+            result = Expr::If {
+                cond: Box::new(Expr::UnionVariantTest {
+                    target: Box::new(target.clone()),
+                    union_name: name.clone(),
+                    ctor_name: ctor,
+                }),
+                then_br: Box::new(branch),
+                else_br: Box::new(result),
+            };
+        }
+        if ty != inner {
+            result = Expr::If {
+                cond: Box::new(Expr::OptionIsSome(Box::new(value))),
+                then_br: Box::new(result),
+                else_br: Box::new(fallback),
+            };
+        }
+        Some(Expr::Let {
+            var,
+            val: Box::new(expr.clone()),
+            body: Box::new(result),
+        })
+    }
+
     pub(super) fn truthy_to_bool(&self, expr: Expr, ty: &Type) -> Expr {
+        if let Some(check) = self.container_union_cases(&expr, ty, None) {
+            return check;
+        }
         match ty {
             Type::Bool => expr,
             Type::NoneOnly => Expr::BoolLit(false),
@@ -468,6 +553,15 @@ impl Lowerer {
                     ));
                 }
 
+                if self.python_mode
+                    && let Some(ResolvedSymbol::Constant {
+                        module: def_mod,
+                        stmt_idx,
+                    }) = self.workspace_member(module, attr, env)?
+                {
+                    return self.qualified_constant(&def_mod, stmt_idx);
+                }
+
                 // 1a. Check `date.max` and `uuid.NAMESPACE_*`
                 if field_py == "max"
                     && let py::Expr::Name(base) = attr.value.as_ref()
@@ -737,6 +831,20 @@ impl Lowerer {
                             )),
                             (None, None) => Ok((target_expr, Type::Str)),
                         },
+                        Type::Seq(_) if self.python_mode => {
+                            if start.is_none() && end.is_none() {
+                                return Ok((target_expr, target_ty));
+                            }
+                            let stop =
+                                end.unwrap_or_else(|| Expr::Len(Box::new(target_expr.clone())));
+                            Ok((
+                                Expr::Call {
+                                    callee: "PySlice".into(),
+                                    args: vec![target_expr, start.unwrap_or(Expr::IntLit(0)), stop],
+                                },
+                                target_ty,
+                            ))
+                        }
                         Type::Seq(_) => Ok((
                             Expr::Slice {
                                 target: Box::new(target_expr),
@@ -785,6 +893,20 @@ impl Lowerer {
                 match target_ty {
                     Type::Seq(inner) => {
                         let resolved_idx = match &idx_expr {
+                            Expr::IntLit(k) if self.python_mode && *k >= 0 => idx_expr,
+                            _ if self.python_mode => Expr::If {
+                                cond: Box::new(Expr::BinOp {
+                                    op: BinOp::Lt,
+                                    left: Box::new(idx_expr.clone()),
+                                    right: Box::new(Expr::IntLit(0)),
+                                }),
+                                then_br: Box::new(Expr::BinOp {
+                                    op: BinOp::Add,
+                                    left: Box::new(Expr::Len(Box::new(target_expr.clone()))),
+                                    right: Box::new(idx_expr.clone()),
+                                }),
+                                else_br: Box::new(idx_expr),
+                            },
                             Expr::UnaryOp {
                                 op: UnaryOp::Neg,
                                 expr: neg_inner,
@@ -1452,6 +1574,29 @@ impl Lowerer {
         Ok((acc, Type::Bool))
     }
 
+    fn has_mixed_json_numbers(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Option(inner) | Type::Seq(inner) | Type::Set(inner) => {
+                self.has_mixed_json_numbers(inner)
+            }
+            Type::Map(_, value) => self.has_mixed_json_numbers(value),
+            Type::Union(name) => {
+                let Some(&idx) = self.union_indices.get(name) else {
+                    return false;
+                };
+                let spec = &self.unions[idx];
+                spec.concrete_containers
+                    && spec
+                        .member_types
+                        .iter()
+                        .filter(|m| matches!(m, Type::Bool | Type::Int | Type::Real))
+                        .count()
+                        > 1
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn lower_compare_pair(
         &mut self,
         module: &str,
@@ -1532,6 +1677,20 @@ impl Lowerer {
 
         let (lhs_expr, lhs_ty) = self.lower_expr(module, lhs_ast, env, None)?;
         let (rhs_expr, rhs_ty) = self.lower_expr(module, rhs_ast, env, None)?;
+
+        // A structural comparison of tags cannot implement Python's
+        // True == 1 == 1.0, including inside nested JSON lists and dicts.
+        if self.python_mode
+            && matches!(
+                op,
+                py::CmpOp::Eq | py::CmpOp::NotEq | py::CmpOp::Is | py::CmpOp::IsNot
+            )
+            && (self.has_mixed_json_numbers(&lhs_ty) || self.has_mixed_json_numbers(&rhs_ty))
+        {
+            return Err(VerifyError::new(format!(
+                "line {line}: equality across tagged numeric variants is unsupported"
+            )));
+        }
 
         match op {
             py::CmpOp::Eq | py::CmpOp::NotEq | py::CmpOp::Is | py::CmpOp::IsNot => {
@@ -1672,6 +1831,22 @@ impl Lowerer {
                     });
                 }
                 let (l, r) = match (&lhs_ty, &rhs_ty) {
+                    (Type::Union(_), Type::Dataclass(_))
+                        if matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq) =>
+                    {
+                        (
+                            lhs_expr,
+                            self.coerce_expr(rhs_expr, &rhs_ty, &lhs_ty, line)?,
+                        )
+                    }
+                    (Type::Dataclass(_), Type::Union(_))
+                        if matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq) =>
+                    {
+                        (
+                            self.coerce_expr(lhs_expr, &lhs_ty, &rhs_ty, line)?,
+                            rhs_expr,
+                        )
+                    }
                     (Type::Option(inner), r_ty) if inner.as_ref() == r_ty => {
                         let r_lifted = self.coerce_expr(rhs_expr, r_ty, &lhs_ty, line)?;
                         (lhs_expr, r_lifted)
@@ -2137,6 +2312,22 @@ impl Lowerer {
                 Expr::PowInt {
                     base: Box::new(lhs),
                     exp: Box::new(rhs),
+                },
+                Type::Int,
+            )),
+            // Python remainder has the divisor's sign, unlike Dafny's %.
+            (Type::Int, Type::Int, py::Operator::Mod) => Ok((
+                Expr::BinOp {
+                    op: BinOp::Sub,
+                    left: Box::new(lhs.clone()),
+                    right: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        left: Box::new(Expr::FloorDiv {
+                            left: Box::new(lhs),
+                            right: Box::new(rhs.clone()),
+                        }),
+                        right: Box::new(rhs),
+                    }),
                 },
                 Type::Int,
             )),

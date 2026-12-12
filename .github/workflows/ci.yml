@@ -39,6 +39,11 @@ jobs:
           name: ci-native
           path: rust/target/release
       - run: chmod +x rust/target/release/leesh-rust
+      - name: Enable the pinned solver for Python verification tests
+        if: matrix.python == '3.14'
+        run: |
+          rust/target/release/leesh-rust verify setup
+          echo "LEESH_DAFNY=$HOME/.cache/leesh/dafny/4.11.0/dafny/dafny" >> "$GITHUB_ENV"
       - run: make test
 
   check:

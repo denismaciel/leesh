@@ -1,5 +1,6 @@
 //! Formal verification subsystem: Python `#@` specs -> IR -> Dafny 4.11 -> `dafny verify`.
 
+mod audit;
 pub mod counterexample;
 pub mod emit_dafny;
 pub mod ir;
@@ -870,12 +871,7 @@ fn lower_selected_unit(
     let label = if mode == lower::Selection::Contracts {
         rel_module_no_ext
     } else {
-        if let Some(line) = emitted.code.lines().find(|line| line.contains("{:axiom}")) {
-            return Err(VerifyError::new(format!(
-                "trusted axiom in Python proof: {}",
-                line.trim()
-            )));
-        }
+        audit::validate(&report, &emitted.code)?;
         format!("{rel_module_no_ext}::{}", names[0])
     };
     let unit = runner::write_generated_dfy_with_cache_key(
@@ -1359,15 +1355,20 @@ pub(crate) fn check_dead_branches_for_report(
 /// Generate `.dfy.gen` files and formally verify each target with `dafny verify` in parallel.
 /// Returns exit code: `0` if all verified, `1` if verification failed, `Err` (-> exit 2) on tool/parse error.
 pub fn run_check(opts: &VerifyOptions) -> Result<u8, String> {
-    run_selected_check(opts, lower::Selection::Contracts, &[])
+    run_selected_check(opts, lower::Selection::Contracts, &[], None)
 }
 
 pub fn run_selected_check(
     opts: &VerifyOptions,
     mode: lower::Selection,
     names: &[String],
+    report_path: Option<&Path>,
 ) -> Result<u8, String> {
     use lower::Selection;
+    if mode == Selection::Contracts && report_path.is_some() {
+        return Err("--report requires --auto or --python-tests".into());
+    }
+    let mut audit = Vec::new();
     let resolved_root =
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
@@ -1454,6 +1455,9 @@ pub fn run_selected_check(
     };
 
     let pool = rayon::ThreadPoolBuilder::new()
+        // Deeply nested Python and transitive type resolution can exceed
+        // Rayon's default worker stack, especially in debug builds.
+        .stack_size(32 * 1024 * 1024)
         .num_threads(jobs)
         .build()
         .map_err(|e| format!("failed to build thread pool: {e}"))?;
@@ -1481,6 +1485,9 @@ pub fn run_selected_check(
                     names,
                 )?;
                 let outcome = runner::verify_unit_with_run_options(&dafny_bin, unit, run_opts)?;
+                if outcome.passed && mode != Selection::Contracts {
+                    audit::check_domain(&dafny_bin, &report, &names[0], timeout_seconds)?;
+                }
                 let verified_without_errors = outcome.passed
                     || outcome
                         .output
@@ -1508,6 +1515,13 @@ pub fn run_selected_check(
         Vec::with_capacity(results.len());
 
     for ((path, names), res) in targets.iter().zip(results) {
+        let target = || {
+            format!(
+                "{}::{}",
+                path.strip_prefix(&resolved_root).unwrap_or(path).display(),
+                names[0]
+            )
+        };
         let CheckUnitResult {
             outcome,
             report,
@@ -1516,7 +1530,10 @@ pub fn run_selected_check(
             Ok(unit) => unit,
             Err(e) if mode != Selection::Contracts => {
                 all_passed = false;
-                eprintln!("BLOCKED {}::{} {}", path.display(), names[0], e.message);
+                eprintln!("BLOCKED {} {}", target(), e.message);
+                if report_path.is_some() {
+                    audit.push(audit::blocked(target(), &e.message));
+                }
                 continue;
             }
             Err(e) => return Err(e.message),
@@ -1533,6 +1550,9 @@ pub fn run_selected_check(
         {
             all_passed = false;
             eprintln!("BLOCKED {rel_mod}\n{}", outcome.output.trim_end());
+            if report_path.is_some() {
+                audit.push(audit::blocked(target(), &outcome.output));
+            }
             continue;
         }
         total_verified_obligations += v_cnt;
@@ -1545,10 +1565,22 @@ pub fn run_selected_check(
         if empty_test && outcome.passed {
             eprintln!("FAIL {rel_mod}: no verified proof obligations for Python tests");
         }
-        if mode == Selection::Automatic && outcome.passed && v_cnt == 0 && !all_axiom_violation {
+        let passed = outcome.passed && !empty_test && !auto_axiom_violation && !all_axiom_violation;
+        let empty = mode == Selection::Automatic && passed && v_cnt == 0;
+        if report_path.is_some() {
+            let status = if empty {
+                "empty"
+            } else if passed {
+                "passed"
+            } else {
+                "failed"
+            };
+            audit.push(audit::checked(target(), status, v_cnt, &report, &outcome));
+        }
+        if empty {
             without_obligations += 1;
             println!("NO OBLIGATIONS {rel_mod}");
-        } else if outcome.passed && !empty_test && !auto_axiom_violation && !all_axiom_violation {
+        } else if passed {
             passed_modules += 1;
             let suffix = if outcome.summary.is_empty() {
                 String::new()
@@ -1624,6 +1656,9 @@ pub fn run_selected_check(
         .map(|(r, m)| (r, m.clone()))
         .collect();
     if mode != Selection::Contracts {
+        if let Some(path) = report_path {
+            audit::write(path, mode, audit)?;
+        }
         let checked = collected_reports.len();
         println!(
             "Python verification: {passed_modules} passed, {} failed, {} blocked, {without_obligations} without obligations ({} targets, {total_verified_obligations} Dafny obligations verified, {total_errors} errors)",

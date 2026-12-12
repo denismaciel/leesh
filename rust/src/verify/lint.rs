@@ -220,7 +220,7 @@ fn check_ver001(canon_root: &Path, sidecar_path: &Path, findings: &mut Vec<Verif
 /// Strip `//` line comments, nested `/* ... */` block comments, `"..."` strings,
 /// `@"..."` verbatim strings, and char literals (`'a'`, `'\''`, `'"'`) from Dafny text,
 /// preserving exact 1-based line alignment (one output string per input line).
-fn strip_dafny_comments_and_strings(lines: &[&str]) -> Vec<String> {
+pub(super) fn strip_dafny_comments_and_strings(lines: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut block_depth: usize = 0;
     let mut in_verbatim_string = false;

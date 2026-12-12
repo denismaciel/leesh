@@ -754,6 +754,19 @@ impl Lowerer {
         }
     }
 
+    /// The empty indexing expression is polymorphic and carries its own
+    /// impossible bounds check. It cannot provide an assumed return value.
+    fn impossible_branch(&self, module: &str, line: usize) -> Expr {
+        Expr::Assert {
+            expr: "false".into(),
+            body: Box::new(Expr::Index {
+                target: Box::new(Expr::SeqLit(Vec::new())),
+                index: Box::new(Expr::IntLit(0)),
+            }),
+            loc: Some(self.loc_at(module, line)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_stmt_core(
         &mut self,
@@ -769,17 +782,7 @@ impl Lowerer {
             || matches!(stmt, py::Stmt::Assert(a)
                 if matches!(a.test.as_ref(), py::Expr::BooleanLiteral(b) if !b.value))
         {
-            // The false obligation must be discharged before this expression
-            // can be evaluated. Empty indexing gives a polymorphic bottom
-            // with its own impossible bounds check, never an assumed value.
-            return Ok(Expr::Assert {
-                expr: "false".into(),
-                body: Box::new(Expr::Index {
-                    target: Box::new(Expr::SeqLit(Vec::new())),
-                    index: Box::new(Expr::IntLit(0)),
-                }),
-                loc: Some(self.loc_at(module, stmt_line)),
-            });
+            return Ok(self.impossible_branch(module, stmt_line));
         }
         match stmt {
             py::Stmt::Assert(a) => {
@@ -1062,16 +1065,14 @@ impl Lowerer {
                 };
                 // Straight-line local list `.append(item)` in pure functions -> immutable `var xs := xs + [item];`
                 if let py::Expr::Attribute(attr) = call.func.as_ref()
-                    && attr.attr.as_str() == "append"
+                    && matches!(attr.attr.as_str(), "append" | "extend")
                     && call.arguments.args.len() == 1
                     && call.arguments.keywords.is_empty()
                     && let py::Expr::Name(list_name) = attr.value.as_ref()
                     && let Some((dafny_list, Type::Seq(elem_ty))) =
                         env.vars.get(list_name.id.as_str()).cloned()
                 {
-                    let (item_expr, item_ty) =
-                        self.lower_expr(module, &call.arguments.args[0], env, Some(&elem_ty))?;
-                    let item_expr = self.coerce_expr(item_expr, &item_ty, &elem_ty, stmt_line)?;
+                    let items = self.list_items(module, call, env, &elem_ty, stmt_line)?;
                     let new_var = self.fresh_local_name(env, &dafny_list);
                     let mut next_env = env.clone();
                     next_env.insert(
@@ -1092,7 +1093,7 @@ impl Lowerer {
                         val: Box::new(Expr::BinOp {
                             op: BinOp::Add,
                             left: Box::new(Expr::Var(dafny_list)),
-                            right: Box::new(Expr::SeqLit(vec![item_expr])),
+                            right: Box::new(items),
                         }),
                         body: Box::new(body),
                     });
@@ -1210,16 +1211,14 @@ impl Lowerer {
             && let py::Stmt::Expr(py::StmtExpr { value, .. }) = &if_stmt.body[0]
             && let py::Expr::Call(call) = value.as_ref()
             && let py::Expr::Attribute(attr) = call.func.as_ref()
-            && attr.attr.as_str() == "append"
+            && matches!(attr.attr.as_str(), "append" | "extend")
             && call.arguments.args.len() == 1
             && call.arguments.keywords.is_empty()
             && let py::Expr::Name(list_name) = attr.value.as_ref()
             && let Some((dafny_list, Type::Seq(elem_ty))) =
                 env.vars.get(list_name.id.as_str()).cloned()
         {
-            let (item_expr, item_ty) =
-                self.lower_expr(module, &call.arguments.args[0], &then_env, Some(&elem_ty))?;
-            let item_expr = self.coerce_expr(item_expr, &item_ty, &elem_ty, stmt_line)?;
+            let items = self.list_items(module, call, &then_env, &elem_ty, stmt_line)?;
             let new_var = self.fresh_local_name(env, &dafny_list);
             let mut next_env = env.clone();
             next_env.insert(
@@ -1237,7 +1236,7 @@ impl Lowerer {
                     then_br: Box::new(Expr::BinOp {
                         op: BinOp::Add,
                         left: Box::new(Expr::Var(dafny_list.clone())),
-                        right: Box::new(Expr::SeqLit(vec![item_expr])),
+                        right: Box::new(items),
                     }),
                     else_br: Box::new(Expr::Var(dafny_list)),
                 }),
@@ -1410,6 +1409,14 @@ impl Lowerer {
     // Match/case lowering (pure `Expr` and imperative `Stmt`)
     // -------------------------------------------------------------------------
 
+    fn must_prove_match(&self, rest: &[&py::Stmt], ret_ty: &Type) -> bool {
+        let result = match ret_ty {
+            Type::Result(ok, _) => ok.as_ref(),
+            other => other,
+        };
+        self.python_mode && rest.is_empty() && !matches!(result, Type::Unit | Type::Option(_))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_match_expr(
         &mut self,
@@ -1419,7 +1426,7 @@ impl Lowerer {
         env: &LocalEnv,
         ret_ty: &Type,
         inline_asserts: &[(usize, String)],
-        stmt_line: usize,
+        _stmt_line: usize,
     ) -> Result<Expr, VerifyError> {
         let (subj_expr, subj_ty) = self.lower_expr(module, &match_stmt.subject, env, None)?;
         let subj_path = expr_path(&match_stmt.subject);
@@ -1428,10 +1435,13 @@ impl Lowerer {
             .get(module)
             .line_index
             .line_of(match_stmt.range().end().to_usize());
-        let _ = stmt_line;
+        // A terminal match returning a value must not fall through. Emit the
+        // individual conditions, including any guards, and let Dafny prove it.
+        let prove_exhaustive = self.must_prove_match(rest, ret_ty);
 
         // Clean Dafny `match` when matching an Enum with unguarded enum member patterns.
-        if let Type::Enum(ref enum_name) = subj_ty
+        if !prove_exhaustive
+            && let Type::Enum(ref enum_name) = subj_ty
             && self.can_lower_as_enum_match(module, enum_name, &match_stmt.cases)?
         {
             let mut arms = Vec::new();
@@ -1489,7 +1499,8 @@ impl Lowerer {
         }
 
         // Clean native Dafny `match` on `Option<Enum>` (`case None => ... case Some(A) => ...`).
-        if let Type::Option(ref inner) = subj_ty
+        if !prove_exhaustive
+            && let Type::Option(ref inner) = subj_ty
             && let Type::Enum(ref enum_name) = **inner
             && self.can_lower_as_option_enum_match(module, enum_name, &match_stmt.cases)?
         {
@@ -1580,7 +1591,8 @@ impl Lowerer {
             (Expr::Var(tmp.clone()), Some((tmp, subj_expr)))
         };
 
-        let exhaustive_union = if let Type::Union(ref u_name) = subj_ty
+        let exhaustive_union = if !prove_exhaustive
+            && let Type::Union(ref u_name) = subj_ty
             && let Some(&uidx) = self.union_indices.get(u_name)
         {
             let mut covered: HashSet<String> = HashSet::new();
@@ -1638,6 +1650,9 @@ impl Lowerer {
         exhaustive_union: bool,
     ) -> Result<Expr, VerifyError> {
         let Some((first, tail)) = cases.split_first() else {
+            if self.must_prove_match(rest, ret_ty) {
+                return Ok(self.impossible_branch(module, match_end_line));
+            }
             let after_asserts = filter_after_asserts(inline_asserts, match_end_line);
             return self.lower_stmts(module, rest, env, ret_ty, &after_asserts, match_end_line);
         };
@@ -1730,9 +1745,12 @@ impl Lowerer {
                     break;
                 }
             }
-            if has_unguarded_same && group_end >= 2 {
-                let (variant_test, narrowed_env) = self.build_class_pattern_match(
-                    module, &cls_name, scrut_expr, subj_ty, subj_path, env, case_line,
+            if has_unguarded_same
+                && group_end >= 2
+                && let py::Pattern::MatchClass(mc) = &first.pattern
+            {
+                let (variant_test, narrowed_env, _) = self.build_class_pattern_match(
+                    module, &mc.cls, scrut_expr, subj_ty, subj_path, env, case_line,
                 )?;
                 let group = &cases[..group_end];
                 let after_group = &cases[group_end..];
@@ -2139,26 +2157,32 @@ impl Lowerer {
     pub(super) fn build_class_pattern_match(
         &mut self,
         module: &str,
-        cls_name: &str,
+        cls: &py::Expr,
         scrut_expr: &Expr,
         subj_ty: &Type,
         subj_path: Option<&str>,
         env: &LocalEnv,
         line: usize,
-    ) -> Result<(Expr, LocalEnv), VerifyError> {
-        let Some(ResolvedSymbol::Class {
-            module: def_mod,
-            stmt_idx,
-        }) = self.loader.resolve_symbol(module, cls_name)?
-        else {
-            return Err(VerifyError::new(format!(
-                "line {line}: unresolved class pattern `{cls_name}`"
-            )));
+    ) -> Result<(Expr, LocalEnv, String), VerifyError> {
+        let resolved = if let py::Expr::Name(name) = cls {
+            if let Some(ResolvedSymbol::Class {
+                module: def_mod,
+                stmt_idx,
+            }) = self.loader.resolve_symbol(module, name.id.as_str())?
+            {
+                Some(self.register_class_type(&def_mod, stmt_idx)?)
+            } else {
+                None
+            }
+        } else {
+            self.imported_class(module, cls, env)?
         };
-        let cls_ty = self.register_class_type(&def_mod, stmt_idx)?;
+        let Some(cls_ty) = resolved else {
+            return Err(self.err_node(module, cls.range(), "unresolved class pattern"));
+        };
         let Type::Dataclass(dc_name) = cls_ty.clone() else {
             return Err(VerifyError::new(format!(
-                "line {line}: class pattern `{cls_name}` must be a dataclass"
+                "line {line}: class pattern must be a dataclass"
             )));
         };
 
@@ -2175,14 +2199,14 @@ impl Lowerer {
                         VariantNarrowing {
                             target_expr: scrut_expr.clone(),
                             union_name: union_name.clone(),
-                            ctor_name: dc_name,
+                            ctor_name: dc_name.clone(),
                             variant_ty: cls_ty,
                         },
                     )
                 } else {
                     env.clone()
                 };
-                Ok((test, narrowed_env))
+                Ok((test, narrowed_env, dc_name))
             }
             Type::Option(inner) => match inner.as_ref() {
                 Type::Union(union_name) => {
@@ -2202,14 +2226,14 @@ impl Lowerer {
                             VariantNarrowing {
                                 target_expr: unwrapped_opt,
                                 union_name: union_name.clone(),
-                                ctor_name: dc_name,
+                                ctor_name: dc_name.clone(),
                                 variant_ty: cls_ty,
                             },
                         )
                     } else {
                         env.clone()
                     };
-                    Ok((test, narrowed_env))
+                    Ok((test, narrowed_env, dc_name))
                 }
                 Type::Dataclass(inner_dc) if inner_dc == &dc_name => {
                     let test = Expr::OptionIsSome(Box::new(scrut_expr.clone()));
@@ -2220,14 +2244,14 @@ impl Lowerer {
                     } else {
                         env.clone()
                     };
-                    Ok((test, narrowed_env))
+                    Ok((test, narrowed_env, dc_name))
                 }
-                _ => Ok((Expr::BoolLit(false), env.clone())),
+                _ => Ok((Expr::BoolLit(false), env.clone(), dc_name)),
             },
             Type::Dataclass(subj_dc) if subj_dc == &dc_name => {
-                Ok((Expr::BoolLit(true), env.clone()))
+                Ok((Expr::BoolLit(true), env.clone(), dc_name))
             }
-            _ => Ok((Expr::BoolLit(false), env.clone())),
+            _ => Ok((Expr::BoolLit(false), env.clone(), dc_name)),
         }
     }
 
@@ -2323,14 +2347,8 @@ impl Lowerer {
                 ))
             }
             py::Pattern::MatchClass(mc) => {
-                let py::Expr::Name(cls_ident) = mc.cls.as_ref() else {
-                    return Err(VerifyError::new(format!(
-                        "line {line}: qualified class patterns are not supported"
-                    )));
-                };
-                let cls_name = cls_ident.id.as_str();
-                let (mut cond, mut branch_env) = self.build_class_pattern_match(
-                    module, cls_name, scrut_expr, subj_ty, subj_path, env, line,
+                let (mut cond, mut branch_env, dc_name) = self.build_class_pattern_match(
+                    module, &mc.cls, scrut_expr, subj_ty, subj_path, env, line,
                 )?;
                 let mut bindings = Vec::new();
                 // Compute unwrapped expression for extracting keyword sub-pattern fields
@@ -2338,7 +2356,7 @@ impl Lowerer {
                     Type::Union(u_name) => Expr::UnionUnwrap {
                         target: Box::new(scrut_expr.clone()),
                         union_name: u_name.clone(),
-                        ctor_name: sanitize_ident(cls_name),
+                        ctor_name: dc_name.clone(),
                         field_name: String::new(),
                         is_merged: false,
                     },
@@ -2346,7 +2364,7 @@ impl Lowerer {
                         Type::Union(u_name) => Expr::UnionUnwrap {
                             target: Box::new(Expr::OptionValue(Box::new(scrut_expr.clone()))),
                             union_name: u_name.clone(),
-                            ctor_name: sanitize_ident(cls_name),
+                            ctor_name: dc_name.clone(),
                             field_name: String::new(),
                             is_merged: false,
                         },
@@ -2354,7 +2372,6 @@ impl Lowerer {
                     },
                     _ => scrut_expr.clone(),
                 };
-                let dc_name = sanitize_ident(cls_name);
                 let dc_meta = self.dataclass_meta.get(&dc_name).cloned();
 
                 // Keyword patterns like `ExistingCustomerOrganization(organization_id=oid)`

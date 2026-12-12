@@ -38,6 +38,7 @@
               pkgs.python314
               pinnedUv
               pkgs.git
+              pkgs.tlaplus
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

@@ -8,6 +8,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from leesh.verify_diff import checked_main
+from leesh.verify_state import main as state_main
+
 
 def _binary_path() -> Path:
     name = "leesh-rust.exe" if os.name == "nt" else "leesh-rust"
@@ -16,6 +19,11 @@ def _binary_path() -> Path:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Forward CLI arguments and standard streams to the bundled executable."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["verify", "state"]:
+        return state_main(args[2:])
+    if args[:2] == ["verify", "diff"]:
+        return checked_main(args[2:], _binary_path())
     binary = _binary_path()
     if not binary.is_file():
         print(
@@ -25,7 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    command = [str(binary), *(sys.argv[1:] if argv is None else argv)]
+    command = [str(binary), *args]
     try:
         if argv is None and os.name != "nt":
             os.execv(str(binary), command)

@@ -647,7 +647,7 @@ pub(super) fn is_simple_local_append_stmt(stmt: &py::Stmt) -> bool {
                         && matches!(
                             c.func.as_ref(),
                             py::Expr::Attribute(a)
-                                if a.attr.as_str() == "append"
+                                if matches!(a.attr.as_str(),"append"|"extend")
                                     && matches!(a.value.as_ref(), py::Expr::Name(_))
                         )
             )
@@ -695,7 +695,7 @@ pub(super) fn stmts_have_imperative_construct(stmts: &[py::Stmt]) -> bool {
                 }
                 if let py::Expr::Call(c) = e.value.as_ref()
                     && let py::Expr::Attribute(a) = c.func.as_ref()
-                    && a.attr.as_str() == "append"
+                    && matches!(a.attr.as_str(), "append" | "extend")
                     && !is_simple_local_append_stmt(stmt)
                 {
                     return true;

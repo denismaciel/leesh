@@ -3,6 +3,7 @@
 use super::VerifyError;
 use crate::verify::spec::{FileSpecs, LineIndex, extract_file_specs};
 use ruff_python_ast as py;
+use ruff_python_ast::visitor::{self, Visitor};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,7 @@ pub(super) struct ParsedModule {
     pub(super) functions: HashMap<String, usize>,
     pub(super) constants: HashMap<String, usize>,
     pub(super) type_aliases: HashMap<String, usize>,
+    ambiguous: HashSet<String>,
 }
 
 pub(super) enum ResolvedSymbol {
@@ -42,6 +44,7 @@ pub(super) struct ModuleLoader {
     pub(super) src_roots: Vec<PathBuf>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) modules: HashMap<String, ParsedModule>,
+    active_constants: HashSet<(String, usize)>,
 }
 
 impl ModuleLoader {
@@ -50,6 +53,7 @@ impl ModuleLoader {
             src_roots,
             workspace_root,
             modules: HashMap::new(),
+            active_constants: HashSet::new(),
         }
     }
 
@@ -109,6 +113,14 @@ impl ModuleLoader {
         let mut functions = HashMap::new();
         let mut constants = HashMap::new();
         let mut type_aliases = HashMap::new();
+        let mut bindings = HashSet::new();
+        let mut indirect = IndirectBindings::default();
+        let mut ambiguous = HashSet::new();
+        let mut bind = |name: &str| {
+            if name == "*" || !bindings.insert(name.to_string()) {
+                ambiguous.insert(name.to_string());
+            }
+        };
 
         for (idx, stmt) in stmts.iter().enumerate() {
             match stmt {
@@ -120,6 +132,7 @@ impl ModuleLoader {
                             .as_ref()
                             .map(|a| a.as_str().to_string())
                             .unwrap_or_else(|| full.split('.').next().unwrap_or(&full).to_string());
+                        bind(local.as_str());
                         module_imports.insert(local, full);
                     }
                 }
@@ -128,6 +141,7 @@ impl ModuleLoader {
                         resolve_import_module(&package, imp.module.as_deref(), imp.level);
                     for alias in &imp.names {
                         if alias.name.as_str() == "*" {
+                            bind("*");
                             continue;
                         }
                         let local = alias
@@ -136,6 +150,7 @@ impl ModuleLoader {
                             .unwrap_or(&alias.name)
                             .as_str()
                             .to_string();
+                        bind(local.as_str());
                         imports.insert(
                             local,
                             ImportTarget {
@@ -146,13 +161,16 @@ impl ModuleLoader {
                     }
                 }
                 py::Stmt::ClassDef(c) => {
+                    bind(c.name.as_str());
                     classes.insert(c.name.as_str().to_string(), idx);
                 }
                 py::Stmt::FunctionDef(f) => {
+                    bind(f.name.as_str());
                     functions.insert(f.name.as_str().to_string(), idx);
                 }
                 py::Stmt::TypeAlias(ta) => {
                     if let py::Expr::Name(n) = ta.name.as_ref() {
+                        bind(n.id.as_str());
                         type_aliases.insert(n.id.as_str().to_string(), idx);
                     }
                 }
@@ -164,19 +182,24 @@ impl ModuleLoader {
                         if looks_like_type_alias_rhs(&a.value) {
                             type_aliases.insert(name.clone(), idx);
                         }
+                        bind(name.as_str());
                         constants.insert(name, idx);
+                    } else {
+                        indirect.visit_stmt(stmt);
                     }
                 }
                 py::Stmt::AnnAssign(a) => {
                     if let py::Expr::Name(n) = a.target.as_ref()
                         && a.value.is_some()
                     {
+                        bind(n.id.as_str());
                         constants.insert(n.id.as_str().to_string(), idx);
                     }
                 }
-                _ => {}
+                _ => indirect.visit_stmt(stmt),
             }
         }
+        ambiguous.extend(indirect.0);
 
         self.modules.insert(
             module_name.to_string(),
@@ -194,6 +217,7 @@ impl ModuleLoader {
                 functions,
                 constants,
                 type_aliases,
+                ambiguous,
             },
         );
         Ok(())
@@ -228,6 +252,15 @@ impl ModuleLoader {
         from_module: &str,
         name: &str,
     ) -> Result<Option<ResolvedSymbol>, VerifyError> {
+        self.resolve_symbol_inner(from_module, name, false)
+    }
+
+    fn resolve_symbol_inner(
+        &mut self,
+        from_module: &str,
+        name: &str,
+        qualified: bool,
+    ) -> Result<Option<ResolvedSymbol>, VerifyError> {
         let mut cur_mod = from_module.to_string();
         let mut cur_name = name.to_string();
         let mut visited = HashSet::new();
@@ -243,6 +276,9 @@ impl ModuleLoader {
                 .get(&cur_mod)
                 .ok_or_else(|| VerifyError::new(format!("module `{cur_mod}` not loaded")))?;
 
+            if qualified {
+                pm.require_unique(&cur_name)?;
+            }
             if let Some(&idx) = pm.classes.get(&cur_name) {
                 return Ok(Some(ResolvedSymbol::Class {
                     module: cur_mod,
@@ -361,5 +397,260 @@ pub(super) fn looks_like_type_alias_rhs(expr: &py::Expr) -> bool {
             matches!(b.left.as_ref(), py::Expr::Name(n) if n.id.as_str().chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !n.id.as_str().chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))
         }
         _ => false,
+    }
+}
+
+impl ParsedModule {
+    pub(super) fn imported_call(
+        &self,
+        func: &py::Expr,
+        env: &super::LocalEnv,
+        module: &str,
+        symbol: &str,
+    ) -> bool {
+        let global = |name: &str| {
+            !env.vars.contains_key(name)
+                && !env.local_fns.contains_key(name)
+                && !self.constants.contains_key(name)
+                && !self.classes.contains_key(name)
+                && !self.functions.contains_key(name)
+        };
+        match func {
+            py::Expr::Name(n) if global(n.id.as_str()) => self
+                .imports
+                .get(n.id.as_str())
+                .is_some_and(|t| t.module == module && t.name == symbol),
+            py::Expr::Attribute(a) if a.attr.as_str() == symbol => {
+                matches!(a.value.as_ref(),py::Expr::Name(n) if global(n.id.as_str()) && self.module_imports.get(n.id.as_str()).is_some_and(|m|m==module))
+            }
+            _ => false,
+        }
+    }
+
+    // Only diagnose a dynamic import when the resolver reaches this function.
+    // Unused module-level loaders must not block unrelated static proofs.
+    pub(super) fn dynamic_import(
+        &self,
+        func: &py::StmtFunctionDef,
+    ) -> Option<ruff_text_size::TextRange> {
+        use ruff_text_size::Ranged;
+        struct Search<'a>(&'a ParsedModule, Option<ruff_text_size::TextRange>);
+        impl<'a> Visitor<'a> for Search<'_> {
+            fn visit_expr(&mut self, expr: &'a py::Expr) {
+                if let py::Expr::Call(call) = expr
+                    && (self.0.imported_call(
+                        &call.func,
+                        &super::LocalEnv::default(),
+                        "importlib",
+                        "import_module",
+                    ) || matches!(call.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="__import__"))
+                {
+                    self.1.get_or_insert(call.range());
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut search = Search(self, None);
+        for stmt in &func.body {
+            search.visit_stmt(stmt);
+        }
+        search.1
+    }
+}
+
+/// A conditional import, unpacking or rebinding can replace an otherwise
+/// unambiguous module export. Do not descend into function or class scopes.
+#[derive(Default)]
+struct IndirectBindings(HashSet<String>);
+
+impl<'a> Visitor<'a> for IndirectBindings {
+    fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+        match stmt {
+            py::Stmt::ClassDef(c) => {
+                self.0.insert(c.name.to_string());
+            }
+            py::Stmt::FunctionDef(f) => {
+                self.0.insert(f.name.to_string());
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_alias(&mut self, alias: &'a py::Alias) {
+        let name = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+        self.0.insert(name.split('.').next().unwrap_or(name).into());
+    }
+
+    fn visit_expr(&mut self, expr: &'a py::Expr) {
+        if let py::Expr::Name(n) = expr
+            && n.ctx != py::ExprContext::Load
+        {
+            self.0.insert(n.id.to_string());
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+impl ParsedModule {
+    fn require_unique(&self, name: &str) -> Result<(), VerifyError> {
+        if self.ambiguous.contains(name) || self.ambiguous.contains("*") {
+            return Err(VerifyError::new(format!(
+                "ambiguous module binding `{}.{name}`",
+                self.module_name
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl super::Lowerer {
+    /// Resolve only explicitly imported workspace modules. Local receivers and
+    /// class members continue through the ordinary expression/call lowerers.
+    pub(super) fn workspace_member(
+        &mut self,
+        module: &str,
+        attr: &py::ExprAttribute,
+        env: &super::LocalEnv,
+    ) -> Result<Option<ResolvedSymbol>, VerifyError> {
+        let Some(receiver) = super::expr_path(&attr.value) else {
+            return Ok(None);
+        };
+        let root = receiver.split('.').next().unwrap();
+        if env.vars.contains_key(root)
+            || env.local_fns.contains_key(root)
+            || (root == "self" && env.current_self.is_some())
+            || (root == "cls" && env.current_cls.is_some())
+        {
+            return Ok(None);
+        }
+        let pm = self.loader.get(module);
+        let path = if let Some(path) = pm.module_imports.get(root) {
+            // import pkg.constants binds pkg, not the submodule itself.
+            if path.starts_with(&format!("{root}.")) && receiver != *path
+                || !path.starts_with(&format!("{root}.")) && receiver != root
+            {
+                return Ok(None);
+            }
+            pm.require_unique(root)?;
+            path.clone()
+        } else if let Some(import) = pm.imports.get(root).cloned() {
+            if receiver != root || is_stdlib_module(&import.module) {
+                return Ok(None);
+            }
+            pm.require_unique(root)?;
+            let path = format!("{}.{}", import.module, import.name);
+            if !self.loader.load_module(&path)? {
+                return Ok(None);
+            }
+            // 'from pkg import child' prefers an existing attribute of pkg.
+            // Never guess that it means the file when both bindings exist.
+            if self.loader.load_module(&import.module)? {
+                let package = self.loader.get(&import.module);
+                let name = &import.name;
+                package.require_unique(name)?;
+                if package.classes.contains_key(name)
+                    || package.constants.contains_key(name)
+                    || package.type_aliases.contains_key(name)
+                    || package.functions.contains_key(name)
+                    || package.functions.contains_key("__getattr__")
+                    || package.module_imports.get(name).is_some_and(|p| p != &path)
+                    || package
+                        .imports
+                        .get(name)
+                        .is_some_and(|t| t.module != import.module || t.name != *name)
+                {
+                    return Err(VerifyError::new(format!(
+                        "ambiguous submodule import `{path}`"
+                    )));
+                }
+            }
+            path
+        } else {
+            return Ok(None);
+        };
+        if is_stdlib_module(&path) || !self.loader.load_module(&path)? {
+            return Ok(None);
+        }
+        self.loader
+            .resolve_symbol_inner(&path, attr.attr.as_str(), true)
+    }
+
+    pub(super) fn qualified_constant(
+        &mut self,
+        module: &str,
+        idx: usize,
+    ) -> Result<(super::Expr, super::Type), VerifyError> {
+        let key = (module.to_owned(), idx);
+        if !self.loader.active_constants.insert(key.clone()) {
+            return Err(VerifyError::new(format!(
+                "cyclic qualified constant in `{module}`"
+            )));
+        }
+        // A Dafny prime cannot occur in a Python identifier. Keep imported
+        // values distinct from both caller locals and other module globals.
+        let name = format!("module'{}'{idx}", module.replace('.', "'"));
+        let result = self.register_constant(module, &name, idx);
+        self.loader.active_constants.remove(&key);
+        let (var, ty) = result?;
+        Ok((super::Expr::Var(var), ty))
+    }
+
+    pub(super) fn qualified_call(
+        &mut self,
+        caller: &str,
+        module: &str,
+        idx: usize,
+        call: &py::ExprCall,
+        env: &super::LocalEnv,
+        line: usize,
+    ) -> Result<(super::Expr, super::Type), VerifyError> {
+        let py::Stmt::FunctionDef(func) = &self.loader.get(module).stmts[idx] else {
+            unreachable!()
+        };
+        let name = func.name.as_str().to_owned();
+        let params = &func.parameters;
+        let positional = call.arguments.args.len();
+        if positional > params.posonlyargs.len() + params.args.len()
+            || call.arguments.keywords.iter().any(|kw| {
+                kw.arg.as_ref().is_some_and(|n| {
+                    params
+                        .posonlyargs
+                        .iter()
+                        .chain(&params.args)
+                        .take(positional.max(params.posonlyargs.len()))
+                        .any(|p| p.parameter.name.as_str() == n.as_str())
+                })
+            })
+        {
+            return Err(self.err_at(
+                caller,
+                line,
+                format!("invalid argument binding for `{module}.{name}`"),
+            ));
+        }
+        let dafny_name = format!("module'{}'{name}", module.replace('.', "'"));
+        let meta = self.register_fn_sig_inner(module, &name, dafny_name, idx, None)?;
+        if meta.is_method {
+            return Err(self.err_at(
+                caller,
+                line,
+                format!("qualified call `{module}.{name}` requires a pure function"),
+            ));
+        }
+        self.enqueue_fn((module.to_owned(), name.clone()));
+        let params = meta
+            .params
+            .into_iter()
+            .map(|p| (p.py_name, p.ty, p.default_expr, true))
+            .collect::<Vec<_>>();
+        let args =
+            self.lower_bound_call_args(caller, module, &name, &params, &call.arguments, env, line)?;
+        Ok((
+            super::Expr::Call {
+                callee: meta.name,
+                args,
+            },
+            meta.ret_ty,
+        ))
     }
 }

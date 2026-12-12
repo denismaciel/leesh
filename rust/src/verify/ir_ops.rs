@@ -1804,12 +1804,22 @@ pub fn rewrite_union_expr(
                 rewrite_union_expr(a, merged_variants, ambiguous, type_names);
             }
             if merged_variants.contains(&(union_name.clone(), ctor_name.clone())) {
-                if args.len() == 1
-                    && let Expr::DataclassCtor {
-                        args: inner_args, ..
-                    } = &mut args[0]
-                {
-                    *args = std::mem::take(inner_args);
+                // Merged variants already have the union representation. Only a
+                // literal constructor contributes field arguments. A local, projection,
+                // or checked constructor already denotes the whole variant.
+                if let [value] = args.as_mut_slice() {
+                    if let Expr::DataclassCtor {
+                        type_name,
+                        args: inner_args,
+                        ..
+                    } = value
+                        && type_name == ctor_name
+                    {
+                        *args = std::mem::take(inner_args);
+                    } else {
+                        *expr = args.remove(0);
+                        return;
+                    }
                 }
                 *qualified = ambiguous.contains(ctor_name) || type_names.contains(ctor_name);
             } else {
@@ -2387,6 +2397,23 @@ pub fn scan_stmts_prelude(stmts: &[Stmt], p: &mut PreludeNeeds) {
 }
 
 pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
+    if let Expr::Call { callee, .. } = expr {
+        match callee.as_str() {
+            "PyAscii" | "PyCheckedAscii" => p.ascii = true,
+            "PySortInts" => p.sort_ints = true,
+            "PySlice" => p.slice_seq = true,
+            "PyTrim" => p.strip = true,
+            "PySplit" | "PyPartition" | "PySplitWords" => {
+                p.split_first = true;
+                p.split_all = true;
+                if callee == "PySplitWords" {
+                    p.collapse_whitespace = true;
+                    p.split_words = true;
+                }
+            }
+            _ => (),
+        }
+    }
     match expr {
         Expr::UnitLit => p.unit = true,
         Expr::NoneLit

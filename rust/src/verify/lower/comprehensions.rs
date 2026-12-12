@@ -4,6 +4,12 @@ use super::*;
 
 pub(super) type LoweredGeneratorClauses = (Expr, Type, String, Option<Expr>, Expr, Type);
 
+enum GeneratorBody<'a> {
+    Value,
+    Predicate,
+    Nested(&'a py::ExprGenerator, bool),
+}
+
 pub(super) struct FilterSpec {
     i_name: String,
     k_name: String,
@@ -645,6 +651,62 @@ impl Lowerer {
         ))
     }
 
+    pub(super) fn list_items(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        elem: &Type,
+        line: usize,
+    ) -> Result<Expr, VerifyError> {
+        let arg = &call.arguments.args[0];
+        if matches!(call.func.as_ref(),py::Expr::Attribute(a) if a.attr.as_str()=="append") {
+            let (item, ty) = self.lower_expr(module, arg, env, Some(elem))?;
+            return Ok(Expr::SeqLit(vec![self.coerce_expr(item, &ty, elem, line)?]));
+        }
+        let expected = Type::Seq(Box::new(elem.clone()));
+        let (items, ty) = if let py::Expr::Generator(g) = arg {
+            // Extending a list while iterating over it is not a snapshot operation.
+            if let py::Expr::Attribute(a) = call.func.as_ref()
+                && let py::Expr::Name(n) = a.value.as_ref()
+                && references_name(arg, n.id.as_str())
+            {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "cannot extend a list from its own generator",
+                ));
+            }
+            self.generator_sequence(module, g, env, line)?
+        } else {
+            self.lower_expr(module, arg, env, Some(&expected))?
+        };
+        self.coerce_expr(items, &ty, &expected, line)
+    }
+
+    pub(super) fn generator_sequence(
+        &mut self,
+        module: &str,
+        gen_expr: &py::ExprGenerator,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if gen_expr.generators.iter().any(|g| g.is_async) {
+            return Err(self.err_at(module, line, "async iteration is unsupported"));
+        }
+        match gen_expr.generators.as_slice() {
+            [comp] => self.lower_seq_comp(module, comp, &gen_expr.elt, env, line),
+            [outer, inner] => {
+                self.lower_flatten_seq_comp(module, outer, inner, &gen_expr.elt, env, line)
+            }
+            _ => Err(self.err_at(
+                module,
+                line,
+                "sequence construction supports one or two generators",
+            )),
+        }
+    }
+
     pub(super) fn lower_flatten_seq_comp(
         &mut self,
         module: &str,
@@ -675,7 +737,9 @@ impl Lowerer {
         let mut outer_cond: Option<Expr> = None;
         for if_clause in &outer.ifs {
             let c = self.lower_as_bool(module, if_clause, &outer_env)?;
+            let prev = outer_env.clone();
             outer_env = outer_env.with_narrowed(&extract_positive_some(if_clause));
+            self.apply_isinstance_narrowing(module, if_clause, &prev, &mut outer_env)?;
             outer_cond = Some(match outer_cond {
                 Some(prev) => Expr::BinOp {
                     op: BinOp::And,
@@ -786,6 +850,58 @@ impl Lowerer {
         ))
     }
 
+    fn generator_iterable(
+        &mut self,
+        module: &str,
+        iter: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let pm = self.loader.get(module);
+        if let py::Expr::Call(call) = iter
+            && pm.imported_call(&call.func, env, "itertools", "pairwise")
+        {
+            let [arg] = call.arguments.args.as_ref() else {
+                return Err(self.err_at(module, line, "pairwise expects one sequence"));
+            };
+            if !call.arguments.keywords.is_empty() {
+                return Err(self.err_at(module, line, "pairwise expects a positional argument"));
+            }
+            let (raw, ty) = self.lower_expr(module, arg, env, None)?;
+            let (seq, ty) = self.coerce_tuple_to_seq_if_unifiable(raw, ty, line)?;
+            let Type::Seq(elem) = ty else {
+                return Err(self.err_at(module, line, "pairwise requires a sequence"));
+            };
+            let idx_var = self.fresh_local_name(env, "pair_index");
+            let index = Expr::Var(idx_var.clone());
+            let next = Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(index.clone()),
+                right: Box::new(Expr::IntLit(1)),
+            };
+            let at = |i| Expr::Index {
+                target: Box::new(seq.clone()),
+                index: Box::new(i),
+            };
+            let length = Expr::BinOp {
+                op: BinOp::Sub,
+                left: Box::new(Expr::Len(Box::new(seq.clone()))),
+                right: Box::new(Expr::IntLit(1)),
+            };
+            let pairs = Expr::SeqMap {
+                idx_var,
+                len: Box::new(Expr::MaxInt(Box::new(length), Box::new(Expr::IntLit(0)))),
+                body: Box::new(Expr::TupleLit(vec![at(index), at(next)])),
+            };
+            return Ok((
+                pairs,
+                Type::Seq(Box::new(Type::Tuple(vec![(*elem).clone(), *elem]))),
+            ));
+        }
+        let (raw, ty) = self.lower_expr(module, iter, env, None)?;
+        self.coerce_tuple_to_seq_if_unifiable(raw, ty, line)
+    }
+
     pub(super) fn lower_generator_clauses(
         &mut self,
         module: &str,
@@ -795,8 +911,33 @@ impl Lowerer {
         elt_as_bool: bool,
         line: usize,
     ) -> Result<LoweredGeneratorClauses, VerifyError> {
-        let (raw_iter, raw_ty) = self.lower_expr(module, &comp.iter, env, None)?;
-        let (iter_expr, iter_ty) = self.coerce_tuple_to_seq_if_unifiable(raw_iter, raw_ty, line)?;
+        self.generator_scope(
+            module,
+            comp,
+            elt_ast,
+            env,
+            line,
+            if elt_as_bool {
+                GeneratorBody::Predicate
+            } else {
+                GeneratorBody::Value
+            },
+        )
+    }
+
+    fn generator_scope(
+        &mut self,
+        module: &str,
+        comp: &py::Comprehension,
+        elt_ast: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+        kind: GeneratorBody<'_>,
+    ) -> Result<LoweredGeneratorClauses, VerifyError> {
+        if comp.is_async {
+            return Err(self.err_at(module, line, "async iteration is unsupported"));
+        }
+        let (iter_expr, iter_ty) = self.generator_iterable(module, &comp.iter, env, line)?;
         let elem_ty = match &iter_ty {
             Type::Seq(inner) | Type::Set(inner) => (**inner).clone(),
             other => {
@@ -885,10 +1026,16 @@ impl Lowerer {
             });
         }
 
-        let (mut elt_expr, elt_ty) = if elt_as_bool {
-            (self.lower_as_bool(module, elt_ast, &inner_env)?, Type::Bool)
-        } else {
-            self.lower_expr(module, elt_ast, &inner_env, None)?
+        let (mut elt_expr, elt_ty) = match kind {
+            GeneratorBody::Predicate => {
+                (self.lower_as_bool(module, elt_ast, &inner_env)?, Type::Bool)
+            }
+            GeneratorBody::Value => self.lower_expr(module, elt_ast, &inner_env, None)?,
+            GeneratorBody::Nested(gen_expr, is_any) => {
+                let mut nested = gen_expr.clone();
+                nested.generators.remove(0);
+                self.lower_any_all_call(module, &nested, is_any, &inner_env, line)?
+            }
         };
 
         for (dn, k) in &tuple_bindings {
@@ -1711,6 +1858,18 @@ impl Lowerer {
             rec_args.push(Expr::Var(p.name.clone()));
         }
 
+        let mut requires = Vec::new();
+        if self.python_mode {
+            // Generated helpers are verified in isolation. Transfer the domain
+            // of each direct division into a checked precondition. Dafny checks
+            // both the caller's guard and every recursive prefix call.
+            let idx = self.fresh_index_name_avoiding(env, &HashSet::new());
+            if let Some(predicate) =
+                sum_domain(&elt_clean, &loop_var, &xs_name, &idx, cond_clean.as_ref())
+            {
+                requires.push(predicate);
+            }
+        }
         let step = if let Some(c) = cond_clean {
             Expr::If {
                 cond: Box::new(c),
@@ -1762,8 +1921,8 @@ impl Lowerer {
             name: helper_name.clone(),
             params,
             ret_ty: elt_ty.clone(),
-            requires: Vec::new(),
-            requires_locs: Vec::new(),
+            requires_locs: vec![Some(self.loc_at(module, line)); requires.len()],
+            requires,
             ensures: gen_ensures,
             ensures_locs: Vec::new(),
             decreases: Vec::new(),
@@ -1794,17 +1953,14 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
-        if gen_expr.generators.len() != 1 {
-            return Err(VerifyError::new(format!(
-                "line {line}: multi-generator `any`/`all` is not supported"
-            )));
-        }
+        let nested = gen_expr.generators.len() > 1;
         let comp = &gen_expr.generators[0];
 
         // Direct quantifier lowering over `m.items()` / `m.values()`:
         // emits `forall k :: k in m ==> pred(k, m[k])` / `exists k :: k in m && pred(k, m[k])`,
         // avoiding Dafny triggerless quantifier warnings on intermediate set comprehensions.
-        if let py::Expr::Call(iter_call) = &comp.iter
+        if !nested
+            && let py::Expr::Call(iter_call) = &comp.iter
             && iter_call.arguments.args.is_empty()
             && iter_call.arguments.keywords.is_empty()
             && let py::Expr::Attribute(attr) = iter_call.func.as_ref()
@@ -1956,8 +2112,18 @@ impl Lowerer {
             }
         }
 
-        let (iter_expr, iter_ty, loop_var, cond, elt_expr, _) =
-            self.lower_generator_clauses(module, comp, &gen_expr.elt, env, true, line)?;
+        let (iter_expr, iter_ty, loop_var, cond, elt_expr, _) = self.generator_scope(
+            module,
+            comp,
+            &gen_expr.elt,
+            env,
+            line,
+            if nested {
+                GeneratorBody::Nested(gen_expr, is_any)
+            } else {
+                GeneratorBody::Predicate
+            },
+        )?;
 
         let combined_body = match cond {
             Some(g) => Expr::BinOp {
@@ -1974,6 +2140,13 @@ impl Lowerer {
                 collect_binder_names(&combined_body, &mut used_binders);
                 collect_binder_names(&iter_expr, &mut used_binders);
                 let idx_var = self.fresh_index_name_avoiding(env, &used_binders);
+                // Do not inline a sequence constructor into a quantifier trigger.
+                let (binding, iter_expr) = if matches!(iter_expr, Expr::SeqMap { .. }) {
+                    let name = self.fresh_local_name(env, "pairs");
+                    (Some((name.clone(), iter_expr)), Expr::Var(name))
+                } else {
+                    (None, iter_expr)
+                };
                 let elem_at_i = Expr::Index {
                     target: Box::new(iter_expr.clone()),
                     index: Box::new(Expr::Var(idx_var.clone())),
@@ -1993,6 +2166,15 @@ impl Lowerer {
                         is_seq: true,
                         body: Box::new(body),
                     }
+                };
+                let quant = if let Some((var, val)) = binding {
+                    Expr::Let {
+                        var,
+                        val: Box::new(val),
+                        body: Box::new(quant),
+                    }
+                } else {
+                    quant
                 };
                 Ok((quant, Type::Bool))
             }
@@ -2034,4 +2216,59 @@ impl Lowerer {
             ))),
         }
     }
+}
+
+fn sum_domain(elt: &Expr, var: &str, xs: &str, idx: &str, cond: Option<&Expr>) -> Option<String> {
+    let value = match elt {
+        Expr::MathCeil(e) | Expr::IntFromReal(e) => e.as_ref(),
+        _ => elt,
+    };
+    let (Expr::BinOp {
+        op: BinOp::Div,
+        right,
+        ..
+    }
+    | Expr::FloorDiv { right, .. }) = value
+    else {
+        return None;
+    };
+    let denominator = match right.as_ref() {
+        Expr::IntToReal(e) => e.as_ref(),
+        e => e,
+    };
+    let mut base = denominator;
+    while let Expr::FieldAccess { target, .. } = base {
+        base = target;
+    }
+    if !matches!(base,Expr::Var(v) if v==var) {
+        return None;
+    }
+    let at = Expr::Index {
+        target: Box::new(Expr::Var(xs.into())),
+        index: Box::new(Expr::Var(idx.into())),
+    };
+    let render = |expr| format_expr_for_spec(&subst_expr(expr, var, &at));
+    let guard = cond
+        .map(|c| format!(" && ({})", render(c)))
+        .unwrap_or_default();
+    Some(format!(
+        "forall {idx} :: 0 <= {idx} < |{xs}|{guard} ==> {} != 0",
+        render(denominator)
+    ))
+}
+
+fn references_name(arg: &py::Expr, name: &str) -> bool {
+    use ruff_python_ast::visitor::{self, Visitor};
+    struct References<'a>(&'a str, bool);
+    impl<'a> Visitor<'a> for References<'_> {
+        fn visit_expr(&mut self, expr: &'a py::Expr) {
+            if matches!(expr,py::Expr::Name(n) if n.id.as_str()==self.0) {
+                self.1 = true;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut scan = References(name, false);
+    scan.visit_expr(arg);
+    scan.1
 }

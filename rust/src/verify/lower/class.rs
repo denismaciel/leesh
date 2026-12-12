@@ -5,6 +5,45 @@ use super::*;
 pub(super) type LoweredClassMethod = ((String, Vec<FnParamMeta>, Type), FunctionDecl);
 
 impl Lowerer {
+    /// Resolve a class on a statically imported workspace module. An ordinary
+    /// object method, including one on a shadowing local, is not a constructor.
+    pub(super) fn imported_class(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        env: &LocalEnv,
+    ) -> Result<Option<Type>, VerifyError> {
+        let py::Expr::Attribute(attr) = expr else {
+            return Ok(None);
+        };
+        let py::Expr::Name(base) = attr.value.as_ref() else {
+            return Ok(None);
+        };
+        let root = base.id.as_str();
+        let pm = self.loader.get(module);
+        if env.vars.contains_key(root)
+            || pm
+                .module_imports
+                .get(root)
+                .is_some_and(|path| path.starts_with(&format!("{root}.")))
+            || !(pm.module_imports.contains_key(root) || pm.imports.contains_key(root))
+        {
+            return Ok(None);
+        }
+        let Some((path, name)) = self.resolve_qualified_attr_fqn(module, expr) else {
+            return Ok(None);
+        };
+        if self.loader.load_module(&path)?
+            && let Some(ResolvedSymbol::Class {
+                module: def_mod,
+                stmt_idx,
+            }) = self.loader.resolve_symbol(&path, &name)?
+        {
+            return self.register_class_type(&def_mod, stmt_idx).map(Some);
+        }
+        Ok(None)
+    }
+
     pub(super) fn register_class_type(
         &mut self,
         module: &str,
@@ -30,9 +69,25 @@ impl Lowerer {
             (c, line)
         };
         let class_loc = Some(self.loc_at(module, class_line));
-        let name = sanitize_ident(class_def.name.as_str());
-
-        if self.enum_indices.contains_key(&name) {
+        let mut name = sanitize_ident(class_def.name.as_str());
+        // A short name is not a class identity. Preserve the familiar name for
+        // the first class and qualify subsequent definitions from other modules.
+        if self.python_mode
+            && self
+                .dataclass_meta
+                .get(&name)
+                .is_some_and(|meta| meta.module != module)
+        {
+            name = format!("{}_{}", module.replace('.', "_"), name);
+        }
+        if let Some(meta) = self.enum_meta.get(&name) {
+            if meta.module != module || meta.class_stmt_idx != stmt_idx {
+                return Err(self.err_at(
+                    module,
+                    class_line,
+                    format!("conflicting class definitions for `{name}`"),
+                ));
+            }
             return Ok(Type::Enum(name));
         }
         if let Some(meta) = self.dataclass_meta.get(&name) {
@@ -949,6 +1004,21 @@ impl Lowerer {
         Ok((sig, decl))
     }
 
+    /// If only some variants support an accessor, its callers must prove
+    /// membership in that subset. No assumption is made at the Python boundary.
+    fn accessor_precondition(variants: &[String], total: usize) -> Vec<String> {
+        if variants.len() == total {
+            return Vec::new();
+        }
+        vec![
+            variants
+                .iter()
+                .map(|name| format!("this.{name}?"))
+                .collect::<Vec<_>>()
+                .join(" || "),
+        ]
+    }
+
     /// Generate a pure member function on a union of dataclasses for a common field
     /// (e.g. `draft.mailbox_email`, `draft.gmail_thread_id`, `draft.id`, `draft.created_at`
     /// on `EmailDraft | UserDraft`), lifting `T` to `Option<T>` when some variants are optional.
@@ -978,6 +1048,9 @@ impl Lowerer {
                 return Ok(None);
             };
             let Some(fmeta) = dc_meta.fields.iter().find(|f| f.py_name == field_py) else {
+                if self.python_mode {
+                    continue;
+                }
                 return Ok(None);
             };
             let fty = fmeta.ty.clone();
@@ -995,6 +1068,11 @@ impl Lowerer {
             return Ok(None);
         };
         let dafny_method = sanitize_ident(field_py);
+        let supported = variant_fields
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        let requires = Self::accessor_precondition(&supported, member_types.len());
 
         let mut chain: Option<Expr> = None;
         for (dc_name, dafny_field, fty) in variant_fields.into_iter().rev() {
@@ -1028,7 +1106,7 @@ impl Lowerer {
             name: dafny_method.clone(),
             params: Vec::new(),
             ret_ty: ret_ty.clone(),
-            requires: Vec::new(),
+            requires,
             requires_locs: Vec::new(),
             ensures: Vec::new(),
             ensures_locs: Vec::new(),
@@ -1064,7 +1142,8 @@ impl Lowerer {
         };
         let member_types = self.unions[uidx].member_types.clone();
 
-        // Check every member is a dataclass with `@property def prop_py(self) -> R`.
+        let mut supported = Vec::new();
+        // Track the dataclasses with `@property def prop_py(self) -> R`.
         let mut common_ret_ty: Option<Type> = None;
         let mut any_assume_pure_or_unsupported = false;
 
@@ -1076,8 +1155,12 @@ impl Lowerer {
                 return Ok(None);
             };
             let Some(method_meta) = dc_meta.methods.get(prop_py).cloned() else {
+                if self.python_mode {
+                    continue;
+                }
                 return Ok(None);
             };
+            supported.push(dc_name.clone());
             if !method_meta.is_property {
                 return Ok(None);
             }
@@ -1151,10 +1234,7 @@ impl Lowerer {
         } else {
             // Pure dispatch across each variant's property.
             let mut chain: Option<Expr> = None;
-            for mty in member_types.iter().rev() {
-                let Type::Dataclass(dc_name) = mty else {
-                    unreachable!()
-                };
+            for dc_name in supported.iter().rev() {
                 let (m_dafny, _, _) = self.ensure_dataclass_method(dc_name, prop_py)?;
                 let unwrapped = Expr::UnionUnwrap {
                     target: Box::new(Expr::This),
@@ -1185,7 +1265,7 @@ impl Lowerer {
                 name: dafny_prop.clone(),
                 params: Vec::new(),
                 ret_ty: ret_ty.clone(),
-                requires: Vec::new(),
+                requires: Self::accessor_precondition(&supported, member_types.len()),
                 requires_locs: Vec::new(),
                 ensures: Vec::new(),
                 ensures_locs: Vec::new(),
@@ -1386,8 +1466,56 @@ impl Lowerer {
     }
 }
 
-/// Only recognize the exact rejection path we can prove is unreachable.
-fn nonnegative_guard(hook: &py::StmtFunctionDef) -> Option<&str> {
+/// Keep inferred checks in the pure integer subset. In particular a guard
+/// must not execute a property, a user-defined comparison or a method call.
+fn guard_operand(expr: &py::Expr, meta: &DataclassMeta, record: &str) -> Option<String> {
+    match expr {
+        py::Expr::Attribute(a) if matches!(a.value.as_ref(), py::Expr::Name(n) if n.id.as_str() == "self") =>
+        {
+            let field = meta
+                .fields
+                .iter()
+                .find(|f| f.py_name == a.attr.as_str() && f.ty == Type::Int)?;
+            Some(format!("{record}.{}", field.name))
+        }
+        py::Expr::NumberLiteral(n) => match &n.value {
+            py::Number::Int(i) => Some(i.to_string()),
+            _ => None,
+        },
+        py::Expr::UnaryOp(u) if u.op == py::UnaryOp::USub => {
+            Some(format!("(-{})", guard_operand(&u.operand, meta, record)?))
+        }
+        _ => None,
+    }
+}
+
+fn guard_test(expr: &py::Expr, meta: &DataclassMeta, record: &str) -> Option<String> {
+    let py::Expr::Compare(test) = expr else {
+        return None;
+    };
+    let mut clauses = Vec::new();
+    for (pair, op) in test.operands.windows(2).zip(&test.ops) {
+        let left = guard_operand(&pair[0], meta, record)?;
+        let right = guard_operand(&pair[1], meta, record)?;
+        let op = match op {
+            py::CmpOp::Lt => "<",
+            py::CmpOp::LtE => "<=",
+            py::CmpOp::Gt => ">",
+            py::CmpOp::GtE => ">=",
+            py::CmpOp::Eq => "==",
+            py::CmpOp::NotEq => "!=",
+            _ => return None,
+        };
+        clauses.push(format!("{left} {op} {right}"));
+    }
+    Some(clauses.join(" && "))
+}
+
+fn constructor_guards(
+    hook: &py::StmtFunctionDef,
+    meta: &DataclassMeta,
+    record: &str,
+) -> Option<String> {
     let params = &hook.parameters;
     let [param] = params.args.as_slice() else {
         return None;
@@ -1402,45 +1530,40 @@ fn nonnegative_guard(hook: &py::StmtFunctionDef) -> Option<&str> {
     {
         return None;
     }
-    let body = if hook.body.first().is_some_and(is_docstring_stmt) {
-        &hook.body[1..]
-    } else {
-        &hook.body[..]
-    };
-    let [py::Stmt::If(branch)] = body else {
-        return None;
-    };
-    let py::Expr::Compare(test) = branch.test.as_ref() else {
-        return None;
-    };
-    let py::Expr::Attribute(field) = &test.operands[0] else {
-        return None;
-    };
-    if !branch.elif_else_clauses.is_empty()
-        || !matches!(field.value.as_ref(), py::Expr::Name(n) if n.id.as_str()=="self")
-        || test.ops.len() != 1
-        || test.ops[0] != py::CmpOp::Lt
-        || !matches!(test.comparators().first(), Some(py::Expr::NumberLiteral(n)) if matches!(&n.value, py::Number::Int(i) if i.to_string()=="0"))
-    {
-        return None;
+    let mut guards = Vec::new();
+    for stmt in &hook.body {
+        match stmt {
+            py::Stmt::Assert(a)
+                if a.msg
+                    .as_deref()
+                    .is_none_or(|m| matches!(m, py::Expr::StringLiteral(_))) =>
+            {
+                guards.push(guard_test(&a.test, meta, record)?);
+            }
+            py::Stmt::If(branch) if branch.elif_else_clauses.is_empty() => {
+                let [py::Stmt::Raise(raise)] = branch.body.as_ref() else {
+                    return None;
+                };
+                let py::Expr::Call(call) = raise.exc.as_deref()? else {
+                    return None;
+                };
+                if raise.cause.is_some()
+                    || !matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "ValueError")
+                    || !call.arguments.keywords.is_empty()
+                    || !matches!(
+                        call.arguments.args.as_ref(),
+                        [] | [py::Expr::StringLiteral(_)]
+                    )
+                {
+                    return None;
+                }
+                guards.push(format!("!({})", guard_test(&branch.test, meta, record)?));
+            }
+            _ if is_docstring_stmt(stmt) => (),
+            _ => return None,
+        }
     }
-    let [py::Stmt::Raise(raise)] = branch.body.as_ref() else {
-        return None;
-    };
-    let py::Expr::Call(call) = raise.exc.as_deref()? else {
-        return None;
-    };
-    if raise.cause.is_some()
-        || !matches!(call.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="ValueError")
-        || !call.arguments.keywords.is_empty()
-        || !matches!(
-            call.arguments.args.as_ref(),
-            [] | [py::Expr::StringLiteral(_)]
-        )
-    {
-        return None;
-    }
-    Some(field.attr.as_str())
+    (!guards.is_empty()).then(|| guards.join(" && "))
 }
 
 impl Lowerer {
@@ -1477,37 +1600,45 @@ impl Lowerer {
                 "expected a dataclass without base classes or extra decorators",
             ));
         }
-        let disabled = matches!(&class.decorator_list[0].expression,py::Expr::Call(dec) if dec.arguments.keywords.iter().any(|kw| kw.arg.is_none() ||
-                kw.arg.as_deref()==Some("init") && !matches!(&kw.value,py::Expr::BooleanLiteral(b) if b.value)));
+        let disabled = match &class.decorator_list[0].expression {
+            py::Expr::Call(dec) => dec.arguments.keywords.iter().any(|kw| {
+                kw.arg.is_none()
+                    || kw.arg.as_deref() == Some("init")
+                        && !matches!(&kw.value, py::Expr::BooleanLiteral(b) if b.value)
+            }),
+            _ => false,
+        };
         if disabled || meta.fields.iter().any(|field| !field.init) {
             return Err(unsupported("custom or disabled __init__"));
         }
+        let name = self.fresh_local_name(env, "post_init_value");
         let mut guard = None;
         for stmt in &class.body {
             match stmt {
-                py::Stmt::FunctionDef(f) if f.name.as_str()=="__post_init__" && guard.is_none() => {
-                    let field = nonnegative_guard(f)
-                        .and_then(|name| meta.fields.iter().find(|field| field.py_name==name && field.ty==Type::Int))
-                        .ok_or_else(||unsupported("unrecognized __post_init__ guard"))?;
-                    guard = Some(&field.name);
+                py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && guard.is_none() => {
+                    guard = Some(constructor_guards(f, meta, &name)
+                        .ok_or_else(|| unsupported("unrecognized __post_init__ guard"))?);
                 }
-                py::Stmt::FunctionDef(f) if matches!(f.name.as_str(),"__init__"|"__post_init__"|"__new__"|"__setattr__"|"__getattribute__") => return Err(unsupported(f.name.as_str())),
+                py::Stmt::FunctionDef(f)
+                    if matches!(f.name.as_str(), "__init__" | "__post_init__" | "__new__" | "__setattr__" | "__getattribute__") =>
+                {
+                    return Err(unsupported(f.name.as_str()));
+                }
                 py::Stmt::FunctionDef(_) | py::Stmt::Pass(_) => (),
-                py::Stmt::AnnAssign(a) if matches!(a.target.as_ref(),py::Expr::Name(n) if !n.id.as_str().starts_with("__")) => (),
-                py::Stmt::Assign(a) if a.targets.iter().all(|target|matches!(target,py::Expr::Name(n) if !n.id.as_str().starts_with("__"))) => (),
+                py::Stmt::AnnAssign(a) if matches!(a.target.as_ref(), py::Expr::Name(n) if !n.id.as_str().starts_with("__")) => (),
+                py::Stmt::Assign(a) if a.targets.iter().all(|target| matches!(target, py::Expr::Name(n) if !n.id.as_str().starts_with("__"))) => (),
                 _ if is_docstring_stmt(stmt) => (),
                 _ => return Err(unsupported("dynamic class body or assigned hook")),
             }
         }
-        let Some(field) = guard else {
+        let Some(guard) = guard else {
             return Ok(value);
         };
-        let name = self.fresh_local_name(env, "post_init_value");
         Ok(Expr::Let {
             var: name.clone(),
             val: Box::new(value),
             body: Box::new(Expr::Assert {
-                expr: format!("{name}.{field} >= 0"),
+                expr: guard,
                 loc: Some(self.loc_at(module, line)),
                 body: Box::new(Expr::Var(name)),
             }),

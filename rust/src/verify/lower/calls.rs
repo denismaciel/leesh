@@ -19,6 +19,15 @@ impl Lowerer {
         if let py::Expr::Attribute(attr) = call.func.as_ref() {
             let method = attr.attr.as_str();
 
+            if self.python_mode
+                && let Some(ResolvedSymbol::Function {
+                    module: def_mod,
+                    stmt_idx,
+                }) = self.workspace_member(module, attr, env)?
+            {
+                return self.qualified_call(module, &def_mod, stmt_idx, call, env, line);
+            }
+
             // Module-qualified stdlib calls like `math.ceil(x)`, `dataclasses.replace(...)`,
             // `datetime.timedelta(...)`, `decimal.Decimal(...)`
             if let py::Expr::Name(mod_alias) = attr.value.as_ref()
@@ -51,6 +60,20 @@ impl Lowerer {
                 }
                 if real_mod == "uuid" && method == "uuid5" {
                     return self.lower_uuid5_call(module, call, env, line);
+                }
+            }
+
+            if self.python_mode
+                && let Some(ty) = self.imported_class(module, &call.func, env)?
+            {
+                match ty {
+                    Type::Dataclass(name) => {
+                        return self.lower_record_ctor(module, line, env, &name, &call.arguments);
+                    }
+                    Type::Enum(name) => {
+                        return self.lower_enum_cast_call(module, &name, call, env, line);
+                    }
+                    _ => unreachable!(),
                 }
             }
 
@@ -459,6 +482,18 @@ impl Lowerer {
                     self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 if sep_ty == Type::Str {
                     let arg0 = &call.arguments.args[0];
+                    if let py::Expr::Generator(g) = arg0 {
+                        let (xs, ty) = self.generator_sequence(module, g, env, line)?;
+                        let xs =
+                            self.coerce_expr(xs, &ty, &Type::Seq(Box::new(Type::Str)), line)?;
+                        return Ok((
+                            Expr::JoinStr {
+                                sep: Box::new(sep_expr),
+                                xs: Box::new(xs),
+                            },
+                            Type::Str,
+                        ));
+                    }
                     // `" ".join(x.split())`
                     if matches!(&sep_expr, Expr::StrLit(s) if s == " ")
                         && let py::Expr::Call(split_call) = arg0
@@ -516,6 +551,30 @@ impl Lowerer {
                 return Ok((Expr::Strip(Box::new(s_expr)), Type::Str));
             }
 
+            if self.python_mode && method == "isascii" && call.arguments.is_empty() {
+                let (s, ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s = self.coerce_expr(s, &ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Call {
+                        callee: "PyAscii".into(),
+                        args: vec![s],
+                    },
+                    Type::Bool,
+                ));
+            }
+            // The legacy model is ASCII-only. Prove this at each call instead
+            // of pretending that Unicode case conversion is length-preserving.
+            let check_ascii = |s: Expr, checked: bool| {
+                if checked {
+                    Expr::Call {
+                        callee: "PyCheckedAscii".into(),
+                        args: vec![s],
+                    }
+                } else {
+                    s
+                }
+            };
+
             // `s.strip().casefold()` -> `StripCasefold(s)`
             if method == "casefold"
                 && call.arguments.args.is_empty()
@@ -529,6 +588,12 @@ impl Lowerer {
                 let (s_expr, s_ty) =
                     self.lower_expr(module, &inner_attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
+                if self.python_mode {
+                    return Ok((
+                        Expr::Casefold(Box::new(Expr::Strip(Box::new(check_ascii(s_expr, true))))),
+                        Type::Str,
+                    ));
+                }
                 return Ok((Expr::StripCasefold(Box::new(s_expr)), Type::Str));
             }
 
@@ -539,7 +604,10 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((Expr::Casefold(Box::new(s_expr)), Type::Str));
+                return Ok((
+                    Expr::Casefold(Box::new(check_ascii(s_expr, self.python_mode))),
+                    Type::Str,
+                ));
             }
 
             // `s.lower()` -> `Lower(s)`
@@ -549,7 +617,10 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((Expr::Lower(Box::new(s_expr)), Type::Str));
+                return Ok((
+                    Expr::Lower(Box::new(check_ascii(s_expr, self.python_mode))),
+                    Type::Str,
+                ));
             }
 
             // `s.upper()` -> `Upper(s)`
@@ -559,7 +630,56 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((Expr::Upper(Box::new(s_expr)), Type::Str));
+                return Ok((
+                    Expr::Upper(Box::new(check_ascii(s_expr, self.python_mode))),
+                    Type::Str,
+                ));
+            }
+
+            if self.python_mode
+                && matches!(method, "lstrip" | "rstrip")
+                && call.arguments.is_empty()
+            {
+                let (s, ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let s = self.coerce_expr(s, &ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Call {
+                        callee: "PyTrim".into(),
+                        args: vec![s, Expr::BoolLit(method == "lstrip")],
+                    },
+                    Type::Str,
+                ));
+            }
+            if self.python_mode
+                && call.arguments.keywords.is_empty()
+                && ((method == "split" && call.arguments.args.len() <= 1)
+                    || (method == "partition" && call.arguments.args.len() == 1))
+            {
+                let (s, ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let mut args = vec![self.coerce_expr(s, &ty, &Type::Str, line)?];
+                let callee = if let Some(sep) = call.arguments.args.first() {
+                    let (value, ty) = self.lower_expr(module, sep, env, Some(&Type::Str))?;
+                    args.push(self.coerce_expr(value, &ty, &Type::Str, line)?);
+                    if method == "partition" {
+                        "PyPartition"
+                    } else {
+                        "PySplit"
+                    }
+                } else {
+                    "PySplitWords"
+                };
+                let ty = if method == "partition" {
+                    Type::Tuple(vec![Type::Str; 3])
+                } else {
+                    Type::Seq(Box::new(Type::Str))
+                };
+                return Ok((
+                    Expr::Call {
+                        callee: callee.into(),
+                        args,
+                    },
+                    ty,
+                ));
             }
 
             // `s.rstrip(chars)` -> `Rstrip(s, chars)`
@@ -688,7 +808,10 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 if s_ty == Type::Str {
-                    return Ok((Expr::IsAlnum(Box::new(s_expr)), Type::Bool));
+                    return Ok((
+                        Expr::IsAlnum(Box::new(check_ascii(s_expr, self.python_mode))),
+                        Type::Bool,
+                    ));
                 }
             }
 
@@ -1652,18 +1775,7 @@ impl Lowerer {
                         ));
                     }
                     if let py::Expr::Generator(gen_expr) = arg {
-                        if gen_expr.generators.len() != 1 {
-                            return Err(VerifyError::new(format!(
-                                "line {line}: multi-generator `{callee_name}(...)` is not supported"
-                            )));
-                        }
-                        return self.lower_seq_comp(
-                            module,
-                            &gen_expr.generators[0],
-                            &gen_expr.elt,
-                            env,
-                            line,
-                        );
+                        return self.generator_sequence(module, gen_expr, env, line);
                     }
                     let (inner_expr, inner_ty) = self.lower_expr(module, arg, env, expected_ty)?;
                     if matches!(inner_ty, Type::Seq(_)) {
@@ -1774,7 +1886,12 @@ impl Lowerer {
                 return self.lower_any_all_call(module, gen_expr, false, env, line);
             }
             "len" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
-                let (arg_expr, _) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                let (arg_expr, ty) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
+                if let Some(length) =
+                    self.container_union_cases(&arg_expr, &ty, Some(self.loc_at(module, line)))
+                {
+                    return Ok((length, Type::Int));
+                }
                 return Ok((Expr::Len(Box::new(arg_expr)), Type::Int));
             }
             "int" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
@@ -2164,6 +2281,82 @@ impl Lowerer {
         }
     }
 
+    /// Python accepts tuples and PEP 604 unions as classinfo. Keep those
+    /// separate from value unions, whose variants must be tested individually.
+    fn isinstance_targets(
+        &mut self,
+        module: &str,
+        ty: &py::Expr,
+        subject: &Type,
+        env: &LocalEnv,
+    ) -> Result<Vec<Type>, VerifyError> {
+        let mut pending = vec![(ty, false)];
+        let mut targets = Vec::new();
+        while let Some((node, inside_union)) = pending.pop() {
+            match node {
+                py::Expr::Tuple(t) if !inside_union => {
+                    pending.extend(t.elts.iter().rev().map(|elt| (elt, false)));
+                }
+                py::Expr::BinOp(b) if b.op == py::Operator::BitOr => {
+                    pending.push((&b.right, true));
+                    pending.push((&b.left, true));
+                }
+                py::Expr::NoneLiteral(_) if inside_union => targets.push(Type::NoneOnly),
+                py::Expr::Name(n)
+                    if self.python_mode && matches!(n.id.as_str(), "list" | "dict") =>
+                {
+                    if env.vars.contains_key(n.id.as_str())
+                        || self.loader.resolve_symbol(module, n.id.as_str())?.is_some()
+                    {
+                        return Err(self.err_node(
+                            module,
+                            node.range(),
+                            "shadowed runtime container class",
+                        ));
+                    }
+                    let inner = match subject {
+                        Type::Option(t) => t.as_ref(),
+                        other => other,
+                    };
+                    let spec = match inner {
+                        Type::Union(name) => self.union_indices.get(name).map(|&i| &self.unions[i]),
+                        _ => None,
+                    };
+                    let Some(spec) = spec.filter(|s| s.concrete_containers) else {
+                        return Err(self.err_node(module, node.range(),
+                            "runtime list/dict test requires a union with explicit list/dict variants"));
+                    };
+                    targets.extend(
+                        spec.member_types
+                            .iter()
+                            .filter(|t| {
+                                matches!(
+                                    (n.id.as_str(), t),
+                                    ("list", Type::Seq(_)) | ("dict", Type::Map(_, _))
+                                )
+                            })
+                            .cloned(),
+                    );
+                }
+                _ => {
+                    let target = self.lower_type(module, node)?;
+                    if self.python_mode
+                        && (!matches!(node, py::Expr::Name(_) | py::Expr::Attribute(_))
+                            || matches!(target, Type::Union(_) | Type::Option(_) | Type::Opaque(_)))
+                    {
+                        return Err(self.err_node(
+                            module,
+                            node.range(),
+                            "unsupported runtime isinstance target",
+                        ));
+                    }
+                    targets.push(target);
+                }
+            }
+        }
+        Ok(targets)
+    }
+
     pub(super) fn lower_isinstance(
         &mut self,
         module: &str,
@@ -2173,17 +2366,14 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         let (obj_expr, obj_ty) = self.lower_expr(module, obj_ast, env, None)?;
-        let target_tys: Vec<Type> = match ty_ast {
-            py::Expr::Tuple(t) => {
-                let mut v = Vec::with_capacity(t.elts.len());
-                for e in &t.elts {
-                    v.push(self.lower_type(module, e)?);
-                }
-                v
-            }
-            other => vec![self.lower_type(module, other)?],
+        let target_tys = self.isinstance_targets(module, ty_ast, &obj_ty, env)?;
+        // A constant type-test result must not discard constructor checks.
+        let (obj_expr, binding) = if self.python_mode && !is_cheap_scrutinee(&obj_expr) {
+            let name = self.fresh_local_name(env, "checked_subject");
+            (Expr::Var(name.clone()), Some((name, obj_expr)))
+        } else {
+            (obj_expr, None)
         };
-
         let mut checks = Vec::with_capacity(target_tys.len());
         for tty in target_tys {
             let check = self.build_isinstance_check(&obj_expr, &obj_ty, &tty, line)?;
@@ -2196,6 +2386,13 @@ impl Lowerer {
                 op: BinOp::Or,
                 left: Box::new(acc),
                 right: Box::new(next),
+            };
+        }
+        if let Some((var, val)) = binding {
+            acc = Expr::Let {
+                var,
+                val: Box::new(val),
+                body: Box::new(acc),
             };
         }
         Ok((acc, Type::Bool))
@@ -2221,12 +2418,30 @@ impl Lowerer {
         target_ty: &Type,
         _line: usize,
     ) -> Result<Expr, VerifyError> {
+        if self.python_mode && matches!(obj_ty, Type::Opaque(_)) {
+            return Err(VerifyError::new(format!(
+                "line {_line}: cannot determine the runtime class of an opaque value"
+            )));
+        }
+        if matches!(obj_ty, Type::Option(_)) && *target_ty == Type::NoneOnly {
+            return Ok(Expr::OptionIsNone(Box::new(obj_expr.clone())));
+        }
         if self.is_python_subtype(obj_ty, target_ty) {
             return Ok(Expr::BoolLit(true));
         }
         match obj_ty {
             Type::Union(union_name) => {
                 if let Some(&uidx) = self.union_indices.get(union_name) {
+                    if self.python_mode
+                        && self.unions[uidx]
+                            .member_types
+                            .iter()
+                            .any(|m| matches!(m, Type::Opaque(_)))
+                    {
+                        return Err(VerifyError::new(format!(
+                            "line {_line}: cannot determine the runtime class of an opaque union member"
+                        )));
+                    }
                     let matching: Vec<Expr> = self.unions[uidx]
                         .member_types
                         .iter()
@@ -2290,10 +2505,11 @@ impl Lowerer {
                 let obj_ast = &call.arguments.args[0];
                 let ty_ast = &call.arguments.args[1];
                 if let Some(path) = expr_path(obj_ast)
-                    && !matches!(ty_ast, py::Expr::Tuple(_))
                     && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
-                    && let Ok(target_ty) = self.lower_type(module, ty_ast)
+                    && let Ok(targets) = self.isinstance_targets(module, ty_ast, &obj_ty, orig_env)
+                    && let [target] = targets.as_slice()
                 {
+                    let target_ty = target.clone();
                     match obj_ty {
                         Type::Union(union_name) => {
                             if let Some(&uidx) = self.union_indices.get(&union_name) {
@@ -2395,9 +2611,9 @@ impl Lowerer {
                 let obj_ast = &call.arguments.args[0];
                 let ty_ast = &call.arguments.args[1];
                 if let Some(path) = expr_path(obj_ast)
-                    && !matches!(ty_ast, py::Expr::Tuple(_))
                     && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
-                    && let Ok(target_ty) = self.lower_type(module, ty_ast)
+                    && let Ok(target_tys) =
+                        self.isinstance_targets(module, ty_ast, &obj_ty, orig_env)
                 {
                     match obj_ty {
                         Type::Union(union_name) => {
@@ -2406,7 +2622,7 @@ impl Lowerer {
                                     .excluded_variants
                                     .entry(path.clone())
                                     .or_default()
-                                    .insert(target_ty);
+                                    .extend(target_tys);
                                 let excluded = &target_env.excluded_variants[&path];
                                 let remaining: Vec<Type> = self.unions[uidx]
                                     .member_types
@@ -2436,7 +2652,7 @@ impl Lowerer {
                                     .excluded_variants
                                     .entry(path)
                                     .or_default()
-                                    .insert(target_ty);
+                                    .extend(target_tys);
                             }
                         }
                         _ => {}
@@ -2783,6 +2999,27 @@ impl Lowerer {
             }
         };
 
+        if self.python_mode
+            && !input_is_set
+            && elem_ty == Type::Int
+            && call.arguments.keywords.is_empty()
+        {
+            let pm = self.loader.get(module);
+            if env.vars.contains_key("sorted")
+                || pm.functions.contains_key("sorted")
+                || pm.imports.contains_key("sorted")
+                || pm.constants.contains_key("sorted")
+            {
+                return Err(self.err_at(module, line, "shadowed builtin sorted"));
+            }
+            return Ok((
+                Expr::Call {
+                    callee: "PySortInts".into(),
+                    args: vec![iter_expr],
+                },
+                Type::Seq(Box::new(Type::Int)),
+            ));
+        }
         enum SortReverse {
             Const(bool),
             Dynamic(Expr),
@@ -3270,7 +3507,23 @@ impl Lowerer {
         }
         let (target_expr, target_ty) =
             self.lower_expr(module, &call.arguments.args[0], env, None)?;
-        let Type::Dataclass(ref dc_name) = target_ty else {
+        let variants = match &target_ty {
+            Type::Dataclass(_) => vec![target_ty.clone()],
+            Type::Union(name) if self.python_mode => {
+                self.unions[self.union_indices[name]].member_types.clone()
+            }
+            _ => Vec::new(),
+        };
+        let mut records = Vec::new();
+        for variant in &variants {
+            if let Type::Dataclass(name) = variant
+                && let Some(meta) = self.dataclass_meta.get(name)
+            {
+                records.push((name, meta.clone()));
+            }
+        }
+        let Some((dc_name, meta)) = records.first().filter(|_| records.len() == variants.len())
+        else {
             return Err(self.err_at(
                 module,
                 line,
@@ -3280,7 +3533,6 @@ impl Lowerer {
                 ),
             ));
         };
-        let meta = self.dataclass_meta[dc_name].clone();
         let mut updates = Vec::with_capacity(call.arguments.keywords.len());
         for kw in &call.arguments.keywords {
             let Some(field_py) = kw.arg.as_deref() else {
@@ -3297,16 +3549,75 @@ impl Lowerer {
                     format!("dataclass `{dc_name}` has no field `{field_py}`"),
                 ));
             };
+            if records.iter().skip(1).any(|(_, other)| {
+                !other.fields.iter().any(|f| {
+                    f.py_name == field_py && f.ty == field_meta.ty && f.name == field_meta.name
+                })
+            }) {
+                return Err(self.err_at(module, line, format!(
+                    "`dataclasses.replace` requires a common field `{field_py}` of the same type on every variant"
+                )));
+            }
             let (val_e, val_ty) = self.lower_expr(module, &kw.value, env, Some(&field_meta.ty))?;
             let val_e = self.coerce_expr(val_e, &val_ty, &field_meta.ty, line)?;
             updates.push((field_meta.name.clone(), val_e));
         }
-        let value = Expr::DatatypeUpdate {
-            target: Box::new(target_expr),
-            updates,
+        let Type::Union(union_name) = &target_ty else {
+            let value = Expr::DatatypeUpdate {
+                target: Box::new(target_expr),
+                updates,
+            };
+            return Ok((
+                self.checked_construction(module, line, env, meta, value)?,
+                target_ty,
+            ));
         };
+        // Dispatch by the original variant and re-run its constructor checks.
+        // The target is evaluated once, and only the selected update executes.
+        let mut name = self.fresh_local_name(env, "replacement_source");
+        let mut vars = Vec::new();
+        let mut uses_this = false;
+        for (_, value) in &updates {
+            collect_free_vars(value, &HashSet::new(), &mut vars, &mut uses_this);
+        }
+        while vars.contains(&name) {
+            name.push('_');
+        }
+        let mut chain = None;
+        for (dc, meta) in records.into_iter().rev() {
+            let original = Expr::UnionUnwrap {
+                target: Box::new(Expr::Var(name.clone())),
+                union_name: union_name.clone(),
+                ctor_name: dc.clone(),
+                field_name: String::new(),
+                is_merged: false,
+            };
+            let value = Expr::DatatypeUpdate {
+                target: Box::new(original),
+                updates: updates.clone(),
+            };
+            let checked = self.checked_construction(module, line, env, &meta, value)?;
+            let result =
+                self.coerce_expr(checked, &Type::Dataclass(dc.clone()), &target_ty, line)?;
+            chain = Some(match chain {
+                None => result,
+                Some(other) => Expr::If {
+                    cond: Box::new(Expr::UnionVariantTest {
+                        target: Box::new(Expr::Var(name.clone())),
+                        union_name: union_name.clone(),
+                        ctor_name: dc.clone(),
+                    }),
+                    then_br: Box::new(result),
+                    else_br: Box::new(other),
+                },
+            });
+        }
         Ok((
-            self.checked_construction(module, line, env, &meta, value)?,
+            Expr::Let {
+                var: name,
+                val: Box::new(target_expr),
+                body: Box::new(chain.expect("nonempty dataclass union")),
+            },
             target_ty,
         ))
     }

@@ -724,16 +724,57 @@ impl Lowerer {
             };
         }
 
+        // Preserve the Python container class only for directly spelled, closed
+        // scalar/list/dict unions. Flattening arbitrary aliases loses this information.
+        let direct_containers = self.python_mode
+            && exprs.iter().all(|e| match e {
+                py::Expr::NoneLiteral(_) => true,
+                py::Expr::Name(n) => matches!(n.id.as_str(), "int" | "str" | "bool" | "float"),
+                py::Expr::Subscript(s) => matches!(s.value.as_ref(), py::Expr::Name(n)
+                    if matches!(n.id.as_str(), "list" | "dict")
+                    && matches!(self.loader.resolve_symbol(module, n.id.as_str()), Ok(None))),
+                _ => false,
+            });
         let mut has_none = false;
         let mut non_none = Vec::new();
         for e in exprs {
+            let start = non_none.len();
             self.collect_flattened_union_member(module, e, &mut has_none, &mut non_none)?;
+            // A recursive PEP 695 alias refers to the entire nullable type, not
+            // just its non-null union. Only replace direct self references.
+            if direct_containers
+                && let Some(alias) = &preferred_name
+                && self
+                    .resolving_type_aliases
+                    .contains(&(module.to_owned(), alias.clone()))
+                && let py::Expr::Subscript(sub) = e
+                && let Some(py::Expr::Name(child)) = unpack_subscript_tuple(&sub.slice).last()
+                && child.id.as_str() == alias
+                && let Some(Type::Seq(ty) | Type::Map(_, ty)) = non_none.get_mut(start)
+                && matches!(ty.as_ref(), Type::Opaque(name) if name == alias)
+            {
+                let inner = Type::Union(alias.clone());
+                **ty = if non_none_exprs.len() < exprs.len() {
+                    Type::Option(Box::new(inner))
+                } else {
+                    inner
+                };
+            }
         }
+        let concrete_containers = direct_containers
+            && non_none
+                .iter()
+                .any(|ty| matches!(ty, Type::Seq(_) | Type::Map(_, _)));
         let base = match non_none.len() {
             0 => return Ok(Type::NoneOnly),
             1 => non_none.into_iter().next().unwrap(),
             _ => {
                 if let Some(&existing_idx) = self.union_by_members.get(&non_none) {
+                    if self.unions[existing_idx].concrete_containers != concrete_containers {
+                        return Err(VerifyError::new(
+                            "ambiguous runtime classes for erased union containers",
+                        ));
+                    }
                     Type::Union(self.unions[existing_idx].name.clone())
                 } else {
                     let union_name = preferred_name.unwrap_or_else(|| {
@@ -743,9 +784,15 @@ impl Lowerer {
                             .collect::<Vec<_>>()
                             .join("_or_")
                     });
+                    if self.python_mode && self.union_indices.contains_key(&union_name) {
+                        return Err(VerifyError::new(format!(
+                            "conflicting union definitions for `{union_name}`"
+                        )));
+                    }
                     if !self.union_indices.contains_key(&union_name) {
                         let idx = self.unions.len();
                         self.unions.push(UnionSpec {
+                            concrete_containers,
                             name: union_name.clone(),
                             member_types: non_none.clone(),
                         });
@@ -1495,6 +1542,36 @@ impl Lowerer {
                     .collect();
                 return Ok(Expr::SeqLit(elts));
             }
+        }
+        // A homogeneous sequence of one dataclass variant can be used as a
+        // sequence of its union. Bind the input once, preserving order and length.
+        if let (Type::Seq(src), Type::Seq(dst)) = (actual, expected)
+            && matches!(src.as_ref(), Type::Dataclass(_))
+            && matches!(dst.as_ref(), Type::Union(_))
+        {
+            if let Expr::SeqLit(items) = expr {
+                return items
+                    .into_iter()
+                    .map(|item| self.coerce_expr(item, src, dst, line))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Expr::SeqLit);
+            }
+            let source = "variant_items".to_string();
+            let index = "variant_index".to_string();
+            let item = Expr::Index {
+                target: Box::new(Expr::Var(source.clone())),
+                index: Box::new(Expr::Var(index.clone())),
+            };
+            let widened = self.coerce_expr(item, src, dst, line)?;
+            return Ok(Expr::Let {
+                var: source.clone(),
+                val: Box::new(expr),
+                body: Box::new(Expr::SeqMap {
+                    idx_var: index,
+                    len: Box::new(Expr::Len(Box::new(Expr::Var(source)))),
+                    body: Box::new(widened),
+                }),
+            });
         }
         // Optional lifting (`None` -> `None`, `T` -> `Some(T)` including coercible `T`).
         if let Type::Option(inner) = expected {

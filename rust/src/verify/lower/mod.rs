@@ -46,11 +46,13 @@ impl std::error::Error for VerifyError {}
 mod calls;
 mod class;
 mod comprehensions;
+mod domains;
 mod expr;
 mod helpers;
 mod imports;
 mod inspect;
 mod method_stmt;
+mod mutations;
 mod selection;
 pub use selection::Selection;
 mod stmt;
@@ -118,6 +120,8 @@ struct FnParamMeta {
 
 #[derive(Debug, Clone)]
 struct UnionSpec {
+    // Seq and Map alone cannot distinguish list/dict from tuple/Sequence/Mapping.
+    concrete_containers: bool,
     name: String,
     member_types: Vec<Type>,
 }
@@ -631,6 +635,7 @@ pub(super) fn lower_selected(
     let mut lowerer = Lowerer::new(loader, target_module);
     lowerer.python_mode = mode != Selection::Contracts;
     let mut report = lowerer.run(rel_module_no_ext, source_rel_path)?;
+    report.ir.prelude.python_proof = mode != Selection::Contracts;
     for name in targets {
         let f = report
             .ir
@@ -1101,7 +1106,8 @@ impl Lowerer {
             return Ok(true);
         }
         let key = (module.to_string(), py_name.to_string());
-        if self.seeded_verify_fns.contains(&key)
+        if self.python_mode
+            || self.seeded_verify_fns.contains(&key)
             || fn_spec.verify
             || !fn_spec.ensures.is_empty()
             || !fn_spec.requires.is_empty()
@@ -1698,6 +1704,7 @@ impl Lowerer {
                     | "setdefault"
                     | "fromkeys"
                     | "append"
+                    | "extend"
                     | "add"
                     | "update"
                     | "intersection"
@@ -1934,6 +1941,15 @@ impl Lowerer {
             (func, def_line, fn_spec)
         };
 
+        if self.python_mode
+            && let Some(range) = self.loader.get(module).dynamic_import(&func)
+        {
+            return Err(self.err_node(
+                module,
+                range,
+                format!("dynamic import in `{py_name}` cannot be resolved statically"),
+            ));
+        }
         if func.is_async {
             return Err(self.err_at(
                 module,
@@ -2202,6 +2218,9 @@ impl Lowerer {
                 meta.module
             )));
         }
+        if self.python_mode {
+            mutations::validate(self, &meta.module, &func, None)?;
+        }
         let spec_ctx = self.build_spec_ctx(&meta.params, &meta.ret_ty, None);
         self.desugar_fn_spec(&mut fn_spec, &spec_ctx);
 
@@ -2328,7 +2347,8 @@ impl Lowerer {
             });
         }
 
-        let can_auto_stub_imported = meta.module != self.target_module
+        let can_auto_stub_imported = !self.python_mode
+            && meta.module != self.target_module
             && !fn_spec.verify
             && fn_spec.ensures.is_empty()
             && fn_spec.requires.is_empty()
@@ -2419,7 +2439,16 @@ impl Lowerer {
             })
         };
         let result = match result {
-            Ok(decl) => Ok(decl),
+            Ok(mut decl) => {
+                if self.python_mode
+                    && !self
+                        .seeded_verify_fns
+                        .contains(&(meta.module.clone(), func.name.as_str().to_string()))
+                {
+                    domains::infer(&mut decl);
+                }
+                Ok(decl)
+            }
             Err(_) if can_auto_stub_imported => {
                 // Roll back partial helpers / transitive worklist entries from the failed body.
                 self.helper_functions.truncate(saved_helpers_len);
@@ -2508,11 +2537,22 @@ impl Lowerer {
         let mut merged_variants: HashSet<(String, String)> = HashSet::new();
 
         for spec in &self.unions {
-            let can_merge = spec.member_types.iter().all(|t| {
-                matches!(t, Type::Dataclass(name) if !standalone_dcs.contains(name) && !merged_dc_names.contains(name))
-            }) && !has_conflicting_dataclass_fields(&spec.member_types, &self.dataclass_meta);
-
             let methods = self.union_methods.remove(&spec.name).unwrap_or_default();
+            // A synthesized accessor for a shared field (e.g. identity()) must
+            // not collide with a datatype destructor (identity) in Dafny.
+            let can_merge =
+                spec.member_types.iter().all(|t| {
+                    let Type::Dataclass(name) = t else {
+                        return false;
+                    };
+                    !standalone_dcs.contains(name)
+                        && !merged_dc_names.contains(name)
+                        && !self.dataclass_meta.get(name).is_some_and(|meta| {
+                            meta.fields
+                                .iter()
+                                .any(|field| methods.iter().any(|method| method.name == field.name))
+                        })
+                }) && !has_conflicting_dataclass_fields(&spec.member_types, &self.dataclass_meta);
 
             if can_merge {
                 let mut variants = Vec::new();

@@ -89,7 +89,7 @@ def test_python_test_proves_constructor_before_test_assertion(project: Project, 
         "def __post_init__(self): pass",
         "def __init__(self, value: int): pass",
         "__post_init__ = validate",
-        "def __post_init__(self):\n            if self.value <= 0: raise ValueError()",
+        "def __post_init__(self):\n            if not valid(self.value): raise ValueError()",
     ],
 )
 def test_unsupported_construction_is_blocked(project: Project, dafny: str, hook: str) -> None:
@@ -128,3 +128,41 @@ def test_contract_mode_keeps_existing_constructor_translation(project: Project) 
     assert result.returncode == 0, result.stdout + result.stderr
     text = (out / "example/domains/orders/core.dfy.gen").read_text()
     assert "Amount(x)" in text and "post_init_value" not in text
+
+
+@pytest.mark.parametrize(
+    ("expr", "valid"),
+    [("1", True), ("0", False), ("11", False)],
+)
+def test_inferred_integer_guard_and_assertion(
+    project: Project, dafny: str, expr: str, valid: bool
+) -> None:
+    project.write(
+        {
+            MODEL: """\
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Amount:
+                    value: int
+                    limit: int
+
+                    def __post_init__(self) -> None:
+                        if self.value <= 0:
+                            raise ValueError()
+                        assert -1 <= self.value <= self.limit
+            """,
+            CORE: f"""\
+                from example.domains.orders.model import Amount
+
+                def check() -> None:
+                    assert isinstance(Amount({expr}, 10), Amount)
+            """,
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output

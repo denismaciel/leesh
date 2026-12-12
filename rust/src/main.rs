@@ -94,6 +94,10 @@ enum Command {
     },
     /// Formally verify pure Python modules via Dafny 4.11 (experimental).
     #[command(after_long_help = "\
+Additional commands in the Python package (execute trusted Python):
+  leesh verify diff MODULE --allow-exec      Differential checks against the generated Dafny model
+  leesh verify state MODEL --allow-exec     Explore transition interleavings with TLA+ and TLC
+
 Directives (`#@` comments):
   #@ verify              Opt-in selective mode: verify marked functions/methods (+ callees)
   #@ requires <expr>     Precondition (Dafny syntax; `self.` rewritten to `this.` on methods)
@@ -141,6 +145,9 @@ enum VerifyCommand {
         /// Limit --auto or --python-tests to a top-level function in one file. Repeatable.
         #[arg(long = "function")]
         functions: Vec<String>,
+        /// Write Python verification results, assumptions and per-target diagnostics as JSON.
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         root: Option<PathBuf>,
         #[arg(long)]
@@ -219,6 +226,12 @@ enum VerifyCommand {
     },
     /// Mutate verified IR bodies and run Dafny to detect weak specifications (surviving mutants).
     Mutate {
+        /// Check whether Python properties detect changes in their implementations.
+        #[arg(long)]
+        python_tests: bool,
+        /// Limit --python-tests to one or more tests in a single file.
+        #[arg(long = "function", requires = "python_tests")]
+        functions: Vec<String>,
         paths: Vec<PathBuf>,
         #[arg(long)]
         root: Option<PathBuf>,
@@ -595,6 +608,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 auto,
                 python_tests,
                 functions,
+                report,
                 paths,
                 root,
                 out,
@@ -636,6 +650,7 @@ fn execute(command: Command) -> Result<u8, String> {
                     verify::lower::Selection::Contracts
                 },
                 &functions,
+                report.as_deref(),
             ),
             VerifyCommand::Inspect { paths, root } => {
                 verify::run_inspect(&verify::InspectOptions { paths, root })
@@ -680,6 +695,8 @@ fn execute(command: Command) -> Result<u8, String> {
                 })
             }
             VerifyCommand::Mutate {
+                python_tests,
+                functions,
                 paths,
                 root,
                 dafny,
@@ -690,6 +707,8 @@ fn execute(command: Command) -> Result<u8, String> {
                 fail_on_survivor,
                 auto_setup,
             } => verify::run_mutate(&verify::MutateOptions {
+                python_tests,
+                functions,
                 paths,
                 root,
                 dafny,

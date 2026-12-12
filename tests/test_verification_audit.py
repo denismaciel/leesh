@@ -1,0 +1,280 @@
+"""End-to-end guards on unmarked verification and its two cross-checks."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+
+import pytest
+from conftest import Project, binary_path
+
+from leesh.verify_diff import checked_main
+
+
+@pytest.fixture
+def dafny() -> str:
+    path = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not path:
+        pytest.skip("Dafny unavailable")
+    return path
+
+
+def test_audit_accounts_for_preconditions_and_blockers(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        from importlib import import_module as load
+
+        def late(name: str) -> int:
+            return load(name).number
+
+        #@ requires n >= 0
+        def step(n: int) -> int:
+            assert n + 1 > 0
+            return n + 1
+
+        def bad(n: int) -> int:
+            assert n > 0
+            return n
+
+        def plain(n: int) -> int:
+            return n
+    """
+        }
+    )
+    report = project.root / "audit.json"
+    result = project.run(
+        "verify", "check", "--auto", "--report", str(report), "--dafny", dafny, "logic.py"
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    audit = json.loads(report.read_text())
+    assert audit["assumptions"]
+    targets = {row["target"]: row for row in audit["targets"]}
+    assert targets["logic.py::late"]["status"] == "blocked"
+    assert "dynamic import" in targets["logic.py::late"]["diagnostic"]
+    assert targets["logic.py::plain"]["status"] == "empty"
+    assert targets["logic.py::bad"]["status"] == "failed"
+    step = targets["logic.py::step"]
+    assert step["status"] == "passed"
+    assert step["axioms"] == []
+    assert step["preconditions"][0]["requires"] == ["n >= 0"]
+
+
+def test_unguarded_unicode_is_not_silently_ascii(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        def safe(s: str) -> str:
+            return s.lower() if s.isascii() else s
+
+        def unsafe(s: str) -> str:
+            return s.lower()
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1
+    assert "PASS logic::safe" in result.stdout
+    assert "FAIL logic::unsafe" in result.stderr
+    assert "precondition" in result.stderr
+
+
+@pytest.mark.parametrize("strong", [True, False])
+def test_mutate_imported_implementation_without_changing_test(
+    project: Project, dafny: str, strong: bool
+) -> None:
+    assertion = "value == n + 1" if strong else "value == value"
+    project.write(
+        {
+            "logic.py": "def next_id(n: int) -> int:\n    return n + 1\n",
+            "test_logic.py": f"""\
+            from logic import next_id
+
+            def test_next(n: int) -> None:
+                value = next_id(n)
+                assert {assertion}
+        """,
+        }
+    )
+    result = project.run(
+        "verify",
+        "mutate",
+        "--python-tests",
+        "--function",
+        "test_next",
+        "--fail-on-survivor",
+        "--dafny",
+        dafny,
+        "test_logic.py",
+    )
+    assert result.returncode == (0 if strong else 1), result.stdout + result.stderr
+    assert ("next_id: 2/2 killed" if strong else "next_id: 0/2 killed") in result.stdout
+    assert "test_next:" not in result.stdout
+
+
+def test_diff_checks_real_compiled_models(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        def clean(s: str) -> str:
+            return " ".join(s.strip().replace("!", "x").split())
+
+        def arithmetic(n: int) -> int:
+            return n % -3
+
+        def left(s: str) -> str:
+            return s.lstrip()
+
+        def parts(s: str) -> tuple[str, str, str]:
+            return s.partition(" ")
+
+        def words(s: str) -> list[str]:
+            return s.split()
+
+        def slice_seq(xs: list[int], i: int, j: int) -> list[int]:
+            return xs[i:j]
+
+        def sort(values: list[int]) -> list[int]:
+            return sorted(values)
+    """
+        }
+    )
+    args = [str(project.root / "logic.py"), "--dafny", dafny, "--samples", "20"]
+    with pytest.raises(SystemExit):
+        checked_main(args, binary_path())
+    assert checked_main([*args, "--allow-exec"], binary_path()) == 0
+
+
+@pytest.mark.parametrize("correct", [True, False])
+def test_python_sort_property(project: Project, dafny: str, correct: bool) -> None:
+    expr = "sorted(xs)" if correct else "xs"
+    project.write(
+        {
+            "test_order.py": f"""\
+        from itertools import pairwise
+        from hypothesis import given, strategies as st
+
+        def sort(xs: list[int]) -> list[int]:
+            return {expr}
+
+        @given(st.lists(st.integers()))
+        def test_sort(xs: list[int]) -> None:
+            result = sort(xs)
+            assert len(result) == len(xs)
+            assert all(a <= b for a, b in pairwise(result))
+    """
+        }
+    )
+    result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_order.py")
+    assert result.returncode == (0 if correct else 1), result.stdout + result.stderr
+    if not correct:
+        assert "assertion might not hold" in result.stderr
+
+
+def test_sum_precondition_is_proved_at_call(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        def guarded(xs: list[int]) -> int:
+            if any(x < 1 for x in xs):
+                return 0
+            return sum(10 // x for x in xs if x < 20)
+
+        def unsafe(xs: list[int]) -> int:
+            return sum(10 // x for x in xs if x < 20)
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1
+    assert "PASS logic::guarded" in result.stdout
+    assert "FAIL logic::unsafe" in result.stderr
+    assert "precondition" in result.stderr
+
+
+def test_nested_quantifiers_and_generator_join(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "test_logic.py": """\
+        def test_nested(xs: list[int]) -> None:
+            assert all(x != y for x in xs for y in xs if x < y)
+
+        def test_join(s: str) -> None:
+            assert ",".join(x for x in [s]) == s
+    """
+        }
+    )
+    result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_logic.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_contradictory_preconditions_cannot_pass(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        #@ requires n > 4
+        #@ requires n <= 4
+        def unreachable(n: int) -> int:
+            assert n == 7
+            return n
+    """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1
+    assert "vacuous proof" in result.stderr
+
+
+def test_checked_helper_domains_never_restrict_selected_root(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "test_helpers.py": """\
+        def half(n: int) -> int:
+            assert n > 0
+            return 40 // n
+
+        def at(xs: list[int], i: int) -> int:
+            return xs[i]
+
+        def test_valid(n: int) -> None:
+            assert half(n * n + 1) >= 0
+            assert at([1, 2], -1) == 2
+
+        def test_invalid(n: int) -> None:
+            assert half(n) >= 0
+    """
+        }
+    )
+    args = ("verify", "check", "--dafny", dafny, "test_helpers.py")
+    result = project.run(*args, "--python-tests")
+    assert result.returncode == 1
+    assert "PASS test_helpers::test_valid" in result.stdout
+    assert "FAIL test_helpers::test_invalid" in result.stderr
+    root = project.run(*args, "--auto", "--function", "half")
+    assert root.returncode == 1
+    assert "assertion might not hold" in root.stderr
+
+
+def test_local_extend_and_flatten(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "test_lists.py": """\
+        def extend(xs: list[int]) -> list[int]:
+            result: list[int] = [0]
+            result.extend(x + 1 for x in xs)
+            return result
+
+        def test_extend(xs: list[int]) -> None:
+            assert len(extend(xs)) == len(xs) + 1
+
+        def flatten(xs: list[list[int]]) -> list[int]:
+            return list(i for row in xs for i in row)
+
+        def test_flat() -> None:
+            assert flatten([[1, 2], [3]]) == [1, 2, 3]
+    """
+        }
+    )
+    result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_lists.py")
+    assert result.returncode == 0, result.stdout + result.stderr

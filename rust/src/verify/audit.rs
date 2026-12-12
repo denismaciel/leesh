@@ -1,0 +1,116 @@
+//! Shared trust boundary for Python proofs and mutations.
+use super::{
+    lint,
+    lower::{LowerReport, Selection, VerifyError},
+    runner::CheckOutcome,
+};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(super) fn validate(report: &LowerReport, code: &str) -> Result<(), VerifyError> {
+    if report.sidecar_path.is_some() || !report.ir.spec_decls.is_empty() {
+        return Err(VerifyError::new(
+            "Python proofs do not accept raw proof declarations or sidecars",
+        ));
+    }
+    let lines = code.lines().collect::<Vec<_>>();
+    let stripped = lint::strip_dafny_comments_and_strings(&lines);
+    let mut forbidden = Vec::new();
+    for line in &stripped {
+        if line.contains("{:axiom}") {
+            forbidden.push(line.trim());
+        }
+    }
+    if !forbidden.is_empty() {
+        return Err(VerifyError::new(format!(
+            "trusted axiom in Python proof: {}",
+            forbidden.join(", ")
+        )));
+    }
+    let text = stripped.join("\n");
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if [
+        "{:axiom",
+        "{:verify",
+        "{:extern",
+        "{:only",
+        "{:focus",
+        "{:start_checking_here",
+    ]
+    .iter()
+    .any(|a| compact.contains(a))
+        || text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| matches!(w, "assume" | "expect" | "include"))
+    {
+        return Err(VerifyError::new(
+            "unverified assumption or proof escape in Python proof",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn blocked(target: String, diagnostic: &str) -> Value {
+    json!({"target":target,"status":"blocked","diagnostic":diagnostic.trim()})
+}
+
+pub(super) fn checked(
+    target: String,
+    status: &str,
+    verified: usize,
+    report: &LowerReport,
+    outcome: &CheckOutcome,
+) -> Value {
+    let ir = &report.ir;
+    let functions = ir
+        .functions
+        .iter()
+        .chain(ir.dataclasses.iter().flat_map(|d| &d.methods))
+        .chain(ir.enums.iter().flat_map(|e| &e.methods))
+        .chain(ir.unions.iter().flat_map(|u| &u.methods));
+    let conditions=functions.filter(|f|!f.requires.is_empty()).map(|f|
+        json!({"function":f.name,"requires":f.requires,"source":f.loc.as_ref().map(|l|format!("{}:{}",l.path,l.line))})
+    ).collect::<Vec<_>>();
+    json!({"target":target,"status":status,"verified":verified,"preconditions":conditions,
+       "generated":outcome.verified_path,"diagnostic":outcome.output.trim(),"axioms":[]})
+}
+
+pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result<(), String> {
+    let data = json!({"schema":1,"mode":if mode==Selection::Automatic {"auto"} else {"python-tests"},
+        "assumptions":["Static annotations describe runtime inputs and imports resolve as written",
+        "Pure values with no hidden mutation, monkey patching, I/O or concurrency",
+        "Mathematical integers and reals, finite sequences and maps, modeled time and UUID values",
+        "The Python translator, Dafny and its solver are trusted. Check the generated model against Python"],
+        "targets":targets});
+    let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Check the negation of domain inhabitation separately. If even an impossible
+/// postcondition verifies, an otherwise green proof is vacuous.
+pub(super) fn check_domain(
+    dafny: &Path,
+    report: &LowerReport,
+    name: &str,
+    timeout: Option<u64>,
+) -> Result<(), VerifyError> {
+    let symbol = super::ir::sanitize_ident(name);
+    let Some(index) = report
+        .ir
+        .functions
+        .iter()
+        .position(|f| f.name == symbol && !f.requires.is_empty())
+    else {
+        return Ok(());
+    };
+    let mut challenge = report.ir.clone();
+    let f = &mut challenge.functions[index];
+    f.ensures.push("false".into());
+    f.ensures_locs.push(f.loc.clone());
+    if super::dafny_proves_assert_false(dafny, &challenge, &symbol, timeout.unwrap_or(10).min(10)) {
+        return Err(VerifyError::new(format!(
+            "vacuous proof for {name}: even an impossible postcondition holds under its preconditions"
+        )));
+    }
+    Ok(())
+}

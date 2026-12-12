@@ -885,12 +885,15 @@ def _parse_return_type(
     if kind == "predicate":
         return DafnyType("bool")
     if kind == "method":
-        ret_match = re.search(r"returns\s*\(([^)]*)\)", tail)
+        ret_match = re.search(r"returns\s*\(", tail)
         if ret_match is not None:
-            inner = ret_match.group(1).strip()
-            colon_idx = _find_top_level_char(inner, ":")
-            if colon_idx != -1:
-                return parse_dafny_type(inner[colon_idx + 1 :].strip())
+            start = ret_match.end() - 1
+            end = _find_matching_delim(tail, start, "(", ")")
+            if end != -1:
+                inner = tail[start + 1 : end].strip()
+                colon_idx = _find_top_level_char(inner, ":")
+                if colon_idx != -1:
+                    return parse_dafny_type(inner[colon_idx + 1 :].strip())
         return DafnyType("Unit")
     if tail.startswith(":"):
         ret_part = tail[1:].strip()
@@ -901,7 +904,7 @@ def _parse_return_type(
                 colon_idx = _find_top_level_char(inner, ":")
                 if colon_idx != -1:
                     return parse_dafny_type(inner[colon_idx + 1 :].strip())
-                return parse_dafny_type(inner)
+                return parse_dafny_type(ret_part[: close_idx + 1])
         # Strip trailing '{' if on same line
         brace_idx = _find_top_level_char(ret_part, "{")
         if brace_idx != -1:
@@ -3527,6 +3530,91 @@ def diff_module(
 # ---------------------------------------------------------------------------
 # CLI entrypoint (`python -m leesh.verify_diff`)
 # ---------------------------------------------------------------------------
+
+
+def checked_main(argv: Sequence[str], binary: Path) -> int:
+    """Compare every selected Python function to its own independently checked model."""
+    parser = argparse.ArgumentParser(
+        prog="leesh verify diff",
+        description="Check unmarked Python functions and compare with executable Dafny models.",
+    )
+    parser.add_argument("module", type=Path)
+    parser.add_argument(
+        "--allow-exec",
+        required=True,
+        action="store_true",
+        help="Allow importing and executing this trusted Python module",
+    )
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--function", action="append", default=[])
+    parser.add_argument("--dafny", type=Path)
+    parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.samples < 1:
+        parser.error("--samples must be positive")
+    source = args.module.resolve()
+    root = _detect_project_root(source, args.root.resolve() if args.root else None)
+    dafny = _find_dafny_binary(args.dafny)
+    if dafny is None:
+        parser.error("Dafny not found, run leesh verify setup")
+    results = []
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="leesh_diff_") as tmp:
+        report = Path(tmp) / "check.json"
+        command = [
+            str(binary),
+            "verify",
+            "check",
+            "--auto",
+            "--root",
+            str(root),
+            "--dafny",
+            str(dafny.resolve()),
+            "--out",
+            tmp,
+            "--report",
+            str(report),
+            str(source),
+        ]
+        for name in args.function:
+            command.extend(["--function", name])
+        check = _run_command(command, cwd=root)
+        if not report.exists() or check.returncode not in (0, 1):
+            print(check.stderr or check.stdout, file=sys.stderr)
+            return 2
+        audit = json.loads(report.read_text(encoding="utf-8"))
+        for target in audit["targets"]:
+            name = target["target"].rsplit("::", 1)[1]
+            if target["status"] not in ("passed", "empty"):
+                failed = True
+                if not args.json:
+                    print(f"{target['status'].upper()} {name} {target['diagnostic']}")
+                continue
+            comparison = diff_module(
+                source,
+                root=root,
+                dfy_gen_path=target["generated"],
+                dafny_bin=dafny,
+                samples=args.samples,
+                seed=args.seed,
+                functions=[name],
+            )
+            results.append(comparison.to_dict())
+            if not args.json:
+                print(comparison.format_human())
+            if (
+                comparison.has_divergences
+                or len(comparison.functions) != 1
+                or any(f.status != "passed" or f.tested_inputs == 0 for f in comparison.functions)
+            ):
+                failed = True
+                if not args.json:
+                    print(f"FAIL {name} did not establish differential agreement", file=sys.stderr)
+    if args.json:
+        print(json.dumps({"verification": audit, "comparisons": results}, indent=2))
+    return int(failed or not results or check.returncode != 0)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

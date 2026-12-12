@@ -20,6 +20,8 @@ const DEFAULT_MUTANT_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct MutateOptions {
+    pub python_tests: bool,
+    pub functions: Vec<String>,
     pub paths: Vec<PathBuf>,
     pub root: Option<PathBuf>,
     pub dafny: Option<PathBuf>,
@@ -34,6 +36,8 @@ pub struct MutateOptions {
 impl Default for MutateOptions {
     fn default() -> Self {
         Self {
+            python_tests: false,
+            functions: Vec::new(),
             paths: Vec::new(),
             root: None,
             dafny: None,
@@ -103,7 +107,10 @@ fn get_fn_mut(ir: &mut ModuleIr, slot: CallableSlot) -> &mut FunctionDecl {
     }
 }
 
-fn collect_target_callables(report: &lower::LowerReport) -> Vec<(CallableSlot, String)> {
+fn collect_target_callables(
+    report: &lower::LowerReport,
+    property: bool,
+) -> Vec<(CallableSlot, String)> {
     let ir = &report.ir;
     let verified_set: BTreeSet<&str> = report
         .verified_callables
@@ -124,7 +131,14 @@ fn collect_target_callables(report: &lower::LowerReport) -> Vec<(CallableSlot, S
             .loc
             .as_ref()
             .is_some_and(|l| l.path == ir.source_rel_path);
-        if !in_target_file {
+        // Keep the property fixed. Exercise its transitive Python dependencies,
+        // including imported code, but never mutate test assertions themselves.
+        let excluded = if property {
+            in_target_file && qual_name.starts_with("test_")
+        } else {
+            !in_target_file
+        };
+        if excluded {
             return;
         }
         if !decl.ensures.is_empty() {
@@ -1029,10 +1043,18 @@ fn flip_nth_cmp_expr(expr: &mut Expr, target: usize, cursor: &mut usize) -> bool
 /// stratification across all verified callables (Tier 1: return-empty/return-const,
 /// Tier 2: conditional branch flip, Tier 3: comparison boundary flip).
 pub fn generate_mutants(report: &lower::LowerReport, max_mutants: usize) -> Vec<MutantSpec> {
+    generate_selected_mutants(report, max_mutants, false)
+}
+
+fn generate_selected_mutants(
+    report: &lower::LowerReport,
+    max_mutants: usize,
+    property: bool,
+) -> Vec<MutantSpec> {
     if max_mutants == 0 {
         return Vec::new();
     }
-    let targets = collect_target_callables(report);
+    let targets = collect_target_callables(report, property);
     if targets.is_empty() {
         return Vec::new();
     }
@@ -1090,8 +1112,10 @@ fn evaluate_mutant(
         MutantStatus::Survived
     } else if is_timeout {
         MutantStatus::TimedOut
-    } else {
+    } else if combined.contains("Dafny program verifier finished") && combined.contains("Error:") {
         MutantStatus::Killed
+    } else {
+        MutantStatus::Invalid
     };
 
     Ok(MutantResult {
@@ -1111,6 +1135,17 @@ pub fn mutate_module_report(
     timeout_seconds: u64,
     pool: &rayon::ThreadPool,
 ) -> Result<ModuleMutationSummary, lower::VerifyError> {
+    mutate_selected(dafny_bin, report, max_mutants, timeout_seconds, pool, false)
+}
+
+fn mutate_selected(
+    dafny_bin: &Path,
+    report: &lower::LowerReport,
+    max_mutants: usize,
+    timeout_seconds: u64,
+    pool: &rayon::ThreadPool,
+    property: bool,
+) -> Result<ModuleMutationSummary, lower::VerifyError> {
     // 1. Verify baseline unmutated module passes before mutating.
     let baseline_dfy = emit_dafny::emit_module(&report.ir);
     let baseline_out =
@@ -1123,7 +1158,7 @@ pub fn mutate_module_report(
         });
     }
 
-    let mutants = generate_mutants(report, max_mutants);
+    let mutants = generate_selected_mutants(report, max_mutants, property);
     let evals: Vec<Result<MutantResult, lower::VerifyError>> = pool.install(|| {
         mutants
             .into_par_iter()
@@ -1148,8 +1183,23 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
     let resolved_root =
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;
     let verify_cfg = workspace::load_verify_config(&resolved_root)?;
-    let py_files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
-    let py_files = apply_changed_filter(py_files, &resolved_root, &opts.changed)?;
+    let mode = if opts.python_tests {
+        lower::Selection::PythonTests
+    } else {
+        lower::Selection::Contracts
+    };
+    let py_files = if opts.python_tests {
+        if opts.changed.is_some() {
+            return Err("--changed only supports contract verification".into());
+        }
+        super::python_targets(&opts.paths, &resolved_root, mode, &opts.functions)?
+    } else {
+        let files = collect_verify_targets(&opts.paths, &resolved_root).map_err(|e| e.message)?;
+        apply_changed_filter(files, &resolved_root, &opts.changed)?
+            .into_iter()
+            .map(|p| (p, Vec::new()))
+            .collect()
+    };
     if py_files.is_empty() {
         if opts.changed.is_some() {
             println!("No changed files with #@ verify annotations found.");
@@ -1191,26 +1241,44 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
     let mut total_invalid = 0usize;
     let mut any_baseline_failed = false;
 
-    for (idx, py_path) in py_files.iter().enumerate() {
+    for (idx, (py_path, names)) in py_files.iter().enumerate() {
         if idx > 0 {
             println!();
         }
         let (rel_module_no_ext, source_rel_path) =
             compute_module_paths(py_path, &resolved_root, &src_roots);
-        let report = lower::lower_file_with_report(
+        let report = lower::lower_selected(
             py_path,
             &rel_module_no_ext,
             &source_rel_path,
             src_roots.clone(),
             Some(&resolved_root),
+            mode,
+            names,
         )
         .map_err(|e| e.message)?;
 
-        let summary =
-            mutate_module_report(&dafny_bin, &report, max_mutants, timeout_seconds, &pool)
+        if opts.python_tests {
+            super::audit::validate(&report, &emit_dafny::emit_module(&report.ir))
                 .map_err(|e| e.message)?;
+            super::audit::check_domain(&dafny_bin, &report, &names[0], Some(timeout_seconds))
+                .map_err(|e| e.message)?;
+        }
+        let summary = mutate_selected(
+            &dafny_bin,
+            &report,
+            max_mutants,
+            timeout_seconds,
+            &pool,
+            opts.python_tests,
+        )
+        .map_err(|e| e.message)?;
 
-        println!("=== {} ===", summary.source_rel_path);
+        if opts.python_tests {
+            println!("=== {}::{} ===", summary.source_rel_path, names[0]);
+        } else {
+            println!("=== {} ===", summary.source_rel_path);
+        }
         if !summary.baseline_passed {
             any_baseline_failed = true;
             eprintln!(
@@ -1220,6 +1288,9 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
             continue;
         }
         if summary.results.is_empty() {
+            if opts.python_tests {
+                any_baseline_failed = true;
+            }
             println!("  (no mutable verified callables found)");
             continue;
         }
@@ -1285,7 +1356,7 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
 
     let denom = total_killed + total_survived;
     let pct = if denom == 0 {
-        100.0
+        0.0
     } else {
         (total_killed as f64) * 100.0 / (denom as f64)
     };
@@ -1300,7 +1371,10 @@ pub fn run_mutate(opts: &MutateOptions) -> Result<u8, String> {
         "Mutation summary: {total_killed}/{denom} killed ({pct:.0}%) | {total_survived} survived{extra}"
     );
 
-    if any_baseline_failed || (opts.fail_on_survivor && total_survived > 0) {
+    if any_baseline_failed
+        || (opts.python_tests && (total_invalid + total_timed_out > 0))
+        || (opts.fail_on_survivor && total_survived > 0)
+    {
         Ok(1)
     } else {
         Ok(0)
