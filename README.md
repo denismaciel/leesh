@@ -16,6 +16,14 @@ Python written by LLMs tends to leak I/O into business logic, pass mutable state
   - Model domain data as well-structured dataclasses; prefer functions over methods and avoid unnecessary subclassing.
   - Raise exceptions only at defined boundaries; avoid hidden defaults.
 
+### Every restriction should earn its place
+
+When proposing a Leesh rule, ask **what can we prove, measure, or simplify once the rule holds?**
+
+For example, parsing an input into a positive integer at the boundary lets downstream functions rely on that guarantee. A second check for a negative value is then redundant. Removing it leaves fewer paths for developers and verification tools to reason about.
+
+Leesh's [verified profile](docs/verified-profile.md) restricts Python so that more of a program's behavior can be analyzed. Our goal is to use that analysis to identify unnecessary branches, prove that removing them preserves behavior, and make the simpler code easier to verify in turn.
+
 ## Install
 
 Requires Python 3.12+. Prebuilt wheels bundle the native Rust binary for Linux (x86-64, ARM64, glibc and musl), macOS (Intel 10.13+, Apple Silicon 11+), and Windows (x86-64) — no Rust toolchain required.
