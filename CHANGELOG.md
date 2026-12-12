@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Infer Python transition paths](docs/inference.md), explore finite actions, prove inductive invariants, and check stale writes.
+- Carry record refinements through nested Python signatures and successful returns.
+
 - Add the experimental [verified profile](docs/verified-profile.md) and standalone Python runtime.
 - Check executable contracts and optional enum matches with Dafny and discover decorated transitions for TLC.
 - Split solver-backed Python CI across five jobs.

@@ -139,7 +139,8 @@ Describe your current layout before moving files: define a custom layout or cust
 Start with existing typed Python, assertions and [property tests](docs/python-test-domains.md).
 Leesh generates Dafny and checks the resulting obligations with Z3. Add
 `# @ requires` or `# @ ensures` when you need a stronger contract.
-The Python CLI can also [check bounded concurrent schedules](docs/verify-state.md)
+The Python CLI can [infer and prove state invariants](docs/inference.md) and
+[check bounded concurrent schedules](docs/verify-state.md)
 using a trusted Python transition function and TLC.
 
 ```bash

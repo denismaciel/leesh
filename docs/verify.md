@@ -574,7 +574,8 @@ formatting the result of `stamp.date()` are unsupported.
 ### Bounded schedules
 
 For retries, ordering, idempotency and deadlocks, use the Python CLI's
-[bounded TLA+ workflow](verify-state.md). Both `diff` and `state` require
+[bounded TLA+ workflow](verify-state.md). See [Python inference](inference.md) for static inspection and induction.
+Commands that execute Python require
 `--allow-exec` because they run trusted Python with your account's permissions.
 Static `verify check` never imports the target.
 

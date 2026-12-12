@@ -1,5 +1,7 @@
 # Check concurrent Python transitions with TLC
 
+See [Python inference](inference.md) to discover transitions and model a shared register.
+
 `leesh verify state` checks all interleavings of **finite actor queues**. It calls a
 pure Python function to build a table of reachable transitions. It then generates a
 TLA+ model whose scheduler controls delivery and retries. TLC checks invariants,
