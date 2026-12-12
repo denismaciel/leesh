@@ -90,6 +90,17 @@ field annotation. Unsupported hooks report the class and statement line.
 Python proofs reject writes through possibly shared collections and identity
 comparisons on collections, since the model represents their contents.
 
+A Python list and a tuple can contain the same elements and still compare
+unequal. Both use Dafny sequences, so Leesh tracks the Python container
+through supported assignments, tuple unpacking, slices and dataclass fields.
+It blocks direct sequence comparisons when it cannot establish that the
+container classes agree.
+
+For a fixed tuple pattern such as `case Action.read, Present(data=s) if s:`,
+Leesh checks the variant before reading its fields. Matching a helper call
+also requires proving that the call succeeds. A missing case can fail
+verification even if a test suite never supplies that input.
+
 When a helper reads `s[0]` unconditionally, Leesh can ask Dafny to prove
 `len(s) >= 1` at each call site. The same check applies to every item in
 `"".join(word[0] for word in words)`. A caller that filters empty words can
@@ -97,7 +108,19 @@ pass even though the helper fails on its own. The audit report lists the
 helper's inferred precondition. Directly selected functions keep their
 original input domain.
 
+For `next((i for i, x in enumerate(xs) if x == key), len(xs))`, Leesh
+proves that the result is an index produced by the generator or the supplied
+default. Python evaluates the default even when the first item matches.
+An unsafe default such as `xs[0]` still needs a nonempty input.
+
 ### Iterating over mappings and sets
+
+Leesh recognizes `groups.setdefault(key, []).append(value)` on a fresh
+dictionary whose buckets have no escaping aliases. It asks Dafny to prove
+that each stored bucket stays nonempty. For a counter read with
+`counts.get(key, 0)` and written back as `count + 1`, it can also prove
+that stored counts stay nonnegative. Both loop invariants are checked at
+entry and after each iteration.
 
 For supported traversals, Dafny checks that the visited keys form a permutation
 of the collection. Each traversal can choose any order. Proofs cover Python's
@@ -135,8 +158,8 @@ builtin behavior without overrides or spoofed classes. Unmodeled runtime
 types, equality and truthiness on unknown objects still block verification.
 A caller's proof only covers its own inputs.
 
-A helper annotated to return `object` can retain a concrete enum or
-dataclass type when its explicit return expressions agree. Leesh checks
+A helper annotated to return `object` can retain a concrete enum, dataclass
+or projected field type when its explicit return expressions agree. Leesh checks
 the inferred signature against the entire body, including fallthrough and
 exceptions. A plain `Enum` containing exactly `True` and `False` and
 optionally `None` also supports typed construction and `.value`. A member
