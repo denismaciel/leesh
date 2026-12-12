@@ -3,6 +3,9 @@
 use super::*;
 use crate::verify::ir::CallbackDomain;
 
+#[path = "keyword_fields.rs"]
+mod keyword_fields;
+
 impl Lowerer {
     // -------------------------------------------------------------------------
     // Type lowering & class/constant registration
@@ -1680,6 +1683,26 @@ impl Lowerer {
         line: usize,
         binding: &Binding,
     ) -> Result<Vec<Expr>, VerifyError> {
+        let expanded = if self.python_mode
+            && matches!(binding, Binding::Declared)
+            && env.bound_arguments == Some(arguments.range())
+            && arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            && self
+                .dataclass_meta
+                .get(callee_label)
+                .is_some_and(|meta| meta.module == def_module)
+        {
+            Some(keyword_fields::expand(
+                self,
+                call_module,
+                callee_label,
+                arguments,
+                env,
+            )?)
+        } else {
+            None
+        };
+        let arguments = expanded.as_ref().unwrap_or(arguments);
         let lower_argument = |this: &mut Self, arg: &py::Expr, ty: &mut Type| {
             if let Binding::Specialize { variable } = binding
                 && matches!(ty, Type::Callable { .. })
@@ -1788,7 +1811,11 @@ impl Lowerer {
                     format!("duplicate argument `{kw_str}`"),
                 ));
             }
-            bound[pos] = Some(lower_argument(self, &kw.value, &mut params[pos].1)?);
+            let argument = lower_argument(self, &kw.value, &mut params[pos].1)?;
+            if expanded.is_some() {
+                parser::check_callback(self, call_module, &kw.value, &argument)?;
+            }
+            bound[pos] = Some(argument);
         }
 
         // Fill defaults for any omitted arguments (including `init=False` dataclass fields).
