@@ -84,6 +84,7 @@ its ordinary Python statements at the construction site. For example,
 ```python
 from dataclasses import dataclass
 
+
 @dataclass(frozen=True)
 class Magnitude:
     value: int
