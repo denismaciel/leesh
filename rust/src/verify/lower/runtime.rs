@@ -284,7 +284,7 @@ impl Lowerer {
 
     // Instantiate each predicate at its actual path. Reuse the same checks
     // for requires and ensures so every call and return must establish them.
-    fn record_refinements(
+    pub(super) fn record_refinements(
         &mut self,
         ty: &Type,
         path: &str,

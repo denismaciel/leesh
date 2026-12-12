@@ -515,6 +515,63 @@ fn partition_sum(stmt: &Stmt, measures: &HashMap<&str, String>) -> Option<String
     }
 }
 
+/// Whether every write to `var` in a loop body (including nested loops and
+/// branches) appends a literal, and at least one does. Any other write or a
+/// shadowing declaration rejects the candidate. `Some(false)`: not written.
+fn appends_only(body: &[Stmt], var: &str) -> Option<bool> {
+    let mut found = false;
+    for stmt in body {
+        match stmt {
+            Stmt::Located(_, inner) => {
+                found |= appends_only(std::slice::from_ref(inner.as_ref()), var)?
+            }
+            Stmt::Assign { var: v, val } if v == var => {
+                let Expr::BinOp {
+                    op: BinOp::Add,
+                    left,
+                    right,
+                } = val
+                else {
+                    return None;
+                };
+                if !matches!(&**left, Expr::Var(l) if l == var)
+                    || !matches!(&**right, Expr::SeqLit(_))
+                {
+                    return None;
+                }
+                found = true;
+            }
+            Stmt::VarDecl { var: v, .. }
+            | Stmt::VarDeclUninit { var: v, .. }
+            | Stmt::MethodCallAssign { var: v, .. }
+                if v == var =>
+            {
+                return None;
+            }
+            Stmt::TupleUnpackDecl { vars, .. } if vars.iter().any(|v| v == var) => return None,
+            Stmt::MethodCallUnpack { vars, .. } if vars.iter().any(|(v, _)| v == var) => {
+                return None;
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                found |= appends_only(then_body, var)?;
+                found |= appends_only(else_body, var)?;
+            }
+            Stmt::Match { arms, .. } => {
+                for (_, arm) in arms {
+                    found |= appends_only(arm, var)?;
+                }
+            }
+            Stmt::While { body, .. } => found |= appends_only(body, var)?,
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
 /// Derive candidate bounds from lowered unit steps. Dafny still checks every
 /// invariant on entry and every back edge, including the empty-loop case.
 fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Vec<String>> {
@@ -1661,7 +1718,30 @@ impl Lowerer {
                 } else {
                     Default::default()
                 };
-                for candidate in inferred.into_iter().chain(row).chain(buckets) {
+                // Accumulators that only grow by appends keep the same record
+                // refinements the signature requires and ensures. These are
+                // candidates: Dafny checks entry and preservation (each append
+                // must establish them via the constructor's checked guard).
+                let mut sequences: Vec<(String, Type)> = env
+                    .vars
+                    .values()
+                    .filter(|(_, ty)| matches!(ty, Type::Seq(_)))
+                    .cloned()
+                    .collect();
+                sequences.sort_by(|a, b| a.0.cmp(&b.0));
+                sequences.dedup_by(|a, b| a.0 == b.0);
+                let mut records = Vec::new();
+                for (name, ty) in sequences {
+                    if appends_only(body, &name) == Some(true) {
+                        records.extend(self.record_refinements(&ty, &name, &mut HashSet::new())?);
+                    }
+                }
+                for candidate in inferred
+                    .into_iter()
+                    .chain(row)
+                    .chain(buckets)
+                    .chain(records)
+                {
                     if !invariants.iter().any(|inv| inv.trim() == candidate) {
                         invariants.push(candidate);
                         invariant_locs.push(Some(stmt_loc.clone()));
