@@ -4,6 +4,66 @@ use super::*;
 
 pub(super) type DirectMethodCall = (Option<Expr>, String, Vec<Expr>, Type);
 
+fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
+    match ty {
+        Type::Bool
+        | Type::Int
+        | Type::Str
+        | Type::Bytes
+        | Type::Uuid
+        | Type::Date
+        | Type::DateTime
+        | Type::Time
+        | Type::TimeDelta
+        | Type::NoneOnly => true,
+        Type::Tuple(parts) => parts.iter().all(|t| bucket_key(lowerer, t)),
+        Type::Option(inner) => bucket_key(lowerer, inner),
+        Type::Enum(name) => {
+            // Exclude custom equality, hash implementations, and enum aliases.
+            let Some(meta) = lowerer.enum_meta.get(name) else {
+                return false;
+            };
+            let module = lowerer.loader.get(&meta.module);
+            let py::Stmt::ClassDef(c) = &module.stmts[meta.class_stmt_idx] else {
+                return false;
+            };
+            let [py::Expr::Name(base)] = c.bases() else {
+                return false;
+            };
+            let base = base.id.as_str();
+            let Some(import) = module.imports.get(base) else {
+                return false;
+            };
+            if module.require_unique(base).is_err()
+                || import.module != "enum"
+                || !matches!(import.name.as_str(), "Enum" | "StrEnum" | "IntEnum")
+                || !c.decorator_list.is_empty()
+                || !c.keywords().is_empty()
+            {
+                return false;
+            }
+            for stmt in &c.body {
+                if is_docstring_stmt(stmt) {
+                    continue;
+                }
+                let py::Stmt::Assign(a) = stmt else {
+                    return false;
+                };
+                if !matches!(a.targets.as_slice(), [py::Expr::Name(n)] if !n.id.as_str().starts_with('_'))
+                {
+                    return false;
+                }
+            }
+            let mut values = HashSet::new();
+            lowerer.enums[lowerer.enum_indices[name]]
+                .members
+                .iter()
+                .all(|(_, value)| values.insert(value))
+        }
+        _ => false,
+    }
+}
+
 fn bare(stmt: &Stmt) -> &Stmt {
     if let Stmt::Located(_, inner) = stmt {
         bare(inner)
@@ -1281,7 +1341,12 @@ impl Lowerer {
             {
                 let inferred = inferred_invariants(before, cond, body).unwrap_or_default();
                 let row = row_length(before, body);
-                for candidate in inferred.into_iter().chain(row) {
+                let buckets = if self.python_mode {
+                    mutations::bucket_invariants(stmt, env)
+                } else {
+                    Default::default()
+                };
+                for candidate in inferred.into_iter().chain(row).chain(buckets) {
                     if !invariants.iter().any(|inv| inv.trim() == candidate) {
                         invariants.push(candidate);
                         invariant_locs.push(Some(stmt_loc.clone()));
@@ -3145,15 +3210,31 @@ impl Lowerer {
             };
             let (k_expr, k_actual) =
                 self.lower_expr(module, &sd_call.arguments.args[0], env, Some(&k_ty))?;
+            if self.python_mode {
+                // Only the literal [] default is total on both the hit and
+                // miss paths. Ownership is checked over the enclosing block.
+                if outer_method != "append"
+                    || !matches!(&sd_call.arguments.args[1],py::Expr::List(xs) if xs.elts.is_empty())
+                    || !bucket_key(self, &k_actual)
+                    || !bucket_key(self, &k_ty)
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "unsupported bucket default or unhashable key",
+                    ));
+                }
+            }
             let k_expr = self.coerce_expr(k_expr, &k_actual, &k_ty, line)?;
             let (def_expr, def_actual) =
                 self.lower_expr(module, &sd_call.arguments.args[1], env, Some(&v_ty))?;
             let def_expr = self.coerce_expr(def_expr, &def_actual, &v_ty, line)?;
 
-            let k_ref = if is_cheap_scrutinee(&k_expr) {
+            let k_ref = if !self.python_mode && is_cheap_scrutinee(&k_expr) {
                 k_expr
             } else {
-                let k_tmp = self.fresh_local_name(env, "sd_key");
+                let k_tmp =
+                    self.fresh_local_name(env, if self.python_mode { "sd'key" } else { "sd_key" });
                 env.declared_in_method.insert(k_tmp.clone());
                 out.push(Stmt::VarDecl {
                     var: k_tmp.clone(),

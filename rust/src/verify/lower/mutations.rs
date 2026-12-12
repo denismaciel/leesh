@@ -16,6 +16,7 @@ pub(super) enum WriteKind {
     Map,
     Indexed,
     Update,
+    Bucket,
 }
 
 impl WriteKind {
@@ -33,7 +34,7 @@ impl WriteKind {
         match self {
             Self::List => "list",
             Self::Set => "set",
-            Self::Map => "dict",
+            Self::Map | Self::Bucket => "dict",
             Self::Indexed => "list or dict",
             Self::Update => "set or dict",
         }
@@ -83,6 +84,126 @@ struct Writes<'a> {
     augmented: Option<(TextRange, WriteKind)>,
 }
 
+// Only a standalone operation with a newly constructed empty list can
+// preserve the identity of every bucket under immutable map updates.
+fn bucket_append(stmt: &py::Stmt) -> Option<(&py::Expr, &py::Expr, &py::Expr)> {
+    let py::Stmt::Expr(e) = stmt else { return None };
+    let py::Expr::Call(append) = e.value.as_ref() else {
+        return None;
+    };
+    let py::Expr::Attribute(method) = append.func.as_ref() else {
+        return None;
+    };
+    let py::Expr::Call(insert) = method.value.as_ref() else {
+        return None;
+    };
+    let py::Expr::Attribute(map) = insert.func.as_ref() else {
+        return None;
+    };
+    let [key, py::Expr::List(default)] = insert.arguments.args.as_ref() else {
+        return None;
+    };
+    let [value] = append.arguments.args.as_ref() else {
+        return None;
+    };
+    if method.attr.as_str() != "append"
+        || map.attr.as_str() != "setdefault"
+        || !default.elts.is_empty()
+        || !insert.arguments.keywords.is_empty()
+        || !append.arguments.keywords.is_empty()
+        || matches!(key, py::Expr::Starred(_))
+        || matches!(value, py::Expr::Starred(_))
+        || name(&map.value).is_none()
+    {
+        return None;
+    }
+    Some((&map.value, key, value))
+}
+
+// A fresh map begins empty. After each complete append every bucket is
+// nonempty. Prove this at loop entry and every backedge, including nested
+// loops and branches that skip the append.
+pub(super) fn bucket_invariants(
+    stmt: &py::Stmt,
+    env: &LocalEnv,
+) -> std::collections::BTreeSet<String> {
+    struct Groups<'a> {
+        env: &'a LocalEnv,
+        checks: std::collections::BTreeSet<String>,
+    }
+    impl<'a> Visitor<'a> for Groups<'_> {
+        fn visit_expr(&mut self, _: &'a py::Expr) {}
+
+        fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+            if let Some((map, _, _)) = bucket_append(stmt)
+                && let Some(id) = name(map)
+                && let Some((var, Type::Map(..))) = self.env.vars.get(id)
+            {
+                self.checks.insert(format!(
+                    "forall bucket'key :: bucket'key in {var} ==> |{var}[bucket'key]| > 0"
+                ));
+            } else {
+                visitor::walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut groups = Groups {
+        env,
+        checks: Default::default(),
+    };
+    groups.visit_stmt(stmt);
+    groups.checks
+}
+
+// Reading even one bucket can leak a reference to it. Until the end of
+// the enclosing write region allow only the same grouping operation.
+// In particular an alias after the append in a loop can survive a backedge.
+struct Buckets<'a> {
+    container: &'a str,
+    escape: Option<TextRange>,
+}
+
+impl<'a> Visitor<'a> for Buckets<'_> {
+    fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+        if self.escape.is_some() {
+            return;
+        }
+        if let Some((map, key, value)) = bucket_append(stmt)
+            && name(map) == Some(self.container)
+        {
+            self.visit_expr(key);
+            self.visit_expr(value);
+            return;
+        }
+        // Restrict the prefix to scopes with explicit name bindings. A
+        // closure created before initialization could later expose a bucket.
+        match stmt {
+            py::Stmt::Assign(_)
+            | py::Stmt::AnnAssign(_)
+            | py::Stmt::AugAssign(_)
+            | py::Stmt::If(_)
+            | py::Stmt::For(_)
+            | py::Stmt::While(_)
+            | py::Stmt::Assert(_)
+            | py::Stmt::Raise(_)
+            | py::Stmt::Expr(_)
+            | py::Stmt::Pass(_)
+            | py::Stmt::Break(_)
+            | py::Stmt::Continue(_)
+            | py::Stmt::Return(_) => visitor::walk_stmt(self, stmt),
+            _ => self.escape = Some(stmt.range()),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a py::Expr) {
+        if name(expr) == Some(self.container) {
+            self.escape = Some(expr.range());
+        } else {
+            visitor::walk_expr(self, expr);
+        }
+    }
+}
+
 impl<'a> Visitor<'a> for Writes<'a> {
     fn visit_body(&mut self, body: &'a [py::Stmt]) {
         for (i, stmt) in body.iter().enumerate() {
@@ -93,6 +214,14 @@ impl<'a> Visitor<'a> for Writes<'a> {
     }
 
     fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+        if self.augmented.is_none()
+            && let Some((map, key, value)) = bucket_append(stmt)
+        {
+            self.write(map, stmt.range(), WriteKind::Bucket);
+            self.visit_expr(key);
+            self.visit_expr(value);
+            return;
+        }
         match stmt {
             py::Stmt::AugAssign(a) => {
                 if let Some((range, kind)) = self.augmented
@@ -339,6 +468,42 @@ pub(super) fn validate(
         region,
     } in scan.writes
     {
+        if matches!(kind, WriteKind::Bucket) {
+            // Require a top-level initializer so a write cannot cross a
+            // function boundary or rely on another branch's allocation.
+            let owned = region.and_then(|(rhs, statements)| {
+                if !matches!(rhs,py::Expr::Dict(d) if d.items.is_empty())
+                    || f.parameters.iter().any(|p| p.name().as_str() == container)
+                {
+                    return None;
+                }
+                let index = f.body.iter().position(|s| {
+                    initializer(s, container).is_some_and(|init| init.range() == rhs.range())
+                })?;
+                Some((&f.body[..index], statements))
+            });
+            let Some((before, statements)) = owned else {
+                return Err(lowerer.err_node(
+                    module,
+                    range,
+                    "setdefault append requires a fresh local empty dict",
+                ));
+            };
+            let mut buckets = Buckets {
+                container,
+                escape: None,
+            };
+            buckets.visit_body(before);
+            buckets.visit_body(statements);
+            if let Some(location) = buckets.escape {
+                return Err(lowerer.err_node(
+                    module,
+                    location,
+                    format!("possible alias or rebinding of `{container}` before bucket mutation"),
+                ));
+            }
+            continue;
+        }
         let label = kind.label();
         if container.is_empty() {
             return Err(lowerer.err_node(
