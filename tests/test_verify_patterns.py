@@ -100,3 +100,24 @@ def test_unsupported_text_calls_block(project: Project, dafny: str, expr: str) -
     result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
     output = result.stdout + result.stderr
     assert result.returncode == 1 and "BLOCKED" in output, output
+
+
+def test_quantified_slice_has_a_solver_trigger(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "pairs.py": """\
+                def compatible(a: str, b: str) -> bool:
+                    return a.lower() == b.lower()
+
+                def consistent(names: list[str]) -> bool:
+                    return all(
+                        compatible(a, b)
+                        for i, a in enumerate(names)
+                        for b in names[i + 1:]
+                    )
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "pairs.py")
+    output = result.stdout + result.stderr
+    assert result.returncode == 0 and "PASS pairs::consistent" in output, output

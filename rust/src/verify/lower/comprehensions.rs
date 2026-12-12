@@ -2181,8 +2181,17 @@ impl Lowerer {
                 collect_binder_names(&iter_expr, &mut used_binders);
                 let idx_var = self.fresh_index_name_avoiding(env, &used_binders);
                 // Do not inline a sequence constructor into a quantifier trigger.
-                let (binding, iter_expr) = if matches!(iter_expr, Expr::SeqMap { .. }) {
-                    let name = self.fresh_local_name(env, "pairs");
+                let (binding, iter_expr) = if matches!(iter_expr, Expr::SeqMap { .. })
+                    || matches!(&iter_expr, Expr::Call { callee, .. } if callee == "PySlice")
+                {
+                    let name = self.fresh_local_name(
+                        env,
+                        if matches!(iter_expr, Expr::SeqMap { .. }) {
+                            "pairs"
+                        } else {
+                            "slice_values"
+                        },
+                    );
                     (Some((name.clone(), iter_expr)), Expr::Var(name))
                 } else {
                     (None, iter_expr)
