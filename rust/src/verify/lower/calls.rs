@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "hashlib.rs"]
 mod hashlib;
+#[path = "literal_args.rs"]
+mod literal_args;
 #[path = "range.rs"]
 mod range;
 
@@ -28,6 +30,11 @@ impl Lowerer {
             })
         {
             return self.finilei_enum(module, call, env, line);
+        }
+        if self.python_mode
+            && let Some(result) = self.literal_args(module, call, env)?
+        {
+            return Ok(result);
         }
         if self.python_mode
             && let Some(result) = self.sha256_hex(module, call, env, line)?
