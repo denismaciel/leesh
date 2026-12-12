@@ -18,6 +18,16 @@ struct GuardContext<'a> {
     hook_line: usize,
 }
 
+fn builtin(module: &ParsedModule, name: &str) -> bool {
+    module.require_unique(name).is_ok()
+        && !module.functions.contains_key(name)
+        && !module.classes.contains_key(name)
+        && !module.constants.contains_key(name)
+        && !module.type_aliases.contains_key(name)
+        && !module.imports.contains_key(name)
+        && !module.module_imports.contains_key(name)
+}
+
 impl GuardContext<'_> {
     fn data_field(&self, expr: &py::Expr) -> Option<&DataclassFieldMeta> {
         let py::Expr::Attribute(a) = expr else {
@@ -40,13 +50,7 @@ impl GuardContext<'_> {
     }
 
     fn unshadowed(&self, name: &str) -> bool {
-        self.module.require_unique(name).is_ok()
-            && !self.module.functions.contains_key(name)
-            && !self.module.classes.contains_key(name)
-            && !self.module.constants.contains_key(name)
-            && !self.module.type_aliases.contains_key(name)
-            && !self.module.imports.contains_key(name)
-            && !self.module.module_imports.contains_key(name)
+        builtin(self.module, name)
     }
 
     fn stripped_field(&self, expr: &py::Expr) -> Option<&DataclassFieldMeta> {

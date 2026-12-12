@@ -2,6 +2,8 @@
 //! choice is also checked against the constructed value in Dafny. Unknown
 //! conditions, reachable custom code, and changes of representation are refused.
 use super::*;
+
+mod numeric;
 use ruff_python_ast::visitor::{self, Visitor};
 
 #[derive(Default)]
@@ -150,26 +152,7 @@ impl Path<'_, '_> {
         Some((member == expected, format!("{field} == {ty}.{expected}")))
     }
 
-    // A concrete sequence literal is a finite list or tuple. Its tuple
-    // snapshot preserves order and elements in the sequence representation.
-    // Refuse annotations promising a mutable list, and unknown iterables.
-    fn optional_tuple(&self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
-        let py::Expr::Call(call) = rhs else {
-            return None;
-        };
-        let [arg] = call.arguments.args.as_ref() else {
-            return None;
-        };
-        if !matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "tuple")
-            || !self.ctx.unshadowed("tuple")
-            || scope.locals.contains("tuple")
-            || !call.arguments.keywords.is_empty()
-            || self.ctx.data_field(arg)?.py_name != key
-            || !matches!(self.ctx.field(arg)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
-            || !matches!(self.value(arg)?, Expr::Some(v) if matches!(v.as_ref(), Expr::SeqLit(_)))
-        {
-            return None;
-        }
+    fn optional_annotation(&self, key: &str) -> Option<&py::Expr> {
         let module = self.ctx.module;
         let py::Stmt::ClassDef(class) = &module.stmts[self.ctx.meta.class_stmt_idx] else {
             return None;
@@ -193,7 +176,31 @@ impl Path<'_, '_> {
         {
             return None;
         }
-        let py::Expr::Subscript(collection) = union.left.as_ref() else {
+        Some(union.left.as_ref())
+    }
+
+    // A concrete sequence literal is a finite list or tuple. Its tuple
+    // snapshot preserves order and elements in the sequence representation.
+    // Refuse annotations promising a mutable list, and unknown iterables.
+    fn optional_tuple(&self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
+        let py::Expr::Call(call) = rhs else {
+            return None;
+        };
+        let [arg] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if !matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "tuple")
+            || !self.ctx.unshadowed("tuple")
+            || scope.locals.contains("tuple")
+            || !call.arguments.keywords.is_empty()
+            || self.ctx.data_field(arg)?.py_name != key
+            || !matches!(self.ctx.field(arg)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
+            || !matches!(self.value(arg)?, Expr::Some(v) if matches!(v.as_ref(), Expr::SeqLit(_)))
+        {
+            return None;
+        }
+        let module = self.ctx.module;
+        let py::Expr::Subscript(collection) = self.optional_annotation(key)? else {
             return None;
         };
         let py::Expr::Name(base) = collection.value.as_ref() else {
@@ -230,21 +237,27 @@ impl Path<'_, '_> {
         Some(length)
     }
 
-    fn choose(&mut self, scope: &Scope, empty: &HashSet<String>, expr: &py::Expr) -> Option<bool> {
+    fn choose(
+        &mut self,
+        scope: &Scope,
+        filtered: &HashMap<String, Vec<i64>>,
+        expr: &py::Expr,
+    ) -> Option<bool> {
         let (outcome, predicate) = match expr {
             py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
-                return Some(!self.choose(scope, empty, &u.operand)?);
+                return Some(!self.choose(scope, filtered, &u.operand)?);
             }
             py::Expr::BoolOp(b) => {
                 let stop = b.op == py::BoolOp::Or;
                 for child in &b.values {
-                    if self.choose(scope, empty, child)? == stop {
+                    if self.choose(scope, filtered, child)? == stop {
                         return Some(stop);
                     }
                 }
                 return Some(!stop);
             }
-            py::Expr::Name(n) if empty.contains(n.id.as_str()) => return Some(false),
+            py::Expr::Name(n) => return Some(!filtered.get(n.id.as_str())?.is_empty()),
+            py::Expr::Call(call) => return self.finite_test(scope, filtered, call),
             py::Expr::Attribute(_) => {
                 let truth = match self.value(expr)? {
                     Expr::Some(_) => return Some(self.sequence_length(expr)? != 0),
@@ -275,19 +288,37 @@ impl Path<'_, '_> {
                     && let [arg] = call.arguments.args.as_ref()
                     && let py::Number::Int(num) = &n.value
                 {
-                    let length = self.sequence_length(arg)?;
+                    let length = if let py::Expr::Name(n) = arg {
+                        filtered.get(n.id.as_str())?.len()
+                    } else {
+                        self.sequence_length(arg)?
+                    };
                     let expected = num.to_string().parse::<usize>().ok()?;
-                    return Some(match op {
-                        py::CmpOp::Lt => length < expected,
-                        py::CmpOp::LtE => length <= expected,
-                        py::CmpOp::Gt => length > expected,
-                        py::CmpOp::GtE => length >= expected,
-                        py::CmpOp::Eq => length == expected,
-                        py::CmpOp::NotEq => length != expected,
-                        _ => return None,
-                    });
+                    return numeric::compare(length, *op, expected);
+                }
+                if let (py::Expr::Subscript(a), py::Expr::Subscript(b)) = (left, right) {
+                    let lhs = numeric::item(filtered, a)?;
+                    let rhs = numeric::item(filtered, b)?;
+                    return numeric::compare(lhs, *op, rhs);
                 }
                 match (op, self.value(left)?, right) {
+                    (py::CmpOp::In | py::CmpOp::NotIn, Expr::StrLit(s), py::Expr::Set(set)) => {
+                        let (field, Type::Str) = self.ctx.field(left)? else {
+                            return None;
+                        };
+                        let mut found = false;
+                        for item in &set.elts {
+                            let py::Expr::StringLiteral(raw) = item else {
+                                return None;
+                            };
+                            found |= s == raw.value.to_str();
+                        }
+                        self.steps.push(Step::Check(format!(
+                            "{field} == {}",
+                            format_expr_for_spec(self.value(left)?)
+                        )));
+                        return Some(found == (*op == py::CmpOp::In));
+                    }
                     (
                         py::CmpOp::Is | py::CmpOp::IsNot,
                         Expr::NoneLit | Expr::Some(_),
@@ -341,7 +372,12 @@ impl Path<'_, '_> {
         Some(outcome)
     }
 
-    fn call(&mut self, scope: &Scope, empty: &HashSet<String>, call: &py::ExprCall) -> Option<()> {
+    fn call(
+        &mut self,
+        scope: &Scope,
+        filtered: &HashMap<String, Vec<i64>>,
+        call: &py::ExprCall,
+    ) -> Option<()> {
         let py::Expr::Attribute(method) = call.func.as_ref() else {
             return None;
         };
@@ -409,7 +445,7 @@ impl Path<'_, '_> {
             {
                 return None;
             }
-            if self.choose(scope, empty, &choice.test)? {
+            if self.choose(scope, filtered, &choice.test)? {
                 return self.optional_tuple(scope, key, &choice.body);
             }
             return Some(());
@@ -420,13 +456,18 @@ impl Path<'_, '_> {
         let py::Expr::Name(factory) = freeze.func.as_ref() else {
             return None;
         };
-        (!scope.locals.contains(factory.id.as_str()) && self.ctx.freezes_same_value(key, rhs))
-            .then_some(())
+        let name = factory.id.as_str();
+        if scope.locals.contains(name) || name == "self" {
+            return None;
+        }
+        if self.ctx.freezes_same_value(key, rhs) {
+            return Some(());
+        }
+        self.normalize_float(key, name, freeze)
     }
 
-    // A comprehension filtering absent optional fields is empty if all its
-    // inputs are absent. No element expression is evaluated on this path.
-    fn empty_filter(&mut self, assign: &py::StmtAssign) -> Option<String> {
+    // Keep only exact numeric literals and check every original field.
+    fn filtered_numbers(&mut self, assign: &py::StmtAssign) -> Option<(String, Vec<i64>)> {
         let [py::Expr::Name(target)] = assign.targets.as_slice() else {
             return None;
         };
@@ -452,22 +493,24 @@ impl Path<'_, '_> {
         {
             return None;
         }
+        let mut values = Vec::new();
         for expr in &fields.elts {
             let (field, Type::Option(_)) = self.ctx.field(expr)? else {
                 return None;
             };
-            if !matches!(self.value(expr)?, Expr::NoneLit) {
-                return None;
+            if matches!(self.value(expr)?, Expr::NoneLit) {
+                self.steps.push(Step::Check(format!("{field}.None?")));
+            } else {
+                values.push(self.check_number(expr)?);
             }
-            self.steps.push(Step::Check(format!("{field}.None?")));
         }
-        Some(target.id.to_string())
+        Some((target.id.to_string(), values))
     }
 
     fn statements(
         &mut self,
         scope: &Scope,
-        empty: &mut HashSet<String>,
+        filtered: &mut HashMap<String, Vec<i64>>,
         body: &[py::Stmt],
     ) -> Option<bool> {
         for stmt in body {
@@ -481,19 +524,20 @@ impl Path<'_, '_> {
                     let py::Expr::Call(call) = e.value.as_ref() else {
                         return None;
                     };
-                    self.call(scope, empty, call)?;
+                    self.call(scope, filtered, call)?;
                 }
                 py::Stmt::Assign(a) => {
-                    empty.insert(self.empty_filter(a)?);
+                    let (name, values) = self.filtered_numbers(a)?;
+                    filtered.insert(name, values);
                 }
                 py::Stmt::If(branch) => {
-                    let selected = if self.choose(scope, empty, &branch.test)? {
+                    let selected = if self.choose(scope, filtered, &branch.test)? {
                         Some(&branch.body)
                     } else {
                         let mut selected = None;
                         for clause in &branch.elif_else_clauses {
                             if let Some(test) = &clause.test
-                                && !self.choose(scope, empty, test)?
+                                && !self.choose(scope, filtered, test)?
                             {
                                 continue;
                             }
@@ -503,7 +547,7 @@ impl Path<'_, '_> {
                         selected
                     };
                     if let Some(selected) = selected
-                        && self.statements(scope, empty, selected)?
+                        && self.statements(scope, filtered, selected)?
                     {
                         return Some(true);
                     }
@@ -533,7 +577,7 @@ impl Path<'_, '_> {
         if scope.unsupported || scope.locals.contains("self") {
             return None;
         }
-        self.statements(&scope, &mut HashSet::new(), &f.body)?;
+        self.statements(&scope, &mut HashMap::new(), &f.body)?;
         self.active.remove(f.name.as_str());
         Some(())
     }
