@@ -217,3 +217,123 @@ def disable(state: Light) -> Light:
     source += 'ACTORS = {"a": (("enable",),), "b": (("disable",),)}'
     args = [write(tmp_path, source), "--discover", "--allow-exec", "--out", str(tmp_path)]
     assert main([*args, "--emit-only"]) == 0
+
+
+REQUEST = """\
+from dataclasses import dataclass
+from enum import Enum
+from uuid import UUID
+
+class Phase(Enum):
+    READY = "ready"
+    RUNNING = "running"
+
+@dataclass(frozen=True)
+class Job:
+    phase: Phase
+    run_id: UUID | None
+
+INITIAL = Job(Phase.READY, None)
+ACTIONS = (("request", UUID(int=1)), ("request", UUID(int=2)))
+
+def request(state: Job, *, run_id: UUID) -> Job | None:
+    if state.phase != Phase.READY:
+        return None
+    return Job(Phase.RUNNING, run_id)
+
+def is_valid_state(state: Job) -> bool:
+    return state.phase != Phase.RUNNING or state.run_id is not None
+"""
+
+
+@D
+def test_uuid_keyword_explore_and_induct(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write(tmp_path, REQUEST)
+    assert main([path, "--explore", "--allow-exec", "--induct"], binary_path()) == 0
+    output = capsys.readouterr().out
+    result, _ = json.JSONDecoder().raw_decode(output)
+    assert len(result["states"]) == 3 and sum(edge[3] for edge in result["edges"]) == 4
+    assert "PASS Dafny checked INITIAL and 1 transition" in output
+
+
+@D
+def test_uuid_optional_induction_checks_success(tmp_path: Path) -> None:
+    source = REQUEST.replace("Job(Phase.RUNNING, run_id)", "Job(Phase.RUNNING, None)")
+    assert main([write(tmp_path, source), "--induct"], binary_path()) == 1
+
+
+def test_uuid_keyword_schedule(tmp_path: Path) -> None:
+    model = REQUEST + '\nACTORS = {"one": (ACTIONS[0],), "two": (ACTIONS[1],)}\n'
+    path = write(tmp_path, model)
+    args = [path, "--discover", "--allow-exec", "--out", str(tmp_path), "--emit-only"]
+    assert main(args) == 0
+    table = json.loads((tmp_path / "states.json").read_text())
+    assert len(table["states"]) == 3
+    assert "UUID(" in table["events"][0][0]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("UUID(int=1)", "42"),
+        ("UUID(int=1)", "UUID(int=1), False"),
+        ('("request", UUID(int=1))', '("request",)'),
+        ("return Job(Phase.RUNNING, run_id)", "return False"),
+    ],
+)
+def test_keyword_event_rejects_bad_inputs_and_returns(
+    tmp_path: Path, change: tuple[str, str]
+) -> None:
+    path = write(tmp_path, REQUEST.replace(*change))
+    assert main([path, "--explore", "--allow-exec"]) == 2
+
+
+def test_positional_and_inferred_keyword_only_defaults(tmp_path: Path) -> None:
+    source = COUNTER.replace(", n: int", ", /, n: int, *, enabled: bool = True").replace(
+        "return Counter(n)", "return Counter(n) if enabled else s"
+    )
+    source += "ACTIONS = (('set_count', 1), ('set_count', -1, False))\n"
+    assert main([write(tmp_path, source), "--explore", "--allow-exec"]) == 0
+    inferred = COUNTER.replace(", n: int", ", *, reset: bool").replace(
+        "return Counter(n)", "return Counter(0) if reset else s"
+    )
+    assert main([write(tmp_path, inferred), "--explore", "--allow-exec"]) == 0
+
+
+@D
+def test_induct_rejects_undeclared_optional_outcome(tmp_path: Path) -> None:
+    path = write(tmp_path, REQUEST.replace("return None", "return False"))
+    assert main([path, "--induct"], binary_path()) != 0
+
+
+@D
+def test_uuid_matching_completion(tmp_path: Path) -> None:
+    source = (
+        REQUEST
+        + """
+def complete(state: Job, run_id: UUID) -> Job | None:
+    if state.run_id != run_id:
+        return None
+    return Job(Phase.READY, None)
+"""
+    )
+    assert main([write(tmp_path, source), "--induct"], binary_path()) == 0
+
+
+def test_induct_rejects_shadowed_uuid(tmp_path: Path) -> None:
+    (tmp_path / "uuid.py").write_text("raise RuntimeError('executed')")
+    assert main([write(tmp_path, REQUEST), "--induct"], binary_path()) == 2
+
+
+def test_ambiguous_state_predicates(tmp_path: Path) -> None:
+    model = REQUEST + "\ndef invariant(state: Job) -> bool:\n    return True\n"
+    path = write(tmp_path, model)
+    assert main([path, "--explore", "--allow-exec"]) == 2
+    assert main([path, "--induct"], binary_path()) == 2
+
+
+def test_exploration_checks_named_state_predicate(tmp_path: Path) -> None:
+    model = REQUEST.replace("Job(Phase.RUNNING, run_id)", "Job(Phase.RUNNING, None)")
+    assert main([write(tmp_path, model), "--explore", "--allow-exec"]) == 1

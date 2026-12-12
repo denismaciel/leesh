@@ -81,8 +81,8 @@ invariant. This proof is about the listed transitions. It cannot establish that
 a business rule is correct or that all real entry points were modeled.
 
 The first version of induction requires one self-contained state type,
-`INITIAL`, and either a top-level `invariant` or discovered facts. Imports
-are limited to dataclasses, enum, typing, future annotations and leesh_core.
+`INITIAL`, and either a top-level predicate (`invariant` or `is_valid_state`) or discovered facts. Imports
+are limited to dataclasses, enum, typing, future annotations, leesh_core and `from uuid import UUID`.
 The [Python translator's limits](verify.md) still apply. In particular,
 unsupported constructs can block proof even when Python exploration works.
 
@@ -90,7 +90,9 @@ unsupported constructs can block proof even when Python exploration works.
 
 Add `ACTORS = {"broker": (("quote",),), "customer": (("bind",),)}` to a
 copy of the example and run `leesh verify state FILE --discover --allow-exec`.
-Each event starts with a function name followed by its positional arguments.
+Each event starts with a function name followed by its arguments in declaration order,
+including keyword-only parameters. Provide concrete UUIDs in `ACTIONS` or
+`ACTORS` for execution. Induction treats UUIDs as opaque values with equality.
 Existing [scheduler controls](verify-state.md) apply. Use separate models for
 repeatable actions and scheduled queues. Exploration rejects scheduler guards
 and ordering constraints to avoid silently discarding their meaning.

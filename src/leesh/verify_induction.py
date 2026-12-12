@@ -9,7 +9,7 @@ import tempfile
 import tokenize
 from pathlib import Path
 
-from leesh.verify_infer import discover
+from leesh.verify_infer import _types, discover
 
 
 def _harness(path: Path, facts: list[str]) -> tuple[str, list[str]]:
@@ -22,8 +22,11 @@ def _harness(path: Path, facts: list[str]) -> tuple[str, list[str]]:
         raise ValueError("induction requires one local state type with typed transitions")
     state = states.pop()
     functions = {s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)}
-    if "invariant" in functions:
-        facts = ["invariant(state)", *facts]
+    predicates = [name for name in ("invariant", "is_valid_state") if name in functions]
+    if len(predicates) > 1:
+        raise ValueError("define only one of invariant or is_valid_state")
+    if predicates:
+        facts = [f"{predicates[0]}(state)", *facts]
     if not facts:
         raise ValueError("define invariant(state) or use --explore to discover candidates")
     if "leesh_induct_" in source:
@@ -38,6 +41,14 @@ def _harness(path: Path, facts: list[str]) -> tuple[str, list[str]]:
         elif isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
         else:
+            continue
+        if "uuid" in modules:
+            if not isinstance(node, ast.ImportFrom) or any(a.name != "UUID" for a in node.names):
+                raise ValueError("induction supports only from uuid import UUID")
+            if any(
+                (base / "uuid.py").exists() or (base / "uuid").exists() for base in path.parents
+            ):
+                raise ValueError("local uuid may shadow the standard library")
             continue
         if not set(modules) <= {"dataclasses", "enum", "typing", "__future__", "leesh_core"}:
             raise ValueError("induction currently requires a self-contained model")
@@ -82,9 +93,16 @@ def leesh_induct_initial() -> bool:
         for field in step.preserves:
             checks.append(f"assert leesh_induct_next.{field} == {args[0]}.{field}")
         check = "\n        ".join(checks)
-        if fn.returns and isinstance(fn.returns, (ast.BinOp, ast.Constant)):
+        if fn.returns is None or state not in (variants := set(_types(fn.returns))):
+            raise ValueError(f"{fn.name} must return {state} or a declared rejection")
+        if variants != {state}:
+            guard = (
+                "leesh_induct_next is not None"
+                if variants == {state, "None"}
+                else f"isinstance(leesh_induct_next, {state})"
+            )
             body = "\n            ".join(checks)
-            check = f"if isinstance(leesh_induct_next, {state}):\n            {body}"
+            check = f"if {guard}:\n            {body}"
         code.append(f"""
 def {name}({signature}) -> bool:
     if leesh_induct_valid({args[0]}):

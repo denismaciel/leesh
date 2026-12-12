@@ -12,6 +12,7 @@ from enum import Enum, Flag
 from inspect import isfunction
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
+from uuid import UUID
 
 from leesh.verify_infer import discover
 
@@ -24,7 +25,7 @@ def _key(value: object) -> object:
     """Preserve type distinctions even in nested values (True == 1 in Python)."""
     if isinstance(value, Enum):
         return type(value), id(value)
-    if value is None or type(value) in (str, bool, int):
+    if value is None or type(value) in (str, bool, int, UUID):
         return type(value), value
     if type(value) is tuple:
         return tuple, tuple(map(_key, value))
@@ -62,9 +63,15 @@ def _safety_check(data: dict[str, Any]) -> Callable[[object], bool] | None:
         and check.__module__ == "leesh_core.contracts"
         and check.__name__ == "invariant"
     ):
-        return None
-    if "invariant" in data and not callable(check):
+        check = None
+    elif "invariant" in data and not callable(check):
         raise ValueError("invariant must be callable")
+    if "is_valid_state" in data:
+        if check is not None:
+            raise ValueError("define only one of invariant or is_valid_state")
+        check = data["is_valid_state"]
+        if not callable(check):
+            raise ValueError("is_valid_state must be callable")
     return check
 
 
@@ -187,6 +194,7 @@ class Machine:
     initial: object
     functions: dict[str, Callable[..., object]]
     errors: dict[str, tuple[type, ...]]
+    keywords: dict[str, tuple[int, tuple[str, ...]]]
 
     @classmethod
     def load(cls, path: Path, data: dict[str, Any]) -> Machine:
@@ -197,6 +205,7 @@ class Machine:
             raise ValueError("INITIAL must be a local frozen dataclass instance")
         functions = {}
         errors = {}
+        keywords = {}
         for step in discover(path):
             if step.state != state.__name__:
                 continue
@@ -217,9 +226,12 @@ class Machine:
             if (
                 not params
                 or hints.get(params[0].name) is not state
-                or any(p.kind not in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+                or any(p.kind in (p.VAR_KEYWORD, p.VAR_POSITIONAL) for p in params)
             ):
                 raise ValueError(f"unsupported signature for {step.name}")
+            names = tuple(p.name for p in params if p.kind == p.KEYWORD_ONLY)
+            if names:
+                keywords[step.name] = (len(params) - len(names), names)
             result = hints["return"]
             variants = get_args(result) if get_origin(result) is types.UnionType else (result,)
             if state not in variants or not all(isinstance(t, type) for t in variants):
@@ -235,7 +247,7 @@ class Machine:
             for fn in data.values()
         ):
             raise ValueError("decorated transition outside discovered actions")
-        return cls(initial, functions, errors)
+        return cls(initial, functions, errors, keywords)
 
     def actions(self, data: dict[str, Any], limit: int) -> tuple[Event, ...]:
         if "ACTIONS" in data:
@@ -259,6 +271,17 @@ class Machine:
                 inferred.append((name, *args))
         return tuple(inferred)
 
+    def _arguments(
+        self, name: str, values: tuple[object, ...]
+    ) -> tuple[tuple[object, ...], dict[str, object]]:
+        """Events supply values in declaration order, including keyword-only slots."""
+        if name not in self.keywords:
+            return values, {}
+        start, names = self.keywords[name]
+        if len(values) > start + len(names):
+            raise ValueError(f"too many arguments for {name}")
+        return values[:start], dict(zip(names, values[start:], strict=False))
+
     def validate(self, event: object) -> None:
         if (
             type(event) is not tuple
@@ -269,7 +292,8 @@ class Machine:
             raise ValueError("expected a discovered (function_name, *args) event")
         _key(event)
         fn = self.functions[event[0]]
-        args = inspect.signature(fn).bind(self.initial, *event[1:])
+        positional, keywords = self._arguments(event[0], (self.initial, *event[1:]))
+        args = inspect.signature(fn).bind(*positional, **keywords)
         args.apply_defaults()
         hints = get_type_hints(fn)
         for key, value in args.arguments.items():
@@ -282,7 +306,8 @@ class Machine:
         name, *args = event
         if not isinstance(name, str):
             raise ValueError("invalid action")
-        result = self.functions[name](state, *args)
+        positional, keywords = self._arguments(name, (state, *args))
+        result = self.functions[name](*positional, **keywords)
         if type(result) is type(self.initial):
             return result, False
         if type(result) in self.errors[name]:
