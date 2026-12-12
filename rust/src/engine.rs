@@ -87,6 +87,14 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
             }
         }
     }
+    if w.policy.verified {
+        let sources = w
+            .sources
+            .iter()
+            .filter(|s| s.layer() == "core" && selected_path(&s.path))
+            .collect::<Vec<_>>();
+        found.extend(crate::verify::profile::check(&w.root, &sources));
+    }
     sort(&mut found);
     let mut ignores = Vec::new();
     for ignore in &w.ignores {

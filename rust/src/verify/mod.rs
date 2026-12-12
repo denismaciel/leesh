@@ -8,6 +8,7 @@ pub mod ir_ops;
 pub mod lint;
 pub mod lower;
 pub mod mutate;
+pub(crate) mod profile;
 pub mod runner;
 pub mod setup;
 pub mod spec;

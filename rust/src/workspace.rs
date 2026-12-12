@@ -54,6 +54,7 @@ pub struct AllowedDependency {
 }
 #[derive(Debug, Clone)]
 pub struct Policy {
+    pub verified: bool,
     pub typing: bool,
     pub domain_modeling: bool,
     pub python_quality: bool,
@@ -631,13 +632,27 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
     for n in domains.keys() {
         visit(n, &domains, &mut vec![], &mut done)?
     }
+    let verified = match w.get("profile") {
+        None => false,
+        Some(v) if v.as_str() == Some("verified") => true,
+        Some(_) => return Err("workspace.profile must be \"verified\"".into()),
+    };
     let enabled = |key: &str| {
+        if verified {
+            if w.get(key).is_some_and(|v| v.as_bool() != Some(true)) {
+                return Err(format!(
+                    "workspace.{key} must be true with the verified profile"
+                ));
+            }
+            return Ok(true);
+        }
         w.get(key).map_or(Ok(false), |v| {
             v.as_bool()
                 .ok_or_else(|| format!("workspace.{key} must be true or false"))
         })
     };
     Ok(Policy {
+        verified,
         typing: enabled("strict_typing")?,
         domain_modeling: enabled("domain_modeling")?,
         python_quality: enabled("python_quality")?,
@@ -1366,6 +1381,7 @@ fn load_impl(
             "dependency_override_budget",
             "baseline",
             "strict",
+            "profile",
             "strict_typing",
             "domain_modeling",
             "python_quality",
@@ -1431,6 +1447,10 @@ fn load_impl(
     }
     let d: Value = serde_json::from_str(DEFAULTS).unwrap();
     let policy = policy(&raw, w, &d)?;
+    if policy.verified && w.get("strict").is_some() && !strict {
+        return Err("workspace.strict must be true with the verified profile".into());
+    }
+    let strict = strict || policy.verified;
     let names: Vec<String> = LAYERS
         .iter()
         .map(|s| s.to_string())

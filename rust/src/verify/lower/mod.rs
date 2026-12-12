@@ -243,6 +243,7 @@ pub struct LowerReport {
 }
 
 struct Lowerer {
+    static_only: bool,
     active_hooks: HashSet<String>,
     python_mode: bool,
     loader: ModuleLoader,
@@ -296,6 +297,7 @@ struct Lowerer {
 impl Lowerer {
     fn new(loader: ModuleLoader, target_module: String) -> Self {
         Self {
+            static_only: false,
             active_hooks: HashSet::new(),
             python_mode: false,
             loader,
@@ -664,6 +666,29 @@ pub(super) fn lower_selected(
     mode: Selection,
     names: &[String],
 ) -> Result<LowerReport, VerifyError> {
+    lower_target(
+        target_path,
+        rel_module_no_ext,
+        source_rel_path,
+        src_roots,
+        workspace_root,
+        mode,
+        names,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_target(
+    target_path: &Path,
+    rel_module_no_ext: &str,
+    source_rel_path: &str,
+    src_roots: Vec<PathBuf>,
+    workspace_root: Option<&Path>,
+    mode: Selection,
+    names: &[String],
+    static_only: bool,
+) -> Result<LowerReport, VerifyError> {
     let target_module = rel_module_no_ext.replace(['/', '\\'], ".");
     let mut loader = ModuleLoader::new(src_roots, workspace_root.map(Path::to_path_buf));
     loader.load_file(&target_module, target_path)?;
@@ -673,6 +698,7 @@ pub(super) fn lower_selected(
         selection::select(loader.modules.get_mut(&target_module).unwrap(), mode, names)?
     };
     let mut lowerer = Lowerer::new(loader, target_module);
+    lowerer.static_only = static_only;
     lowerer.python_mode = mode != Selection::Contracts;
     let mut report = lowerer.run(rel_module_no_ext, source_rel_path)?;
     report.ir.prelude.python_proof = mode != Selection::Contracts;

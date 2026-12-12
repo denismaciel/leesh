@@ -303,5 +303,20 @@
     "code": "LIT514",
     "name": "unused-parameter",
     "documentation": "A function or method parameter is never read in its body (opt-in via `workspace.dead_code`).\n\nEnabled with `workspace.dead_code = true` (or `--dead-code`). Reported only when the function's signature is not constrained by an external contract: `self`/`cls`, `_`-prefixed names, `*args`/`**kwargs`, abstract/stub bodies, `Protocol` definitions and implementations, overrides, third-party base subclasses, registration-decorated handlers, and functions passed as callback values are exempt."
+  },
+  {
+    "code": "LIT601",
+    "name": "verified-immutable",
+    "documentation": "Verified core code uses mutable containers or state. Use immutable values and compute a new value for each update."
+  },
+  {
+    "code": "LIT602",
+    "name": "verified-declaration",
+    "documentation": "Verified core code needs static declarations, typed synchronous functions and explicit outcomes. Move effects and dynamic setup to a boundary."
+  },
+  {
+    "code": "LIT603",
+    "name": "verified-translation",
+    "documentation": "The automatic Python proof translator cannot model this function without assumptions. Run leesh verify check --auto for proof obligations."
   }
 ]

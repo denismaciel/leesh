@@ -139,6 +139,9 @@ impl Lowerer {
         {
             return Ok(());
         }
+        if self.static_only {
+            return Ok(());
+        }
         let Some(binary) = std::env::var_os("LEESH_FINILEI_ADAPTER") else {
             return Ok(());
         };
