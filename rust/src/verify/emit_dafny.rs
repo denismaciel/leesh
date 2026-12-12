@@ -836,6 +836,9 @@ impl Emitter {
             self.emit_line(
                 "    ensures idx == -1 || (0 <= idx <= |s| - |sep| && s[idx..idx + |sep|] == sep)",
             );
+            if p.python_proof && p.contains_str {
+                self.emit_line("    ensures (idx >= 0) <==> ContainsStr(s, sep)");
+            }
             self.emit_line("    decreases |s|");
             self.emit_line("  {");
             self.emit_line("    if |s| < |sep| then -1");
@@ -848,6 +851,9 @@ impl Emitter {
             self.emit_line("  function SplitFirst(s: string, sep: string): (result: seq<string>)");
             self.emit_line("    requires |sep| > 0");
             self.emit_line("    ensures 1 <= |result| <= 2");
+            if p.python_proof && p.contains_str {
+                self.emit_line("    ensures (|result| == 2) <==> ContainsStr(s, sep)");
+            }
             self.emit_line("  {");
             self.emit_line("    var idx := FindSubstr(s, sep);");
             self.emit_line("    if idx < 0 then [s]");

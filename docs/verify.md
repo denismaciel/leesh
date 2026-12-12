@@ -86,6 +86,13 @@ field annotation. Unsupported hooks report the class and statement line.
 Python proofs reject writes through possibly shared collections and identity
 comparisons on collections, since the model represents their contents.
 
+When a helper reads `s[0]` unconditionally, Leesh can ask Dafny to prove
+`len(s) >= 1` at each call site. The same check applies to every item in
+`"".join(word[0] for word in words)`. A caller that filters empty words can
+pass even though the helper fails on its own. The audit report lists the
+helper's inferred precondition. Directly selected functions keep their
+original input domain.
+
 ### Iterating over mappings and sets
 
 For supported traversals, Dafny checks that the visited keys form a permutation

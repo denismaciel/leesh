@@ -653,13 +653,14 @@ pub(super) fn lower_selected(
             .chain(ir.enums.iter_mut().flat_map(|e| &mut e.methods))
             .chain(ir.unions.iter_mut().flat_map(|u| &mut u.methods))
         {
+            let selected = targets
+                .iter()
+                .any(|name| sanitize_ident(name) == function.name);
+            if ir.prelude.char_at && !selected {
+                helpers::require_helper_indices(function);
+            }
             if order {
-                order::lower(
-                    function,
-                    targets
-                        .iter()
-                        .any(|name| sanitize_ident(name) == function.name),
-                )?;
+                order::lower(function, selected)?;
             }
             method_stmt::localize_rebound_params(function);
         }

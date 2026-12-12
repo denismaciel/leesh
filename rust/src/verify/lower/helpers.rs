@@ -3,7 +3,10 @@
 use super::imports::{ImportTarget, ModuleLoader};
 use super::{DataclassMeta, VerifyError};
 use crate::verify::emit_dafny::format_expr_for_spec;
-use crate::verify::ir::{BinOp, EnumKind, Expr, Param, SourceLoc, Stmt, Type, sanitize_ident};
+use crate::verify::ir::{
+    BinOp, EnumKind, Expr, FnBody, FunctionDecl, Param, SourceLoc, Stmt, Type, UnaryOp,
+    sanitize_ident,
+};
 use ruff_python_ast as py;
 use ruff_text_size::Ranged;
 use std::collections::{HashMap, HashSet};
@@ -1920,5 +1923,89 @@ pub(super) fn collect_attr_calls_in_expr(expr: &py::Expr, out: &mut Vec<(Vec<Str
             }
         }
         _ => {}
+    }
+}
+
+/// Transfer unconditional character-index bounds to helper call sites.
+/// The selected entry point keeps its original domain. A caller must prove
+/// these bounds, for example from its preceding nonempty-word filter.
+pub(super) fn require_helper_indices(f: &mut FunctionDecl) {
+    fn minimum(expr: &Expr) -> Option<(&Expr, i64)> {
+        let Expr::Call { callee, args } = expr else {
+            return None;
+        };
+        if callee != "Py'CharAt" {
+            return None;
+        }
+        let [s, index] = args.as_slice() else {
+            return None;
+        };
+        let size = match index {
+            Expr::IntLit(n) if *n >= 0 => n.checked_add(1)?,
+            Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                expr,
+            } if let Expr::IntLit(n) = expr.as_ref()
+                && *n > 0 =>
+            {
+                *n
+            }
+            _ => return None,
+        };
+        Some((s, size))
+    }
+
+    fn bound(e: &Expr, params: &[Param]) -> Option<String> {
+        if let Some((Expr::Var(s), n)) = minimum(e)
+            && params.iter().any(|p| p.name == *s && p.ty == Type::Str)
+        {
+            return Some(format!("|{s}| >= {n}"));
+        }
+        let Expr::SeqMap { idx_var, len, body } = e else {
+            return None;
+        };
+        let Expr::Len(seq) = len.as_ref() else {
+            return None;
+        };
+        let Expr::Var(xs) = seq.as_ref() else {
+            return None;
+        };
+        let (Expr::Index { target, index }, n) = minimum(body)? else {
+            return None;
+        };
+        if target != seq
+            || !matches!(index.as_ref(),Expr::Var(i) if i==idx_var)
+            || !params
+                .iter()
+                .any(|p| p.name == *xs && matches!(&p.ty, Type::Seq(t) if **t == Type::Str))
+        {
+            return None;
+        }
+        Some(format!(
+            "forall {idx_var} :: 0 <= {idx_var} < |{xs}| ==> |{xs}[{idx_var}]| >= {n}"
+        ))
+    }
+    let Some(FnBody::Expr(body)) = &f.body else {
+        return;
+    };
+    let mut pending = vec![body];
+    while let Some(e) = pending.pop() {
+        match e {
+            Expr::Let { var, val, body } => {
+                pending.push(val);
+                if !f.params.iter().any(|p| p.name == *var) {
+                    pending.push(body);
+                }
+            }
+            Expr::JoinStr { xs, .. } => pending.push(xs),
+            _ => {
+                if let Some(condition) = bound(e, &f.params)
+                    && !f.requires.contains(&condition)
+                {
+                    f.requires.push(condition);
+                    f.requires_locs.push(f.loc.clone());
+                }
+            }
+        }
     }
 }

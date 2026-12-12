@@ -502,3 +502,40 @@ def test_guarded_consumption_proves_termination_and_parameter_rebinding(
     assert "PASS logic::rebound" in result.stdout
     assert "FAIL logic::stuck" in result.stderr
     assert "termination" in result.stderr or "decrease" in result.stderr
+
+
+def test_helper_index_bounds_are_checked_at_calls(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "words.py": """\
+                def initials(words: list[str]) -> str:
+                    return "".join(word[0] for word in words)
+
+                def cleaned(words: list[str]) -> str:
+                    return initials([word for word in words if word])
+
+                def unsafe(words: list[str]) -> str:
+                    return initials(words)
+
+                def split_pair(value: str) -> str:
+                    if "@" not in value:
+                        return ""
+                    first, last = value.split("@", 1)
+                    return last
+            """
+        }
+    )
+    report = project.root / "audit.json"
+    result = project.run(
+        "verify", "check", "--auto", "--dafny", dafny, "--report", str(report), "words.py"
+    )
+    output = result.stdout + result.stderr
+    targets = {t["target"].split("::")[-1]: t for t in json.loads(report.read_text())["targets"]}
+    assert targets["initials"]["status"] == "failed", output
+    assert not targets["initials"]["preconditions"]
+    assert targets["unsafe"]["status"] == "failed", output
+    assert targets["cleaned"]["status"] == "passed", output
+    assert targets["split_pair"]["status"] == "passed", output
+    conditions = targets["cleaned"]["preconditions"]
+    assert [c["function"] for c in conditions] == ["initials"]
+    assert "forall" in conditions[0]["requires"][0]
