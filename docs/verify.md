@@ -154,8 +154,10 @@ An empty needle can match at that same position and fail the termination proof.
 
 ### Iterating over mappings and sets
 
-On a fresh local dictionary, `data.pop(key, default)` evaluates the default
-even when the key exists. Leesh tracks each removal, including nested pops.
+For a fresh local dictionary, Leesh checks assignments such as
+`item = data.pop("main", data.pop("fallback", None))`. Python removes the
+fallback even when the main key exists. This requires literal string keys,
+a final default of `None` and no escaping aliases.
 A guarded loop copying entries into a fresh dictionary can use a map
 comprehension when it preserves keys and never reads the partial result.
 Dafny checks the value calculation for each entry on the active path.
