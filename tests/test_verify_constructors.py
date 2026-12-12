@@ -166,3 +166,88 @@ def test_inferred_integer_guard_and_assertion(
         assert result.returncode == 0 and "PASS" in output, output
     else:
         assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize(
+    ("expr", "valid"),
+    [
+        ('Span(1, 4, "abc")', True),
+        ('Span(-1, 2, "abc")', False),
+        ('Span(1, 1, "")', False),
+        ('Span(1, 5, "abc")', False),
+        ('replace(Span(1, 4, "abc"), quote="a")', False),
+        ("Proposal((1, 2))", True),
+        ("Proposal(())", False),
+    ],
+)
+def test_inferred_span_and_proposal_guards(
+    project: Project, dafny: str, expr: str, valid: bool
+) -> None:
+    cls = "Proposal" if expr.startswith("Proposal") else "Span"
+    project.write(
+        {
+            MODEL: """\
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True)
+                class Span:
+                    start: int
+                    end: int
+                    quote: str
+
+                    def __post_init__(self) -> None:
+                        if self.start < 0 or self.end <= 0 or not self.quote:
+                            raise ValueError("Invalid span")
+                        if self.end - self.start != len(self.quote):
+                            raise ValueError("Wrong length")
+
+                @dataclass(frozen=True)
+                class Proposal:
+                    changes: tuple[int, ...]
+
+                    def __post_init__(self) -> None:
+                        if not self.changes:
+                            raise ValueError("Empty")
+            """,
+            CORE: f"""\
+                from dataclasses import replace
+                from example.domains.orders.model import Proposal, Span
+
+                def check() -> None:
+                    assert isinstance({expr}, {cls})
+            """,
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize("binding", ["def len(text: str) -> int: return 0", "from other import *"])
+def test_shadowed_len_in_guard_is_blocked(project: Project, dafny: str, binding: str) -> None:
+    project.write(
+        {
+            CORE: f"""\
+                from dataclasses import dataclass
+
+                {binding}
+
+                @dataclass(frozen=True)
+                class Label:
+                    text: str
+
+                    def __post_init__(self) -> None:
+                        if len(self.text) == 0:
+                            raise ValueError("Empty")
+
+                def make() -> Label:
+                    return Label("abc")
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and "unrecognized __post_init__ guard" in output, output

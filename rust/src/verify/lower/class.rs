@@ -1466,56 +1466,134 @@ impl Lowerer {
     }
 }
 
-/// Keep inferred checks in the pure integer subset. In particular a guard
-/// must not execute a property, a user-defined comparison or a method call.
-fn guard_operand(expr: &py::Expr, meta: &DataclassMeta, record: &str) -> Option<String> {
-    match expr {
-        py::Expr::Attribute(a) if matches!(a.value.as_ref(), py::Expr::Name(n) if n.id.as_str() == "self") =>
-        {
-            let field = meta
-                .fields
-                .iter()
-                .find(|f| f.py_name == a.attr.as_str() && f.ty == Type::Int)?;
-            Some(format!("{record}.{}", field.name))
-        }
-        py::Expr::NumberLiteral(n) => match &n.value {
-            py::Number::Int(i) => Some(i.to_string()),
-            _ => None,
-        },
-        py::Expr::UnaryOp(u) if u.op == py::UnaryOp::USub => {
-            Some(format!("(-{})", guard_operand(&u.operand, meta, record)?))
-        }
-        _ => None,
-    }
+/// A closed, total expression subset for post-init guards. Only read data
+/// fields on the already constructed record, never methods or properties.
+struct GuardContext<'a> {
+    meta: &'a DataclassMeta,
+    module: &'a ParsedModule,
+    record: &'a str,
 }
 
-fn guard_test(expr: &py::Expr, meta: &DataclassMeta, record: &str) -> Option<String> {
-    let py::Expr::Compare(test) = expr else {
-        return None;
-    };
-    let mut clauses = Vec::new();
-    for (pair, op) in test.operands.windows(2).zip(&test.ops) {
-        let left = guard_operand(&pair[0], meta, record)?;
-        let right = guard_operand(&pair[1], meta, record)?;
-        let op = match op {
-            py::CmpOp::Lt => "<",
-            py::CmpOp::LtE => "<=",
-            py::CmpOp::Gt => ">",
-            py::CmpOp::GtE => ">=",
-            py::CmpOp::Eq => "==",
-            py::CmpOp::NotEq => "!=",
-            _ => return None,
+impl GuardContext<'_> {
+    fn field(&self, expr: &py::Expr) -> Option<(String, &Type)> {
+        let py::Expr::Attribute(a) = expr else {
+            return None;
         };
-        clauses.push(format!("{left} {op} {right}"));
+        if !matches!(a.value.as_ref(), py::Expr::Name(n) if n.id.as_str() == "self")
+            || self.meta.methods.contains_key(a.attr.as_str())
+        {
+            return None;
+        }
+        let field = self
+            .meta
+            .fields
+            .iter()
+            .find(|f| f.py_name == a.attr.as_str())?;
+        Some((format!("{}.{}", self.record, field.name), &field.ty))
     }
-    Some(clauses.join(" && "))
+
+    fn length(&self, expr: &py::Expr) -> Option<String> {
+        let (name, ty) = self.field(expr)?;
+        match ty {
+            Type::Str | Type::Seq(_) | Type::Set(_) | Type::Map(_, _) => Some(format!("|{name}|")),
+            _ => None,
+        }
+    }
+
+    fn integer(&self, expr: &py::Expr) -> Option<String> {
+        match expr {
+            py::Expr::Attribute(_) => {
+                let (name, ty) = self.field(expr)?;
+                (*ty == Type::Int).then_some(name)
+            }
+            py::Expr::NumberLiteral(n) => match &n.value {
+                py::Number::Int(i) => Some(i.to_string()),
+                _ => None,
+            },
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::USub => {
+                Some(format!("(-{})", self.integer(&u.operand)?))
+            }
+            py::Expr::BinOp(b) => {
+                let op = match b.op {
+                    py::Operator::Add => "+",
+                    py::Operator::Sub => "-",
+                    _ => return None,
+                };
+                Some(format!(
+                    "({} {op} {})",
+                    self.integer(&b.left)?,
+                    self.integer(&b.right)?
+                ))
+            }
+            py::Expr::Call(call)
+                if matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "len")
+                    && call.arguments.keywords.is_empty()
+                    && self.module.require_unique("len").is_ok()
+                    && !self.module.functions.contains_key("len")
+                    && !self.module.classes.contains_key("len")
+                    && !self.module.constants.contains_key("len")
+                    && !self.module.type_aliases.contains_key("len")
+                    && !self.module.imports.contains_key("len")
+                    && !self.module.module_imports.contains_key("len") =>
+            {
+                let [arg] = call.arguments.args.as_ref() else {
+                    return None;
+                };
+                self.length(arg)
+            }
+            _ => None,
+        }
+    }
+
+    fn test(&self, expr: &py::Expr) -> Option<String> {
+        match expr {
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+                Some(format!("!({})", self.test(&u.operand)?))
+            }
+            py::Expr::BoolOp(b) => {
+                let join = match b.op {
+                    py::BoolOp::And => " && ",
+                    py::BoolOp::Or => " || ",
+                };
+                let clauses = b
+                    .values
+                    .iter()
+                    .map(|v| self.test(v))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("({})", clauses.join(join)))
+            }
+            py::Expr::Attribute(_) => {
+                let (name, ty) = self.field(expr)?;
+                match ty {
+                    Type::Bool => Some(name),
+                    Type::Int => Some(format!("({name} != 0)")),
+                    _ => Some(format!("({} > 0)", self.length(expr)?)),
+                }
+            }
+            py::Expr::Compare(test) => {
+                let mut clauses = Vec::new();
+                for (pair, op) in test.operands.windows(2).zip(&test.ops) {
+                    let left = self.integer(&pair[0])?;
+                    let right = self.integer(&pair[1])?;
+                    let op = match op {
+                        py::CmpOp::Lt => "<",
+                        py::CmpOp::LtE => "<=",
+                        py::CmpOp::Gt => ">",
+                        py::CmpOp::GtE => ">=",
+                        py::CmpOp::Eq => "==",
+                        py::CmpOp::NotEq => "!=",
+                        _ => return None,
+                    };
+                    clauses.push(format!("{left} {op} {right}"));
+                }
+                Some(format!("({})", clauses.join(" && ")))
+            }
+            _ => None,
+        }
+    }
 }
 
-fn constructor_guards(
-    hook: &py::StmtFunctionDef,
-    meta: &DataclassMeta,
-    record: &str,
-) -> Option<String> {
+fn constructor_guards(hook: &py::StmtFunctionDef, ctx: GuardContext<'_>) -> Option<String> {
     let params = &hook.parameters;
     let [param] = params.args.as_slice() else {
         return None;
@@ -1538,7 +1616,7 @@ fn constructor_guards(
                     .as_deref()
                     .is_none_or(|m| matches!(m, py::Expr::StringLiteral(_))) =>
             {
-                guards.push(guard_test(&a.test, meta, record)?);
+                guards.push(ctx.test(&a.test)?);
             }
             py::Stmt::If(branch) if branch.elif_else_clauses.is_empty() => {
                 let [py::Stmt::Raise(raise)] = branch.body.as_ref() else {
@@ -1557,7 +1635,7 @@ fn constructor_guards(
                 {
                     return None;
                 }
-                guards.push(format!("!({})", guard_test(&branch.test, meta, record)?));
+                guards.push(format!("!({})", ctx.test(&branch.test)?));
             }
             _ if is_docstring_stmt(stmt) => (),
             _ => return None,
@@ -1616,7 +1694,7 @@ impl Lowerer {
         for stmt in &class.body {
             match stmt {
                 py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && guard.is_none() => {
-                    guard = Some(constructor_guards(f, meta, &name)
+                    guard = Some(constructor_guards(f, GuardContext { meta, module: self.loader.get(&meta.module), record: &name })
                         .ok_or_else(|| unsupported("unrecognized __post_init__ guard"))?);
                 }
                 py::Stmt::FunctionDef(f)

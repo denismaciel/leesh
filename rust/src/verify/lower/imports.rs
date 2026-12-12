@@ -492,7 +492,7 @@ impl<'a> Visitor<'a> for IndirectBindings {
 }
 
 impl ParsedModule {
-    fn require_unique(&self, name: &str) -> Result<(), VerifyError> {
+    pub(super) fn require_unique(&self, name: &str) -> Result<(), VerifyError> {
         if self.ambiguous.contains(name) || self.ambiguous.contains("*") {
             return Err(VerifyError::new(format!(
                 "ambiguous module binding `{}.{name}`",
