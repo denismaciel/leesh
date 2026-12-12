@@ -16,6 +16,9 @@ struct GuardContext<'a> {
     module: &'a ParsedModule,
     record: String,
     hook_line: usize,
+    caller: &'a ParsedModule,
+    env: &'a LocalEnv,
+    refusal: Option<String>,
 }
 
 fn builtin(module: &ParsedModule, name: &str) -> bool {
@@ -444,13 +447,17 @@ impl Lowerer {
             module: self.loader.get(&meta.module),
             record: name.clone(),
             hook_line: 0,
+            caller: self.loader.get(module),
+            env,
+            refusal: None,
         };
         for stmt in &class.body {
             match stmt {
                 py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && steps.is_none() => {
                     steps = Some(checked_steps(self, f, &mut ctx, &value).ok_or_else(|| {
                         unsupported(&format!(
-                            "unrecognized __post_init__ guard or normalization in `{}.__post_init__` at {}:{}",
+                            "{} in `{}.__post_init__` at {}:{}",
+                            ctx.refusal.as_deref().unwrap_or("unrecognized __post_init__ guard or normalization"),
                             class.name, ctx.module.display_path, ctx.hook_line
                         ))
                     })?);

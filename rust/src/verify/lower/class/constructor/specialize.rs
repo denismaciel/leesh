@@ -4,6 +4,7 @@
 use super::*;
 
 mod numeric;
+mod sequences;
 use ruff_python_ast::visitor::{self, Visitor};
 
 #[derive(Default)]
@@ -182,7 +183,7 @@ impl Path<'_, '_> {
     // A concrete sequence literal is a finite list or tuple. Its tuple
     // snapshot preserves order and elements in the sequence representation.
     // Refuse annotations promising a mutable list, and unknown iterables.
-    fn optional_tuple(&self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
+    fn optional_tuple(&mut self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
         let py::Expr::Call(call) = rhs else {
             return None;
         };
@@ -195,7 +196,7 @@ impl Path<'_, '_> {
             || !call.arguments.keywords.is_empty()
             || self.ctx.data_field(arg)?.py_name != key
             || !matches!(self.ctx.field(arg)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
-            || !matches!(self.value(arg)?, Expr::Some(v) if matches!(v.as_ref(), Expr::SeqLit(_)))
+            || self.literal_length(arg).is_none()
         {
             return None;
         }
@@ -218,13 +219,7 @@ impl Path<'_, '_> {
     }
 
     fn sequence_length(&mut self, expr: &py::Expr) -> Option<usize> {
-        let Expr::Some(inner) = self.value(expr)? else {
-            return None;
-        };
-        let Expr::SeqLit(items) = inner.as_ref() else {
-            return None;
-        };
-        let length = items.len();
+        let length = self.literal_length(expr)?;
         let (name, Type::Option(ty)) = self.ctx.field(expr)? else {
             return None;
         };
