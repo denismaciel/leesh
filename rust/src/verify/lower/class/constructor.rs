@@ -2,6 +2,7 @@
 //! Each supported statement must be total or emit a checked assertion.
 use super::*;
 
+mod frozen_children;
 mod specialize;
 
 enum Step {
@@ -385,6 +386,9 @@ fn checked_steps(
     ctx: &mut GuardContext<'_>,
     value: &Expr,
 ) -> Option<Vec<Step>> {
+    if let Some(steps) = frozen_children::steps(ctx, hook) {
+        return Some(steps);
+    }
     let original = ctx.record.clone();
     if let Some(steps) = constructor_steps(hook, ctx) {
         return Some(steps);

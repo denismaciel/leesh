@@ -1965,6 +1965,20 @@ impl Lowerer {
                 }
                 let left = payload(&lhs_ty);
                 let right = payload(&rhs_ty);
+                // A mapping's seq<T> values can be lists or tuples. A freeze
+                // can change that distinction without changing the Dafny value.
+                if self.python_mode
+                    && matches!((left, right), (Type::Map(_, a), Type::Map(_, b))
+                        if matches!(payload(a), Type::Seq(_)) && matches!(payload(b), Type::Seq(_)))
+                    && !matches!(&lhs_expr, Expr::MapLit(items) if items.is_empty())
+                    && !matches!(&rhs_expr, Expr::MapLit(items) if items.is_empty())
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "mapping equality requires known Python sequence classes",
+                    ));
+                }
                 if self.python_mode
                     && matches!(left, Type::Seq(_) | Type::Tuple(_))
                     && matches!(right, Type::Seq(_) | Type::Tuple(_))
