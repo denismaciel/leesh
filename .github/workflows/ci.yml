@@ -42,6 +42,8 @@ jobs:
       - name: Enable the pinned solver for Python verification tests
         if: matrix.python == '3.14'
         run: |
+          uv run --no-project python scripts/generate_unicode.py
+          git diff --exit-code -- rust/src/verify/unicode
           rust/target/release/leesh-rust verify setup
           echo "LEESH_DAFNY=$HOME/.cache/leesh/dafny/4.11.0/dafny/dafny" >> "$GITHUB_ENV"
       - run: make test

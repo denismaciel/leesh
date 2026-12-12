@@ -71,8 +71,8 @@ reflect an incomplete model or missing invariant. Confirm suspected defects
 in Python before changing production code.
 
 Ordinary `assert` and `typing.assert_never` now generate proof obligations.
-Leesh infers bounds for simple counting loops, checks restricted integer
-guards in `__post_init__` at constructor and `dataclasses.replace` calls, and
+Leesh infers bounds for simple counting loops, checks field comparisons, boolean
+conditions, collection lengths and simple arithmetic in `__post_init__` at constructor and `dataclasses.replace` calls, and
 tracks narrowed types in supported unions. Incoming records still need their
 own checks. Dynamic imports and arbitrary constructor hooks can block a proof.
 
@@ -125,13 +125,32 @@ models compiled by Dafny with the original Python on sampled inputs. A skipped
 comparison or zero tested inputs fails the command. Sampling can expose a
 translation bug but cannot prove equivalence. The model assumes accurate type
 annotations, pure values and ordinary imports. Mathematical reals can differ
-from floating-point Python. ASCII case transformations require a proven ASCII
-input, for example a branch guarded by `s.isascii()`. String iteration
+from floating-point Python. String iteration
 yields one-character strings. Strict zip comprehensions require equal input
 lengths. The UUID model uses canonical lowercase strings for formatting and
 hexadecimal digits for integer conversion and ordering. These rules apply
 to the Python proof modes. Existing hand-written contract sidecars retain
 their original prelude and trust assumptions.
+
+### Unicode model
+
+Python proofs use Unicode 16.0.0 scalar strings. Leesh generates case mappings
+and character classes from CPython 3.14. Other runtimes can differ for characters
+whose Unicode properties changed. Lone surrogates are outside this model.
+The model covers `lower`, `upper`, `casefold`, `ord`, `isascii`, `isalnum`,
+`isalpha`, `isdigit`, `isdecimal` and `isnumeric`. Calling `ord` requires
+proof that the input has exactly one character.
+
+For example, `"ß".casefold()` has length two. Guarding a string with
+`s.isascii()` lets Dafny prove that case conversion preserves its length.
+Dafny checks the lookup algorithm and its bounds. The table contents are
+hidden from the solver, so a valid assertion about a particular non-ASCII
+mapping can remain unproved. CI regenerates the data with
+`uv run --python 3.14 --no-project python scripts/generate_unicode.py` and
+checks for drift. Differential tests exercise the compiled tables, including
+context-sensitive Greek sigma and multi-character expansions.
+
+### Bounded schedules
 
 For retries, ordering, idempotency and deadlocks, use the Python CLI's
 [bounded TLA+ workflow](verify-state.md). Both `diff` and `state` require

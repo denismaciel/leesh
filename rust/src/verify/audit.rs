@@ -84,6 +84,7 @@ pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result
         "assumptions":["Static annotations describe runtime inputs and imports resolve as written",
         "Pure values with no hidden mutation, monkey patching, I/O or concurrency",
         "Mathematical integers and reals, finite sequences and maps, modeled time and UUID values",
+        "Unicode scalar strings with CPython 3.14 Unicode 16.0.0 mappings and character classes",
         "The Python translator, Dafny and its solver are trusted. Check the generated model against Python"],
         "targets":targets});
     let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;

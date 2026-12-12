@@ -288,6 +288,17 @@ _STR_BOUNDARY_SEEDS: Final[tuple[str, ...]] = (
     "ABC",
     "ß",
     "É",
+    "İ",
+    "Σ",
+    "ΟΣ",
+    "ΟΣΑ",
+    "ÁΣ́",
+    "ÁΣ́B",
+    "𐐀",
+    "ﬃ",
+    "²",
+    "Ⅻ",
+    "٣",
     "a@b.com",
     "../etc/passwd",
 )
@@ -3273,7 +3284,13 @@ def _import_compiled_dafny(
     py_out_dir: Path, dafny_module_name: str
 ) -> tuple[types.ModuleType, Any, dict[str, Any]]:
     mangled_mod = _dafny_py_mangle(dafny_module_name)
-    managed_prefixes = ("_dafny", "System_", "module_", mangled_mod)
+    managed_prefixes = (
+        "_dafny",
+        "System_",
+        "module_",
+        mangled_mod,
+        _dafny_py_mangle(dafny_module_name + "Unicode16"),
+    )
     saved_modules: dict[str, Any] = {}
     for key in list(sys.modules.keys()):
         if key in managed_prefixes or any(key.startswith(p + ".") for p in managed_prefixes):
@@ -3285,8 +3302,7 @@ def _import_compiled_dafny(
         dafny_rt = importlib.import_module("_dafny")
         dafny_mod = importlib.import_module(mangled_mod)
     except ImportError:
-        sys.path.remove(out_str)
-        sys.modules.update(saved_modules)
+        _cleanup_compiled_dafny(py_out_dir, dafny_module_name, saved_modules)
         raise
     return dafny_mod, dafny_rt, saved_modules
 
@@ -3295,7 +3311,13 @@ def _cleanup_compiled_dafny(
     py_out_dir: Path, dafny_module_name: str, saved_modules: dict[str, Any]
 ) -> None:
     mangled_mod = _dafny_py_mangle(dafny_module_name)
-    managed_prefixes = ("_dafny", "System_", "module_", mangled_mod)
+    managed_prefixes = (
+        "_dafny",
+        "System_",
+        "module_",
+        mangled_mod,
+        _dafny_py_mangle(dafny_module_name + "Unicode16"),
+    )
     for key in list(sys.modules.keys()):
         if key in managed_prefixes or any(key.startswith(p + ".") for p in managed_prefixes):
             sys.modules.pop(key, None)

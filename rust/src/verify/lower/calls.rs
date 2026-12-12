@@ -562,18 +562,26 @@ impl Lowerer {
                     Type::Bool,
                 ));
             }
-            // The legacy model is ASCII-only. Prove this at each call instead
-            // of pretending that Unicode case conversion is length-preserving.
-            let check_ascii = |s: Expr, checked: bool| {
-                if checked {
-                    Expr::Call {
-                        callee: "PyCheckedAscii".into(),
-                        args: vec![s],
-                    }
-                } else {
-                    s
+            if self.python_mode && call.arguments.is_empty() {
+                let predicate = match method {
+                    "isdigit" => Some("PyIsDigit"),
+                    "isalpha" => Some("PyIsAlpha"),
+                    "isnumeric" => Some("PyIsNumeric"),
+                    "isdecimal" => Some("PyIsDecimal"),
+                    _ => None,
+                };
+                if let Some(callee) = predicate {
+                    let (s, ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                    let s = self.coerce_expr(s, &ty, &Type::Str, line)?;
+                    return Ok((
+                        Expr::Call {
+                            callee: callee.into(),
+                            args: vec![s],
+                        },
+                        Type::Bool,
+                    ));
                 }
-            };
+            }
 
             // `s.strip().casefold()` -> `StripCasefold(s)`
             if method == "casefold"
@@ -590,7 +598,7 @@ impl Lowerer {
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
                 if self.python_mode {
                     return Ok((
-                        Expr::Casefold(Box::new(Expr::Strip(Box::new(check_ascii(s_expr, true))))),
+                        Expr::Casefold(Box::new(Expr::Strip(Box::new(s_expr)))),
                         Type::Str,
                     ));
                 }
@@ -604,10 +612,7 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((
-                    Expr::Casefold(Box::new(check_ascii(s_expr, self.python_mode))),
-                    Type::Str,
-                ));
+                return Ok((Expr::Casefold(Box::new(s_expr)), Type::Str));
             }
 
             // `s.lower()` -> `Lower(s)`
@@ -617,10 +622,7 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((
-                    Expr::Lower(Box::new(check_ascii(s_expr, self.python_mode))),
-                    Type::Str,
-                ));
+                return Ok((Expr::Lower(Box::new(s_expr)), Type::Str));
             }
 
             // `s.upper()` -> `Upper(s)`
@@ -630,10 +632,7 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                return Ok((
-                    Expr::Upper(Box::new(check_ascii(s_expr, self.python_mode))),
-                    Type::Str,
-                ));
+                return Ok((Expr::Upper(Box::new(s_expr)), Type::Str));
             }
 
             if self.python_mode
@@ -808,10 +807,7 @@ impl Lowerer {
             {
                 let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
                 if s_ty == Type::Str {
-                    return Ok((
-                        Expr::IsAlnum(Box::new(check_ascii(s_expr, self.python_mode))),
-                        Type::Bool,
-                    ));
+                    return Ok((Expr::IsAlnum(Box::new(s_expr)), Type::Bool));
                 }
             }
 
@@ -1884,6 +1880,34 @@ impl Lowerer {
                     unreachable!()
                 };
                 return self.lower_any_all_call(module, gen_expr, false, env, line);
+            }
+            "ord"
+                if self.python_mode
+                    && call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty() =>
+            {
+                let pm = self.loader.get(module);
+                pm.require_unique("ord")?;
+                if env.vars.contains_key("ord")
+                    || env.local_fns.contains_key("ord")
+                    || pm.functions.contains_key("ord")
+                    || pm.imports.contains_key("ord")
+                    || pm.classes.contains_key("ord")
+                    || pm.constants.contains_key("ord")
+                    || pm.module_imports.contains_key("ord")
+                {
+                    return Err(self.err_at(module, line, "shadowed builtin ord"));
+                }
+                let (s, ty) =
+                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
+                let s = self.coerce_expr(s, &ty, &Type::Str, line)?;
+                return Ok((
+                    Expr::Call {
+                        callee: "PyOrd".into(),
+                        args: vec![s],
+                    },
+                    Type::Int,
+                ));
             }
             "len" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
                 let (arg_expr, ty) = self.lower_expr(module, &call.arguments.args[0], env, None)?;

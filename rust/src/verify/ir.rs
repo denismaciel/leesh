@@ -106,6 +106,8 @@ pub struct PreludeNeeds {
     pub split_words: bool,
     pub slice_seq: bool,
     pub ascii: bool,
+    pub ord: bool,
+    pub unicode_predicates: std::collections::BTreeSet<&'static str>,
     pub unit: bool,
     pub option: bool,
     pub result: bool,

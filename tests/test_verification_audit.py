@@ -61,15 +61,23 @@ def test_audit_accounts_for_preconditions_and_blockers(project: Project, dafny: 
     assert step["preconditions"][0]["requires"] == ["n >= 0"]
 
 
-def test_unguarded_unicode_is_not_silently_ascii(project: Project, dafny: str) -> None:
+def test_unicode_case_expansion_and_ascii_bounds(project: Project, dafny: str) -> None:
     project.write(
         {
             "logic.py": """\
         def safe(s: str) -> str:
-            return s.lower() if s.isascii() else s
+            result = s.lower()
+            if s.isascii():
+                assert len(result) == len(s)
+            return result
 
         def unsafe(s: str) -> str:
-            return s.lower()
+            result = s.casefold()
+            assert len(result) == len(s)
+            return result
+
+        def invalid_ord(s: str) -> int:
+            return ord(s)
     """
         }
     )
@@ -77,7 +85,28 @@ def test_unguarded_unicode_is_not_silently_ascii(project: Project, dafny: str) -
     assert result.returncode == 1
     assert "PASS logic::safe" in result.stdout
     assert "FAIL logic::unsafe" in result.stderr
+    assert "assertion might not hold" in result.stderr
+    assert "FAIL logic::invalid_ord" in result.stderr
     assert "precondition" in result.stderr
+
+
+def test_unicode_tables_are_isolated_per_model(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "case.py": """\
+        def cases(s: str) -> tuple[str, str, str]:
+            return s.upper(), s.lower(), s.casefold()
+
+        def classify(s: str) -> tuple[bool, bool, bool, bool, bool]:
+            return s.isalnum(), s.isalpha(), s.isdecimal(), s.isdigit(), s.isnumeric()
+
+        def codes(s: str) -> list[int]:
+            return [ord(c) for c in s]
+    """
+        }
+    )
+    args = [str(project.root / "case.py"), "--dafny", dafny, "--samples", "40", "--allow-exec"]
+    assert checked_main(args, binary_path()) == 0
 
 
 @pytest.mark.parametrize("strong", [True, False])

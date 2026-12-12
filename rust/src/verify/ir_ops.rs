@@ -2399,7 +2399,20 @@ pub fn scan_stmts_prelude(stmts: &[Stmt], p: &mut PreludeNeeds) {
 pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
     if let Expr::Call { callee, .. } = expr {
         match callee.as_str() {
-            "PyAscii" | "PyCheckedAscii" => p.ascii = true,
+            "PyAscii" => p.ascii = true,
+            "PyOrd" => p.ord = true,
+            "PyIsDigit" => {
+                p.unicode_predicates.insert("Digit");
+            }
+            "PyIsAlpha" => {
+                p.unicode_predicates.insert("Alpha");
+            }
+            "PyIsNumeric" => {
+                p.unicode_predicates.insert("Numeric");
+            }
+            "PyIsDecimal" => {
+                p.unicode_predicates.insert("Decimal");
+            }
             "UuidOrd" => {
                 p.uuid = true;
                 p.uuid_lt = true;

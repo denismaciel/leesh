@@ -67,6 +67,42 @@ struct Emitter {
     fresh_idx: usize,
 }
 
+fn unicode_tables(p: &PreludeNeeds) -> Vec<(&'static str, &'static str)> {
+    if !p.python_proof {
+        return Vec::new();
+    }
+    [
+        (p.lower_str, "Lower", include_str!("unicode/lower.txt")),
+        (p.lower_str, "Sigma", include_str!("unicode/sigma.txt")),
+        (p.casefold, "Casefold", include_str!("unicode/casefold.txt")),
+        (p.upper_str, "Upper", include_str!("unicode/upper.txt")),
+        (p.isalnum, "Alnum", include_str!("unicode/isalnum.txt")),
+        (
+            p.unicode_predicates.contains("Digit"),
+            "Digit",
+            include_str!("unicode/isdigit.txt"),
+        ),
+        (
+            p.unicode_predicates.contains("Alpha"),
+            "Alpha",
+            include_str!("unicode/isalpha.txt"),
+        ),
+        (
+            p.unicode_predicates.contains("Decimal"),
+            "Decimal",
+            include_str!("unicode/isdecimal.txt"),
+        ),
+        (
+            p.unicode_predicates.contains("Numeric"),
+            "Numeric",
+            include_str!("unicode/isnumeric.txt"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(used, name, data)| used.then_some((name, data)))
+    .collect()
+}
+
 impl Emitter {
     fn next_tmp(&mut self) -> String {
         let id = self.fresh_idx;
@@ -106,6 +142,10 @@ impl Emitter {
         self.emit_blank();
         self.emit_line(format!("module {} {{", ir.module_name));
 
+        let tables = unicode_tables(&ir.prelude);
+        if !tables.is_empty() {
+            self.emit_line(format!("  import Ucd = {}Unicode16", ir.module_name));
+        }
         let mut need_blank = false;
 
         if self.has_prelude(&ir.prelude) {
@@ -206,6 +246,26 @@ impl Emitter {
 
         self.current_loc = None;
         self.emit_line("}");
+        // Only expose the table signatures to the caller. Z3 need not
+        // unfold thousands of scalars to prove bounds on the lookup code.
+        if !tables.is_empty() {
+            self.emit_blank();
+            self.emit_line(format!("module {}Unicode16 {{", ir.module_name));
+            let names = tables.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            self.emit_line(format!("  export provides {}", names.join(", ")));
+            for (name, data) in tables {
+                let mut literal = String::new();
+                for hex in data.split_ascii_whitespace() {
+                    literal.push_str("\\U{");
+                    literal.push_str(hex);
+                    literal.push('}');
+                }
+                self.emit_line(format!(
+                    r#"  opaque function {name}(): string {{ "{literal}" }}"#
+                ));
+            }
+            self.emit_line("}");
+        }
     }
 
     fn fmt_callable_signature(&mut self, owner: Option<&str>, f: &FunctionDecl) -> String {
@@ -388,6 +448,8 @@ impl Emitter {
             || p.slice_seq
             || p.sort_ints
             || p.ascii
+            || p.ord
+            || !p.unicode_predicates.is_empty()
             || p.option
             || p.result
             || p.uuid
@@ -460,7 +522,20 @@ impl Emitter {
             (p.sort_ints, include_str!("sort_ints.dfy")),
             (p.split_all, include_str!("strings/split.dfy")),
             (p.split_words, include_str!("strings/words.dfy")),
-            (p.ascii, include_str!("strings/ascii.dfy")),
+            (
+                p.ascii || p.casefold || p.lower_str || p.upper_str,
+                include_str!("strings/ascii.dfy"),
+            ),
+            (p.ord, include_str!("unicode/ord.dfy")),
+            (
+                p.casefold || p.lower_str || p.upper_str,
+                include_str!("unicode/mapping.dfy"),
+            ),
+            (
+                p.lower_str || p.isalnum || !p.unicode_predicates.is_empty(),
+                include_str!("unicode/ranges.dfy"),
+            ),
+            (p.lower_str, include_str!("unicode/lower.dfy")),
             (
                 p.strip || p.collapse_whitespace,
                 include_str!("strings/space.dfy"),
@@ -833,7 +908,37 @@ impl Emitter {
             self.emit_line("    else (s[..idx], sep, s[idx + |sep|..])");
             self.emit_line("  }");
         }
-        if p.isalnum {
+        if p.python_proof {
+            for (used, name) in [(p.casefold, "Casefold"), (p.upper_str, "Upper")] {
+                if used {
+                    sep(self);
+                    self.emit_line(format!("  function {name}(s: string): (r: string)"));
+                    self.emit_line("    ensures |s| <= |r| <= 3 * |s|");
+                    let upper = name == "Upper";
+                    self.emit_line(format!("  {{ if PyAscii(s) then PyAsciiCase(s, {upper}) else PyCase(Ucd.{name}(), s) }}"));
+                }
+            }
+            for class in p
+                .unicode_predicates
+                .iter()
+                .copied()
+                .chain(p.isalnum.then_some("Alnum"))
+            {
+                let name = if class == "Alnum" {
+                    "IsAlnum".to_string()
+                } else {
+                    format!("PyIs{class}")
+                };
+                sep(self);
+                self.emit_line(format!("  predicate {name}(s: string)"));
+                self.emit_line("  {");
+                self.emit_line(format!("    var t := Ucd.{class}();"));
+                self.emit_line(
+                    "    |s| > 0 && forall i :: 0 <= i < |s| ==> PyClass(t, s[i], 0, |t| / 3) != 0",
+                );
+                self.emit_line("  }");
+            }
+        } else if p.isalnum {
             sep(self);
             self.emit_line("  predicate IsAlnumChar(c: char)");
             self.emit_line("  {");
@@ -917,14 +1022,14 @@ impl Emitter {
             self.emit_line("  lemma {:axiom} StripCasefoldIdempotent(s: string)");
             self.emit_line("    ensures StripCasefold(StripCasefold(s)) == StripCasefold(s)");
         }
-        if p.casefold || p.lower_str {
+        if !p.python_proof && (p.casefold || p.lower_str) {
             sep(self);
             self.emit_line("  function AsciiLowerChar(c: char): char");
             self.emit_line("  {");
             self.emit_line("    if 'A' <= c <= 'Z' then (c as int + 32) as char else c");
             self.emit_line("  }");
         }
-        if p.casefold {
+        if !p.python_proof && (p.casefold) {
             sep(self);
             self.emit_line("  function Casefold(s: string): string");
             self.emit_line("    ensures |Casefold(s)| == |s|");
@@ -943,7 +1048,7 @@ impl Emitter {
             self.emit_line("    ensures Casefold(Casefold(s)) == Casefold(s)");
             self.emit_line("  {}");
         }
-        if p.lower_str {
+        if !p.python_proof && (p.lower_str) {
             sep(self);
             self.emit_line("  function Lower(s: string): string");
             self.emit_line("    ensures |Lower(s)| == |s|");
@@ -960,7 +1065,7 @@ impl Emitter {
             self.emit_line("    ensures Lower(Lower(s)) == Lower(s)");
             self.emit_line("  {}");
         }
-        if p.upper_str {
+        if !p.python_proof && (p.upper_str) {
             sep(self);
             self.emit_line("  function AsciiUpperChar(c: char): char");
             self.emit_line("  {");
