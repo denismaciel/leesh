@@ -254,8 +254,11 @@ impl Translator<'_> {
                                 _ => None,
                             })
                             .unwrap_or_default();
+                        // TextReplace requires a visible, nonempty string literal.
                         for value in &mut items {
-                            if let Code(s) = value {
+                            if let Code(s) = value
+                                && !s.starts_with('\'')
+                            {
                                 let name = format!("temp{}", self.bindings.len());
                                 self.bindings.push(format!("    {name}{hint} = {s}\n"));
                                 *s = name;

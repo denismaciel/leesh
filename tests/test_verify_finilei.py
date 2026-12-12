@@ -21,7 +21,7 @@ LOADER = """
 """
 
 RULES = """
-    from std.text import text_length
+    from std.text import replace, text_length
     from std.option import bind_option, first_some
 
     pub enum Violation:
@@ -36,6 +36,10 @@ RULES = """
 
     pub def double(n: Int) -> Int:
         n * 2
+
+    pub def strip_marks(raw: String) -> String:
+        let marks: List[String] = ["!", "?"]
+        fold(marks, raw, fn(s: String, mark: String) -> String: replace(s, mark, ""))
 
     pub def matches(item: Option[String], raw: String) -> Bool:
         match item:
@@ -355,6 +359,9 @@ def test_runtime_agrees_with_dafny(project: Project) -> None:
                     if isinstance(result, rules.Some):
                         return result.value == rules.TooShort()
                     return False
+
+                def strip_marks(raw: str) -> str:
+                    return rules.strip_marks("!" + raw + "?")
 
                 def accepted(raw: str) -> bool:
                     result = rules.check(raw)
