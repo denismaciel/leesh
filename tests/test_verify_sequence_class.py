@@ -121,3 +121,33 @@ def test_unpack_and_fields(project: Project, expr: str, expected: str) -> None:
     )
     output = result.stdout + result.stderr
     assert expected + " " in output, output
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("items == pair", "BLOCKED"),
+        ("items == (n,)", "BLOCKED"),
+        ("pair == [n]", "BLOCKED"),
+        ("items == items", "PASS"),
+        ("pair == pair", "PASS"),
+    ],
+)
+def test_optional_sequence_class(project: Project, expr: str, expected: str) -> None:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    project.write(
+        {
+            "core.py": f"""
+                from typing import Optional
+
+                def check(n: int, items: list[int] | None, pair: Optional[tuple[int, ...]]) -> int:
+                    assert {expr}
+                    return n
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "core.py")
+    output = result.stdout + result.stderr
+    assert expected + " " in output, output

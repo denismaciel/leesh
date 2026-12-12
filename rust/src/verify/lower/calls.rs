@@ -1229,6 +1229,7 @@ impl Lowerer {
                 {
                     let (k_e, k_actual) =
                         self.lower_expr(module, &call.arguments.args[0], env, Some(k_ty))?;
+                    self.check_dynamic_key(module, line, k_ty, &k_actual)?;
                     let k_e = self.coerce_expr(k_e, &k_actual, k_ty, line)?;
                     if let Expr::Var(ref map_name) = recv_expr
                         && self.total_enum_maps.contains_key(map_name)
@@ -2584,6 +2585,49 @@ impl Lowerer {
         Ok(())
     }
 
+    fn mapping_class(
+        &self,
+        module: &str,
+        expr: &py::Expr,
+        env: &LocalEnv,
+    ) -> Result<bool, VerifyError> {
+        let pm = self.loader.get(module);
+        let Some(path) = expr_path(expr) else {
+            return Ok(false);
+        };
+        let base = path.split('.').next().unwrap_or(&path);
+        if env.vars.contains_key(base) || env.local_fns.contains_key(base) {
+            return Ok(false);
+        }
+        let imported = pm.imported_call(expr, env, "collections.abc", "Mapping")
+            || pm.imported_call(expr, env, "typing", "Mapping")
+            || path == "collections.abc.Mapping"
+                && pm
+                    .module_imports
+                    .get(base)
+                    .is_some_and(|s| s == "collections.abc");
+        if imported {
+            pm.require_unique(base)?;
+        }
+        Ok(imported)
+    }
+
+    pub(super) fn check_dynamic_key(
+        &self,
+        module: &str,
+        line: usize,
+        key_ty: &Type,
+        actual: &Type,
+    ) -> Result<(), VerifyError> {
+        if self.python_mode
+            && matches!(key_ty,Type::Opaque(n) if n=="PyObject")
+            && *actual != Type::Str
+        {
+            return Err(self.err_at(module, line, "opaque mapping lookup requires a string key"));
+        }
+        Ok(())
+    }
+
     /// Python accepts tuples and PEP 604 unions as classinfo. Keep those
     /// separate from value unions, whose variants must be tested individually.
     fn isinstance_targets(
@@ -2605,6 +2649,54 @@ impl Lowerer {
                     pending.push((&b.left, true));
                 }
                 py::Expr::NoneLiteral(_) if inside_union => targets.push(Type::NoneOnly),
+                _ if self.python_mode && self.mapping_class(module, node, env)? => {
+                    let inner = match subject {
+                        Type::Option(t) => t.as_ref(),
+                        other => other,
+                    };
+                    match inner {
+                        Type::Opaque(n) if n == "PyObject" => {
+                            let obj = Box::new(inner.clone());
+                            targets.push(Type::Map(obj.clone(), obj));
+                        }
+                        Type::Map(..) => targets.push(inner.clone()),
+                        Type::Union(name) if self.union_indices.contains_key(name) => {
+                            let variants = &self.unions[self.union_indices[name]].member_types;
+                            if variants
+                                .iter()
+                                .any(|ty| matches!(ty, Type::Opaque(_) | Type::Dataclass(_)))
+                            {
+                                return Err(self.err_node(
+                                    module,
+                                    node.range(),
+                                    "ambiguous Mapping union",
+                                ));
+                            }
+                            targets.extend(
+                                variants
+                                    .iter()
+                                    .filter(|ty| matches!(ty, Type::Map(..)))
+                                    .cloned(),
+                            );
+                        }
+                        Type::Bool
+                        | Type::Str
+                        | Type::Int
+                        | Type::Real
+                        | Type::Bytes
+                        | Type::NoneOnly
+                        | Type::Seq(_)
+                        | Type::Set(_)
+                        | Type::Tuple(_) => {}
+                        _ => {
+                            return Err(self.err_node(
+                                module,
+                                node.range(),
+                                "unknown Mapping implementation",
+                            ));
+                        }
+                    }
+                }
                 py::Expr::Name(n)
                     if self.python_mode && matches!(n.id.as_str(), "list" | "dict") =>
                 {
@@ -2750,6 +2842,11 @@ impl Lowerer {
     // explicit payload in the Python-mode PyObject datatype.
     fn object_tag(target: &Type) -> Option<&'static str> {
         match target {
+            Type::Map(key, val)
+                if matches!(key.as_ref(), Type::Opaque(n) if n=="PyObject") && key == val =>
+            {
+                Some("PyMapping")
+            }
             Type::Str => Some("PyText"),
             Type::Bool => Some("PyBool"),
             Type::NoneOnly => Some("PyNull"),
@@ -2773,6 +2870,23 @@ impl Lowerer {
             )));
         }
         if self.python_mode && matches!(obj_ty, Type::Opaque(_)) {
+            // A bool satisfies isinstance(x, int), but remains a bool.
+            // Test both tags without narrowing the value to a plain integer.
+            if matches!(obj_ty, Type::Opaque(name) if name == "PyObject") && *target_ty == Type::Int
+            {
+                let tag = |ctor: &str| {
+                    Box::new(Expr::UnionVariantTest {
+                        target: Box::new(obj_expr.clone()),
+                        union_name: "PyObject".into(),
+                        ctor_name: ctor.into(),
+                    })
+                };
+                return Ok(Expr::BinOp {
+                    op: BinOp::Or,
+                    left: tag("PyInteger"),
+                    right: tag("PyBool"),
+                });
+            }
             if matches!(obj_ty, Type::Opaque(name) if name == "PyObject")
                 && let Some(tag) = Self::object_tag(target_ty)
             {

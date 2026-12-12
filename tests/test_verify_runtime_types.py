@@ -221,7 +221,7 @@ def test_opaque_residual_is_open(project: Project, valid: bool) -> None:
         ("value == None", "cannot compare an opaque value"),
         ("str(value) == ''", "cannot stringify an opaque value"),
         ("bool(value)", "PyTruthy"),
-        ("isinstance(value, int)", "runtime class of an opaque value"),
+        ("isinstance(value, float)", "runtime class of an opaque value"),
     ],
 )
 def test_raw_operations_still_blocked(project: Project, expr: str, blocked: str) -> None:
@@ -330,4 +330,53 @@ def test_boxed_scalars_keep_tags_and_nullable_payloads(project: Project, valid: 
                 assert {"not " if valid else ""}isinstance(data["a"], bool)
         """),
         valid=valid,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_integer_includes_bools(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> bool:
+            if isinstance(value, bool):
+                assert {"not " if not valid else ""}isinstance(value, int)
+            return isinstance(value, int)
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_mapping_lookup(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        from collections.abc import Mapping as Table
+
+        def inspect(value: object) -> int:
+            if isinstance(value, Table):
+                label = value.get("label")
+                if isinstance(label, str):
+                    assert len(label) {">=" if valid else ">"} 0
+                    return len(label)
+            return 0
+        """),
+        valid=valid,
+    )
+
+
+def test_dynamic_mapping_refuses_unknown_key(project: Project) -> None:
+    verify(
+        project,
+        textwrap.dedent("""\
+        from typing import Mapping
+
+        def inspect(value: object, key: object) -> bool:
+            if isinstance(value, Mapping):
+                return value.get(key) is None
+            return False
+        """),
+        valid=False,
+        blocked="opaque mapping lookup requires a string key",
     )

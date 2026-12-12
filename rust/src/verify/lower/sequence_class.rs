@@ -9,10 +9,19 @@ pub(super) enum SequenceClass {
 }
 
 pub(super) fn annotation(expr: &py::Expr) -> Option<SequenceClass> {
+    if let py::Expr::BinOp(b) = expr
+        && b.op == py::Operator::BitOr
+    {
+        return match (b.left.as_ref(), b.right.as_ref()) {
+            (node, py::Expr::NoneLiteral(_)) | (py::Expr::NoneLiteral(_), node) => annotation(node),
+            _ => None,
+        };
+    }
     let py::Expr::Subscript(s) = expr else {
         return None;
     };
     match expr_path(&s.value)?.as_str() {
+        "Optional" | "typing.Optional" => annotation(&s.slice),
         "list" | "List" | "typing.List" => Some(SequenceClass::List),
         "tuple" | "Tuple" | "typing.Tuple" => Some(SequenceClass::Tuple),
         _ => None,
@@ -163,7 +172,10 @@ impl Lowerer {
         // The Finilei VM converts list and tuple inputs to its own List.
         if !self.python_mode
             || meta.module.starts_with("fini'")
-            || !meta.params.iter().any(|p| matches!(p.ty, Type::Seq(_)))
+            || !meta
+                .params
+                .iter()
+                .any(|p| matches!(p.ty, Type::Seq(_) | Type::Option(_)))
         {
             return Ok(());
         }

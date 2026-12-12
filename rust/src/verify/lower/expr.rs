@@ -322,6 +322,14 @@ impl Lowerer {
             .map_err(|e| self.enrich_err(module, e))?;
         if self.python_mode {
             let hash_key = match &ty {
+                // Reading an incoming mapping does not hash its keys. Its
+                // lookup operations separately require a known string key.
+                Type::Map(..)
+                    if matches!(&value,Expr::UnionUnwrap{union_name,ctor_name,..}
+                    if union_name=="PyObject" && ctor_name=="PyMapping") =>
+                {
+                    None
+                }
                 Type::Map(key, _) | Type::Set(key) => Some(key.as_ref()),
                 Type::Seq(key) if matches!(value, Expr::DedupeSeq(_)) => Some(key.as_ref()),
                 _ => None,
@@ -941,6 +949,7 @@ impl Lowerer {
                 if let Type::Map(k_ty, v_ty) = target_ty {
                     let (key_expr, key_actual) =
                         self.lower_expr(module, &sub.slice, env, Some(&k_ty))?;
+                    self.check_dynamic_key(module, line, &k_ty, &key_actual)?;
                     let key_expr = self.coerce_expr(key_expr, &key_actual, &k_ty, line)?;
                     if let Expr::Var(ref map_name) = target_expr
                         && self.total_enum_maps.contains_key(map_name)
@@ -1921,15 +1930,24 @@ impl Lowerer {
 
         match op {
             py::CmpOp::Eq | py::CmpOp::NotEq | py::CmpOp::Is | py::CmpOp::IsNot => {
+                fn payload(ty: &Type) -> &Type {
+                    if let Type::Option(inner) = ty {
+                        inner
+                    } else {
+                        ty
+                    }
+                }
+                let left = payload(&lhs_ty);
+                let right = payload(&rhs_ty);
                 if self.python_mode
-                    && matches!(lhs_ty, Type::Seq(_) | Type::Tuple(_))
-                    && matches!(rhs_ty, Type::Seq(_) | Type::Tuple(_))
-                    && (matches!(lhs_ty, Type::Seq(_)) || matches!(rhs_ty, Type::Seq(_)))
+                    && matches!(left, Type::Seq(_) | Type::Tuple(_))
+                    && matches!(right, Type::Seq(_) | Type::Tuple(_))
+                    && (matches!(left, Type::Seq(_)) || matches!(right, Type::Seq(_)))
                 {
                     self.check_sequence_equality(
                         env,
-                        (lhs_ast, &lhs_expr, &lhs_ty),
-                        (rhs_ast, &rhs_expr, &rhs_ty),
+                        (lhs_ast, &lhs_expr, left),
+                        (rhs_ast, &rhs_expr, right),
                         line,
                     )?;
                     if let (Type::Tuple(_), Type::Seq(_)) | (Type::Seq(_), Type::Tuple(_)) =
