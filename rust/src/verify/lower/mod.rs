@@ -278,7 +278,7 @@ struct Lowerer {
     error_types: HashSet<String>,
     read_fields: HashSet<(String, String)>,
     helper_functions: Vec<FunctionDecl>,
-    filter_specs: HashMap<String, comprehensions::FilterSpec>,
+    generator_specs: HashMap<String, comprehensions::GeneratorSpec>,
     sum_field_helpers: HashMap<(Type, String), String>,
     max_by_helpers: HashMap<(Type, String, bool), String>,
     used_helper_names: HashSet<String>,
@@ -330,7 +330,7 @@ impl Lowerer {
             error_types: HashSet::new(),
             read_fields: HashSet::new(),
             helper_functions: Vec::new(),
-            filter_specs: HashMap::new(),
+            generator_specs: HashMap::new(),
             sum_field_helpers: HashMap::new(),
             max_by_helpers: HashMap::new(),
             used_helper_names: HashSet::new(),
@@ -2808,11 +2808,10 @@ impl Lowerer {
         // 4. Rewrite expressions/statements for merged unions, UnionUnwraps & constructor qualification.
         for f in &mut self.functions {
             rewrite_union_fn(f, &merged_variants, &ambiguous, &type_names);
-            if let Some(mut spec) = self.filter_specs.remove(&f.name) {
-                for expr in [&mut spec.cond, &mut spec.elt] {
+            if let Some(spec) = self.generator_specs.remove(&f.name) {
+                f.ensures.extend(spec.render(|expr| {
                     rewrite_union_expr(expr, &merged_variants, &ambiguous, &type_names);
-                }
-                f.ensures = spec.render();
+                }));
             }
         }
         for e in &mut self.enums {

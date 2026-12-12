@@ -14,12 +14,33 @@ enum GeneratorBody<'a> {
     NestedSet(&'a [py::Comprehension]),
 }
 
-pub(super) struct FilterSpec {
-    i_name: String,
-    k_name: String,
-    xs_name: String,
-    pub cond: Expr,
-    pub elt: Expr,
+// Keep projections as IR until we know which dataclasses merge into
+// union constructors. The same rewrite must apply to the body and its spec.
+pub(super) enum GeneratorSpec {
+    Filter {
+        i_name: String,
+        k_name: String,
+        xs_name: String,
+        cond: Expr,
+        elt: Expr,
+    },
+    Find {
+        i_name: String,
+        j_name: String,
+        idx_name: String,
+        xs_name: String,
+        cond_i: Expr,
+        cond_j: Expr,
+        elt_i: Expr,
+    },
+    Dict {
+        i_name: String,
+        key_q_name: String,
+        xs_name: String,
+        key: Expr,
+        value: Expr,
+        cond: Option<Expr>,
+    },
 }
 
 fn quantified_condition(expr: &Expr) -> bool {
@@ -39,29 +60,88 @@ fn quantified_condition(expr: &Expr) -> bool {
     }
 }
 
-impl FilterSpec {
-    pub fn render(&self) -> Vec<String> {
-        let Self {
-            i_name,
-            k_name,
-            xs_name,
-            cond,
-            elt,
-        } = self;
-        let cond_i_str = format_expr_for_spec(cond);
-        let elt_i_str = format_expr_for_spec(elt);
-        vec![
-            format!("|result| <= |{xs_name}|"),
-            format!(
-                "|result| == 0 <==> (forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> !({cond_i_str}))"
-            ),
-            format!(
-                "forall {k_name} :: 0 <= {k_name} < |result| ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {elt_i_str} == result[{k_name}]"
-            ),
-            format!(
-                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {elt_i_str} in result"
-            ),
-        ]
+impl GeneratorSpec {
+    pub fn render(self, mut rewrite: impl FnMut(&mut Expr)) -> Vec<String> {
+        let mut render = |mut e: Expr| {
+            rewrite(&mut e);
+            format_expr_for_spec(&e)
+        };
+        match self {
+            Self::Filter {
+                i_name,
+                k_name,
+                xs_name,
+                cond,
+                elt,
+            } => {
+                let cond_i_str = render(cond);
+                let elt_i_str = render(elt);
+                vec![
+                    format!("|result| <= |{xs_name}|"),
+                    format!(
+                        "|result| == 0 <==> (forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> !({cond_i_str}))"
+                    ),
+                    format!(
+                        "forall {k_name} :: 0 <= {k_name} < |result| ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {elt_i_str} == result[{k_name}]"
+                    ),
+                    format!(
+                        "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {elt_i_str} in result"
+                    ),
+                ]
+            }
+            Self::Find {
+                i_name,
+                j_name,
+                idx_name,
+                xs_name,
+                cond_i,
+                cond_j,
+                elt_i,
+            } => {
+                let cond_i = render(cond_i);
+                let cond_j = render(cond_j);
+                let elt_i = render(elt_i);
+                vec![
+                    format!(
+                        "result.Some? <==> (exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && ({cond_i}))"
+                    ),
+                    format!(
+                        "result.Some? ==> exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && ({cond_i}) && {elt_i} == result.value && (forall {j_name} :: {idx_name} <= {j_name} < {i_name} ==> !({cond_j}))"
+                    ),
+                ]
+            }
+            Self::Dict {
+                i_name,
+                key_q_name,
+                xs_name,
+                key,
+                value,
+                cond,
+            } => {
+                let k_i_str = render(key);
+                let v_i_str = render(value);
+                if let Some(c) = cond {
+                    let cond_i_str = render(c);
+                    vec![
+                        format!(
+                            "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {k_i_str} in result"
+                        ),
+                        format!(
+                            "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
+                        ),
+                    ]
+                } else {
+                    vec![
+                        format!(
+                            "forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {k_i_str} in result"
+                        ),
+                        format!(
+                            "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
+                        ),
+                    ]
+                }
+            }
+        }
     }
 }
 
@@ -757,34 +837,24 @@ impl Lowerer {
             target: Box::new(xs_var),
             index: Box::new(Expr::Var(i_name.clone())),
         };
-        let k_i_str = format_expr_for_spec(&subst_expr(&k_clean, &loop_var, &xs_i));
-        let v_i_str = format_expr_for_spec(&subst_expr(&v_clean, &loop_var, &xs_i));
-        let ensures = if let Some(ref c) = cond_clean {
-            let cond_i_str = format_expr_for_spec(&subst_expr(c, &loop_var, &xs_i));
-            vec![
-                format!(
-                    "forall {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) ==> {k_i_str} in result"
-                ),
-                format!(
-                    "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && ({cond_i_str}) && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
-                ),
-            ]
-        } else {
-            vec![
-                format!("forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {k_i_str} in result"),
-                format!(
-                    "forall {key_q_name} :: {key_q_name} in result ==> exists {i_name} :: 0 <= {i_name} < |{xs_name}| && {k_i_str} == {key_q_name} && result[{key_q_name}] == {v_i_str}"
-                ),
-            ]
-        };
-
+        self.generator_specs.insert(
+            helper_name.clone(),
+            GeneratorSpec::Dict {
+                i_name,
+                key_q_name,
+                xs_name,
+                key: subst_expr(&k_clean, &loop_var, &xs_i),
+                value: subst_expr(&v_clean, &loop_var, &xs_i),
+                cond: cond_clean.map(|c| subst_expr(&c, &loop_var, &xs_i)),
+            },
+        );
         self.helper_functions.push(FunctionDecl {
             name: helper_name.clone(),
             params,
             ret_ty: ret_ty.clone(),
             requires: Vec::new(),
             requires_locs: Vec::new(),
-            ensures,
+            ensures: Vec::new(),
             ensures_locs: Vec::new(),
             decreases: Vec::new(),
             decreases_locs: Vec::new(),
@@ -1717,9 +1787,9 @@ impl Lowerer {
         } else {
             Vec::new()
         };
-        self.filter_specs.insert(
+        self.generator_specs.insert(
             helper_name.clone(),
-            FilterSpec {
+            GeneratorSpec::Filter {
                 i_name,
                 k_name,
                 xs_name,
@@ -1931,15 +2001,18 @@ impl Lowerer {
                 target: Box::new(xs_var),
                 index: Box::new(Expr::Var(j_name.clone())),
             };
-            let cond_i = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_i));
-            let cond_j = format_expr_for_spec(&subst_expr(&cond_clean, &loop_var, &xs_j));
-            let elt_i = format_expr_for_spec(&subst_expr(&raw_elt_clean, &loop_var, &xs_i));
-            ensures.push(format!(
-                "result.Some? <==> (exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && ({cond_i}))"
-            ));
-            ensures.push(format!(
-                "result.Some? ==> exists {i_name} :: {idx_name} <= {i_name} < |{xs_name}| && {elt_i} == result.value && ({cond_i}) && (forall {j_name} :: {idx_name} <= {j_name} < {i_name} ==> !({cond_j}))"
-            ));
+            self.generator_specs.insert(
+                helper_name.clone(),
+                GeneratorSpec::Find {
+                    i_name,
+                    j_name,
+                    idx_name,
+                    xs_name,
+                    cond_i: subst_expr(&cond_clean, &loop_var, &xs_i),
+                    cond_j: subst_expr(&cond_clean, &loop_var, &xs_j),
+                    elt_i: subst_expr(&raw_elt_clean, &loop_var, &xs_i),
+                },
+            );
         }
 
         self.helper_functions.push(FunctionDecl {
