@@ -2440,18 +2440,18 @@ impl Lowerer {
                 collect_binder_names(&combined_body, &mut used_binders);
                 collect_binder_names(&iter_expr, &mut used_binders);
                 let idx_var = self.fresh_index_name_avoiding(env, &used_binders);
-                // Do not inline a sequence constructor into a quantifier trigger.
-                let (binding, iter_expr) = if matches!(iter_expr, Expr::SeqMap { .. })
-                    || matches!(&iter_expr, Expr::Call { callee, .. } if callee == "PySlice")
+                // A match, conditional or constructor inside xs[i] can leave
+                // Dafny without a trigger. Bind the sequence once outside the
+                // quantifier. Use a distinct name even for nested generators.
+                let (binding, iter_expr) = if matches!(
+                    iter_expr,
+                    Expr::SeqMap { .. }
+                        | Expr::Match { .. }
+                        | Expr::If { .. }
+                        | Expr::OptionOrElse { .. }
+                ) || matches!(&iter_expr, Expr::Call { callee, .. } if callee == "PySlice")
                 {
-                    let name = self.fresh_local_name(
-                        env,
-                        if matches!(iter_expr, Expr::SeqMap { .. }) {
-                            "pairs"
-                        } else {
-                            "slice_values"
-                        },
-                    );
+                    let name = format!("quant'{}", comp.iter.range().start().to_usize());
                     (Some((name.clone(), iter_expr)), Expr::Var(name))
                 } else {
                     (None, iter_expr)
