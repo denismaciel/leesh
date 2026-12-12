@@ -91,6 +91,52 @@ fn stable_bound(expr: &Expr, changed: &HashSet<&str>) -> bool {
     }
 }
 
+/// For a graph walk that records each key once, try the finite input
+/// domain minus the visited keys. The explicit membership obligation gives
+/// Dafny a witness of strict decrease and checks that missing keys exit.
+fn remaining_keys(cond: &Expr, body: &mut Vec<Stmt>, env: &LocalEnv) -> Option<String> {
+    let Expr::BinOp {
+        op: BinOp::NotIn,
+        left,
+        right,
+    } = cond
+    else {
+        return None;
+    };
+    let (Expr::Var(key), Expr::Var(visited)) = (&**left, &**right) else {
+        return None;
+    };
+    let mut source = None;
+    for (i, stmt) in body.iter().enumerate() {
+        match bare(stmt) {
+            Stmt::VarDecl {
+                val: Expr::MapGet { map, key: lookup },
+                ..
+            } if lookup == left && matches!(&**map, Expr::Var(_)) => {
+                let Expr::Var(name) = &**map else {
+                    unreachable!()
+                };
+                if name != visited && env.has_dafny_name(name) {
+                    source = Some(name.clone());
+                }
+            }
+            Stmt::Assign {
+                var,
+                val: Expr::MapUpdate {
+                    map, key: write, ..
+                },
+            } if var == visited && map == right && write == left => {
+                let source = source?;
+                let measure = format!("{source}.Keys - {visited}.Keys");
+                body.insert(i, Stmt::Assert(format!("{key} in {measure}")));
+                return Some(measure);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A loop may progress by consuming a finite input even if its condition
 /// is unrelated to that input. A checked early exit bounds the remaining
 /// iterations. Never assume that the other loop variables make progress.
@@ -2933,7 +2979,7 @@ impl Lowerer {
 
         let mut loop_env = env.clone();
         let body_stmts: Vec<&py::Stmt> = while_stmt.body.iter().collect();
-        let body = self.lower_method_stmts(
+        let mut body = self.lower_method_stmts(
             module,
             &body_stmts,
             &mut loop_env,
@@ -2945,7 +2991,8 @@ impl Lowerer {
         )?;
         if self.python_mode
             && decreases.is_empty()
-            && let Some(measure) = remaining_input(&body, env)
+            && let Some(measure) =
+                remaining_input(&body, env).or_else(|| remaining_keys(&cond, &mut body, env))
         {
             decreases.push(measure);
             decreases_locs.push(Some(self.loc_at(module, stmt_line)));

@@ -519,6 +519,7 @@ impl Emitter {
     // declaration signatures for hand-written proof sidecars in contract mode.
     fn emit_python_models(&mut self, p: &PreludeNeeds) {
         for (used, source) in [
+            (p.map_keys_seq || p.set_to_seq, include_str!("order.dfy")),
             (p.format_date_iso, include_str!("date.dfy")),
             (p.uuid_lt, include_str!("uuid_ord.dfy")),
             (p.slice_seq, include_str!("slice.dfy")),
@@ -1274,7 +1275,7 @@ impl Emitter {
             self.emit_line("    if exp == 0 then 1 else base * PowInt(base, exp - 1)");
             self.emit_line("  }");
         }
-        if p.map_keys_seq {
+        if p.map_keys_seq && !p.python_proof {
             sep(self);
             self.emit_line(
                 "  function {:axiom} MapKeysSeq<K(!new), V>(m: map<K, V>): (result: seq<K>)",
@@ -1285,7 +1286,7 @@ impl Emitter {
                 "    ensures forall i, j :: 0 <= i < j < |result| ==> result[i] != result[j]",
             );
         }
-        if p.set_to_seq {
+        if p.set_to_seq && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} SetToSeq<T(!new)>(s: set<T>): (result: seq<T>)");
             self.emit_line("    ensures |result| == |s|");

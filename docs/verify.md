@@ -79,6 +79,19 @@ supported unions. It checks field comparisons, boolean conditions, collection
 lengths and simple arithmetic in `__post_init__` at constructor and
 `dataclasses.replace` calls. Incoming records still need their own checks.
 
+### Iterating over mappings and sets
+
+For supported traversals, Dafny checks that the visited keys form a permutation
+of the collection. Each traversal can choose any order. Proofs cover Python's
+insertion order as well as other permutations. A claim about the first key
+or the relative order of two traversals can therefore fail even when Python
+would always preserve it. Differential execution can also expose an order
+difference. Use explicit sorting when the result needs a canonical order.
+
+For a graph walk that records each key in a visited dictionary, Leesh can
+use the remaining input keys as a termination measure. Dafny checks that
+each continuing step consumes a previously unvisited input key.
+
 ### Type information from callers
 
 When a helper takes `object` or `Any`, a call with a concrete typed argument

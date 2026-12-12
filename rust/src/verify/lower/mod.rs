@@ -55,6 +55,7 @@ mod inspect;
 mod method_stmt;
 mod mutations;
 mod nested;
+mod order;
 mod patterns;
 mod selection;
 mod specialize;
@@ -643,6 +644,7 @@ pub(super) fn lower_selected(
     report.ir.prelude.python_proof = mode != Selection::Contracts;
     if report.ir.prelude.python_proof {
         let ir = &mut report.ir;
+        let order = ir.prelude.map_keys_seq || ir.prelude.set_to_seq;
         for function in ir
             .functions
             .iter_mut()
@@ -650,6 +652,14 @@ pub(super) fn lower_selected(
             .chain(ir.enums.iter_mut().flat_map(|e| &mut e.methods))
             .chain(ir.unions.iter_mut().flat_map(|u| &mut u.methods))
         {
+            if order {
+                order::lower(
+                    function,
+                    targets
+                        .iter()
+                        .any(|name| sanitize_ident(name) == function.name),
+                )?;
+            }
             method_stmt::localize_rebound_params(function);
         }
     }

@@ -1844,6 +1844,16 @@ impl Lowerer {
                         return self.generator_sequence(module, gen_expr, env, line);
                     }
                     let (inner_expr, inner_ty) = self.lower_expr(module, arg, env, expected_ty)?;
+                    if self.python_mode && matches!(inner_ty, Type::Set(_) | Type::Map(_, _)) {
+                        self.check_builtin(module, callee_name, env, line)?;
+                        return Ok(match inner_ty {
+                            Type::Set(t) => (Expr::SetToSeq(Box::new(inner_expr)), Type::Seq(t)),
+                            Type::Map(k, _) => {
+                                (Expr::MapKeysSeq(Box::new(inner_expr)), Type::Seq(k))
+                            }
+                            _ => unreachable!(),
+                        });
+                    }
                     if matches!(inner_ty, Type::Seq(_)) {
                         return Ok((inner_expr, inner_ty));
                     }
@@ -1860,6 +1870,10 @@ impl Lowerer {
                     && iter_call.arguments.args.len() == 1
                     && iter_call.arguments.keywords.is_empty() =>
             {
+                if self.python_mode {
+                    self.check_builtin(module, "next", env, line)?;
+                    self.check_builtin(module, "iter", env, line)?;
+                }
                 let (raw_e, raw_t) =
                     self.lower_expr(module, &iter_call.arguments.args[0], env, None)?;
                 let (iter_e, iter_t) = self.coerce_tuple_to_seq_if_unifiable(raw_e, raw_t, line)?;
