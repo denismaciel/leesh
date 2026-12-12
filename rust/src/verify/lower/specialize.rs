@@ -7,7 +7,93 @@ pub(super) enum Binding {
     Specialize { variable: Option<String> },
 }
 
+// Keep erased collection classes and unchecked callbacks out of synthetic
+// projections, which have no source annotation for the binder to consult.
+fn unpackable_field(ty: &Type) -> bool {
+    match ty {
+        Type::Option(inner) => unpackable_field(inner),
+        Type::Bool
+        | Type::Int
+        | Type::Str
+        | Type::Bytes
+        | Type::Uuid
+        | Type::Date
+        | Type::DateTime
+        | Type::Time
+        | Type::TimeDelta
+        | Type::Dataclass(_)
+        | Type::Enum(_) => true,
+        _ => false,
+    }
+}
+
 impl Lowerer {
+    // Expand only reads of already bound tuples. Repeating a call, a field
+    // access or a computed expression could duplicate or drop obligations.
+    // Keep positional and keyword checks in the normal workspace binder.
+    fn expand_tuple_args(
+        &mut self,
+        module: &str,
+        call: &py::ExprCall,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<Option<py::ExprCall>, VerifyError> {
+        if !self.python_mode
+            || !call
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, py::Expr::Starred(_)))
+        {
+            return Ok(None);
+        }
+        let unsupported = || {
+            VerifyError::new(format!(
+                "line {line}: positional unpacking requires a local fixed tuple of supported values"
+            ))
+        };
+        let mut args = Vec::new();
+        for arg in &call.arguments.args {
+            let py::Expr::Starred(star) = arg else {
+                args.push(arg.clone());
+                continue;
+            };
+            let Some(name) = star.value.as_name_expr() else {
+                return Err(unsupported());
+            };
+            if !env.vars.contains_key(name.id.as_str()) {
+                return Err(unsupported());
+            }
+            let (value, ty) = self.lower_expr(module, &star.value, env, None)?;
+            let Type::Tuple(fields) = ty else {
+                return Err(unsupported());
+            };
+            if fields.len() < 2
+                || !is_cheap_scrutinee(&value)
+                || !fields.iter().all(unpackable_field)
+            {
+                return Err(unsupported());
+            }
+            for i in 0..fields.len() {
+                let index = py::Expr::NumberLiteral(py::ExprNumberLiteral {
+                    node_index: Default::default(),
+                    range: star.range(),
+                    value: py::Number::Int((i as u64).into()),
+                });
+                args.push(py::Expr::Subscript(py::ExprSubscript {
+                    node_index: Default::default(),
+                    range: star.range(),
+                    value: star.value.clone(),
+                    slice: Box::new(index),
+                    ctx: py::ExprContext::Load,
+                }));
+            }
+        }
+        let mut expanded = call.clone();
+        expanded.arguments.args = args.into();
+        Ok(Some(expanded))
+    }
+
     pub(super) fn bind_helper(
         &mut self,
         caller: &str,
@@ -17,6 +103,8 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(FnMeta, Vec<Expr>), VerifyError> {
+        let expanded = self.expand_tuple_args(caller, call, env, line)?;
+        let call = expanded.as_ref().unwrap_or(call);
         let mut params = meta
             .params
             .iter()
