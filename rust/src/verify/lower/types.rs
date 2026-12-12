@@ -1572,6 +1572,7 @@ impl Lowerer {
         arg: &py::Expr,
         env: &LocalEnv,
         slot: &mut Type,
+        variable: Option<&str>,
         line: usize,
     ) -> Result<Expr, VerifyError> {
         let Type::Callable {
@@ -1582,6 +1583,14 @@ impl Lowerer {
         else {
             unreachable!()
         };
+        let infer = variable.is_some_and(|key| **result == Type::Opaque(sanitize_ident(key)));
+        if let py::Expr::Lambda(lambda) = arg {
+            let expected = (!infer).then_some(result.as_ref());
+            let (expr, actual) = self.bind_lambda(module, lambda, env, params, expected, line)?;
+            **result = actual;
+            *domain = CallbackDomain::Checked;
+            return Ok(expr);
+        }
         let py::Expr::Name(n) = arg else {
             return Err(self.err_at(module, line, "expected a named callback"));
         };
@@ -1595,15 +1604,16 @@ impl Lowerer {
             },
         )) = env.vars.get(id)
             && actual == params
-            && returned == result
+            && (infer || returned == result)
         {
+            **result = (**returned).clone();
             *domain = *known;
             return Ok(Expr::Var(name.clone()));
         }
         if env.vars.contains_key(id) || env.local_fns.contains_key(id) {
             return Err(self.err_at(module, line, "incompatible local callback"));
         }
-        self.loader.get(module).require_unique(id)?;
+        self.check_helper_name(module, id, n.range())?;
         let symbol = self.loader.resolve_symbol(module, id)?;
         if self.python_mode
             && let Some(ResolvedSymbol::Class {
@@ -1611,9 +1621,11 @@ impl Lowerer {
                 stmt_idx,
             }) = &symbol
         {
-            if self.register_class_with_args(source, *stmt_idx, Some(vec![]))? != **result {
+            let actual = self.register_class_with_args(source, *stmt_idx, Some(vec![]))?;
+            if !infer && actual != **result {
                 return Err(self.err_at(module, line, "constructor callback result mismatch"));
             }
+            **result = actual;
             let helper = self.constructor_callback(module, line, env, params, result)?;
             *domain = CallbackDomain::Checked;
             return Ok(helper);
@@ -1641,7 +1653,8 @@ impl Lowerer {
             || env.has_dafny_name(&meta.name)
             || meta.params.iter().any(|p| p.default_expr.is_some())
             || !meta.params.iter().map(|p| &p.ty).eq(params.iter())
-            || meta.ret_ty != **result
+            || matches!(meta.ret_ty, Type::Result(..) | Type::Unit)
+            || (!infer && meta.ret_ty != **result)
         {
             return Err(self.err_at(
                 module,
@@ -1649,6 +1662,7 @@ impl Lowerer {
                 "expected a pure callback with matching positional signature",
             ));
         }
+        **result = meta.ret_ty;
         self.enqueue_fn((source, name));
         *domain = CallbackDomain::Checked;
         Ok(Expr::Var(meta.name))
@@ -1667,9 +1681,10 @@ impl Lowerer {
         binding: &Binding,
     ) -> Result<Vec<Expr>, VerifyError> {
         let lower_argument = |this: &mut Self, arg: &py::Expr, ty: &mut Type| {
-            if matches!(binding, Binding::Specialize { .. }) && matches!(ty, Type::Callable { .. })
+            if let Binding::Specialize { variable } = binding
+                && matches!(ty, Type::Callable { .. })
             {
-                return this.bind_callback(call_module, arg, env, ty, line);
+                return this.bind_callback(call_module, arg, env, ty, variable.as_deref(), line);
             }
             let argument = |this: &mut Self, expected: Option<&Type>| {
                 if env.bound_arguments == Some(arguments.range()) {
@@ -1693,9 +1708,9 @@ impl Lowerer {
                 return Ok(expr);
             }
             if let Binding::Specialize {
-                element: Some(variable),
+                variable: Some(variable),
             } = binding
-                && matches!(ty, Type::Seq(inner) if inner.as_ref() == variable)
+                && matches!(ty, Type::Seq(inner) if **inner == Type::Opaque(sanitize_ident(variable)))
             {
                 let (expr, actual) = argument(this, None)?;
                 let element = match &actual {

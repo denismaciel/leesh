@@ -549,7 +549,7 @@ impl Lowerer {
                     ) = expected_ty
                 {
                     let mut ty = ty.clone();
-                    let callback = self.bind_callback(module, expr, env, &mut ty, line)?;
+                    let callback = self.bind_callback(module, expr, env, &mut ty, None, line)?;
                     return Ok((callback, ty));
                 }
                 match self.loader.resolve_symbol(module, id)? {

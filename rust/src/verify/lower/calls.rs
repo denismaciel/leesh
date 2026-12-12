@@ -34,6 +34,16 @@ impl Lowerer {
             return self.finilei_enum(module, call, env, line);
         }
         if self.python_mode
+            && let Some(result) = self.optional_call(module, call, env, line)?
+        {
+            return Ok(result);
+        }
+        if self.python_mode
+            && let Some(result) = self.choice_call(module, call, env, line)?
+        {
+            return Ok(result);
+        }
+        if self.python_mode
             && let Some(result) = self.literal_args(module, call, env)?
         {
             return Ok(result);

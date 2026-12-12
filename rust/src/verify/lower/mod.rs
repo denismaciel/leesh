@@ -45,6 +45,7 @@ impl std::error::Error for VerifyError {}
 
 mod aggregates;
 mod calls;
+mod choice;
 mod class;
 mod comprehensions;
 mod domains;
@@ -53,10 +54,12 @@ mod generics;
 mod helpers;
 mod imports;
 mod inspect;
+mod lambda;
 mod method_stmt;
 mod mutations;
 mod nested;
 mod object_returns;
+mod optional;
 mod order;
 mod patterns;
 mod results;

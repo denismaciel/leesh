@@ -3644,6 +3644,9 @@ impl Lowerer {
         let py::Expr::Call(call) = expr else {
             return Ok(None);
         };
+        if self.python_mode && self.can_lower_choice(module, call, env)? {
+            return Ok(None);
+        }
         if let py::Expr::Attribute(attr) = call.func.as_ref() {
             let method = attr.attr.as_str();
             // `cls.<classmethod|staticmethod>(...)` inside a `@classmethod`

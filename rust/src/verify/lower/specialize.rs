@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) enum Binding {
     Declared,
-    Specialize { element: Option<Type> },
+    Specialize { variable: Option<String> },
 }
 
 impl Lowerer {
@@ -50,87 +50,21 @@ impl Lowerer {
                     format!("invalid argument binding for `{name}`"),
                 ));
             }
-            // For a helper returning T, infer T from concrete sequence
-            // arguments. Keep the selected root's generic signature intact.
-            let result = match &meta.ret_ty {
-                Type::Result(ok, _) => ok.as_ref(),
-                other => other,
-            };
-            let element = match function
+            // Infer a single unconstrained type variable from the concrete
+            // sequence elements and checked callback results at this call.
+            let variable = match function
                 .type_params
                 .as_ref()
                 .map(|tp| tp.type_params.as_slice())
             {
                 Some([py::TypeParam::TypeVar(tv)])
-                    if tv.bound.is_none()
-                        && tv.default.is_none()
-                        && function
-                            .returns
-                            .as_deref()
-                            .and_then(py::Expr::as_name_expr)
-                            .is_some_and(|n| n.id.as_str() == tv.name.as_str())
-                        && *result == Type::Opaque(sanitize_ident(tv.name.as_str())) =>
+                    if tv.bound.is_none() && tv.default.is_none() =>
                 {
-                    Some(result.clone())
+                    Some(tv.name.to_string())
                 }
                 _ => None,
             };
-            // Infer a single unconstrained T from a statically resolved
-            // constructor in Callable[[...], T]. Re-lower the annotated return
-            // with that binding before checking the specialized helper body.
-            if let Some([py::TypeParam::TypeVar(tv)]) = function
-                .type_params
-                .as_ref()
-                .map(|tp| tp.type_params.as_slice())
-                && tv.bound.is_none()
-                && tv.default.is_none()
-                && let Some(annotation) = function.returns.as_deref()
-                && !matches!(meta.ret_ty, Type::Result(..) | Type::Unit)
-            {
-                let key = tv.name.to_string();
-                let opaque = Type::Opaque(sanitize_ident(&key));
-                for (idx, (param, ty, _, _)) in params.iter_mut().enumerate() {
-                    let Type::Callable { result, .. } = ty else {
-                        continue;
-                    };
-                    if **result != opaque {
-                        continue;
-                    }
-                    let arg = call.arguments.args.get(idx).or_else(|| {
-                        call.arguments
-                            .keywords
-                            .iter()
-                            .find(|kw| kw.arg.as_deref() == Some(param.as_str()))
-                            .map(|kw| &kw.value)
-                    });
-                    let Some(py::Expr::Name(n)) = arg else {
-                        continue;
-                    };
-                    let id = n.id.as_str();
-                    if env.vars.contains_key(id) || env.local_fns.contains_key(id) {
-                        continue;
-                    }
-                    let annotation = annotation.clone();
-                    if let Some(ResolvedSymbol::Class {
-                        module: source,
-                        stmt_idx,
-                    }) = self.loader.resolve_symbol(caller, id)?
-                    {
-                        let actual =
-                            self.register_class_with_args(&source, stmt_idx, Some(vec![]))?;
-                        let previous = std::mem::replace(
-                            &mut self.type_param_bounds,
-                            HashMap::from([(key, actual.clone())]),
-                        );
-                        let ret = self.lower_type(&meta.module, &annotation);
-                        self.type_param_bounds = previous;
-                        meta.ret_ty = ret?;
-                        **result = actual;
-                    }
-                    break;
-                }
-            }
-            Binding::Specialize { element }
+            Binding::Specialize { variable }
         } else {
             Binding::Declared
         };
@@ -145,29 +79,45 @@ impl Lowerer {
             &binding,
         )?;
         if let Binding::Specialize {
-            element: Some(variable),
+            variable: Some(key),
         } = binding
         {
+            let variable = Type::Opaque(sanitize_ident(&key));
             let mut selected = None;
             for (p, (_, ty, _, _)) in meta.params.iter().zip(&params) {
-                if let (Type::Seq(before), Type::Seq(after)) = (&p.ty, ty)
-                    && **before == variable
-                {
+                let (before, after) = match (&p.ty, ty) {
+                    (Type::Seq(a), Type::Seq(b))
+                    | (Type::Callable { result: a, .. }, Type::Callable { result: b, .. }) => {
+                        (a, b)
+                    }
+                    _ => continue,
+                };
+                if **before == variable && **after != variable {
                     if selected.is_some_and(|t| t != after.as_ref()) {
-                        return Err(self.err_at(
-                            caller,
-                            line,
-                            "inconsistent generic sequence elements",
-                        ));
+                        return Err(self.err_at(caller, line, "inconsistent generic result types"));
                     }
                     selected = Some(after.as_ref());
                 }
             }
             if let Some(ty) = selected {
+                let f = Self::get_fn_def_stmt(
+                    self.loader.get(&meta.module),
+                    meta.stmt_idx,
+                    meta.class_body_idx,
+                );
+                let annotation = f.returns.clone().ok_or_else(|| {
+                    self.err_at(caller, line, "missing generic return annotation")
+                })?;
+                let previous = std::mem::replace(
+                    &mut self.type_param_bounds,
+                    HashMap::from([(key, ty.clone())]),
+                );
+                let result = self.lower_type(&meta.module, &annotation);
+                self.type_param_bounds = previous;
                 match &mut meta.ret_ty {
-                    Type::Result(ok, _) => **ok = ty.clone(),
-                    other if *other == variable || *other == *ty => *other = ty.clone(),
-                    _ => return Err(self.err_at(caller, line, "inconsistent generic result")),
+                    Type::Result(ok, _) => **ok = result?,
+                    Type::Unit => (),
+                    other => *other = result?,
                 }
             }
         }
