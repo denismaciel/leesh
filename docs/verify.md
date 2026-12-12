@@ -96,6 +96,9 @@ through supported assignments, tuple unpacking, slices and dataclass fields.
 It blocks direct sequence comparisons when it cannot establish that the
 container classes agree.
 
+This check also covers optional lists and tuples. Leesh uses the type
+of the value inside the option when comparing two nonempty alternatives.
+
 For a fixed tuple pattern such as `case Action.read, Present(data=s) if s:`,
 Leesh checks the variant before reading its fields. Matching a helper call
 also requires proving that the call succeeds. A missing case can fail
@@ -112,6 +115,19 @@ For `next((i for i, x in enumerate(xs) if x == key), len(xs))`, Leesh
 proves that the result is an index produced by the generator or the supplied
 default. Python evaluates the default even when the first item matches.
 An unsafe default such as `xs[0]` still needs a nonempty input.
+
+Leesh handles a leading assignment expression in an `if` condition and
+local bindings in comprehension filters, including
+`[v for k in keys if (v := data.get(k)) is not None]`. It checks the
+lookup before projecting the value. A binding that escapes the comprehension
+or conflicts with an earlier binding can block the proof.
+
+With `any([first, second])` and `all((first, second))`, Python evaluates both
+expressions before calling the builtin. Both expressions must be safe even
+if the first determines the result. Leesh also checks integer starting
+values in `sum` and supports `sum(prices, Decimal(0))` for integer inputs
+and supported Decimal sequences. A sequence of floats cannot be added to
+a Decimal starting value. The exact-real limitations below still apply.
 
 For filters such as `[x for x in xs if x > 0 or not any(y == x for y in ys)]`,
 Leesh can verify the condition as a separate Dafny function. Its body must
@@ -141,6 +157,13 @@ each continuing step consumes a previously unvisited input key.
 
 ### Type information from callers
 
+A field annotated as `Literal["ready", "waiting"]` tells Leesh which keys
+can reach a lookup. It records that domain as a precondition on the input
+record. Callers must prove it, including when a record arrives inside an
+optional field or sequence. This rule stops at recursive record references.
+An attribute can be a stored field on one union variant and a checked
+property on another.
+
 When a helper takes `object` or `Any`, a call with a concrete typed argument
 can supply enough information to verify the helper. For example, Leesh checks
 `display(name)` and `display(count)` separately here.
@@ -158,8 +181,11 @@ def test_display(name: str, count: int) -> None:
 ```
 
 Checking `display` directly covers strings and every other input. For an
-`object` or `Any` input, Leesh distinguishes strings, booleans, finite acyclic
-lists, `None` and an unrestricted group of other values. It assumes ordinary
+`object` or `Any` input, Leesh distinguishes strings, booleans, integers,
+finite acyclic lists and mappings, `None` and an unrestricted group of
+other values. A boolean satisfies `isinstance(value, int)` and keeps its
+boolean tag. Inside an `isinstance(value, Mapping)` branch, lookup on a
+mapping with unknown key types requires a string key. Leesh assumes ordinary
 builtin behavior without overrides or spoofed classes. Unmodeled runtime
 types, equality and truthiness on unknown objects still block verification.
 A caller's proof only covers its own inputs.
