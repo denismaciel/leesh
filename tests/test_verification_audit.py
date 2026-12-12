@@ -117,6 +117,14 @@ def test_diff_checks_real_compiled_models(project: Project, dafny: str) -> None:
     project.write(
         {
             "logic.py": """\
+        from uuid import UUID
+
+        def identity_fields(u: UUID, v: UUID) -> tuple[str, str, int, bool]:
+            assert len(str(u)) == 36
+            assert len(u.hex) == 32
+            assert (u < v) == (u.int < v.int)
+            return str(u), u.hex, u.int, u < v
+
         def clean(s: str) -> str:
             return " ".join(s.strip().replace("!", "x").split())
 
@@ -278,3 +286,13 @@ def test_local_extend_and_flatten(project: Project, dafny: str) -> None:
     )
     result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_lists.py")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_report_preserves_source(project: Project) -> None:
+    project.write({"logic.py": "def identity(n: int) -> int: return n"})
+    path = project.root / "logic.py"
+    source = path.read_bytes()
+    result = project.run("verify", "check", "--auto", "--report", str(path), "logic.py")
+    assert result.returncode == 2
+    assert "--report cannot overwrite" in result.stderr
+    assert path.read_bytes() == source

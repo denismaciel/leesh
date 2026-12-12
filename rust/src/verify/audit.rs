@@ -68,9 +68,13 @@ pub(super) fn checked(
         .chain(ir.dataclasses.iter().flat_map(|d| &d.methods))
         .chain(ir.enums.iter().flat_map(|e| &e.methods))
         .chain(ir.unions.iter().flat_map(|u| &u.methods));
-    let conditions=functions.filter(|f|!f.requires.is_empty()).map(|f|
-        json!({"function":f.name,"requires":f.requires,"source":f.loc.as_ref().map(|l|format!("{}:{}",l.path,l.line))})
-    ).collect::<Vec<_>>();
+    let conditions = functions
+        .filter(|f| !f.requires.is_empty())
+        .map(|f| {
+            let source = f.loc.as_ref().map(|l| format!("{}:{}", l.path, l.line));
+            json!({"function": f.name, "requires": f.requires, "source": source})
+        })
+        .collect::<Vec<_>>();
     json!({"target":target,"status":status,"verified":verified,"preconditions":conditions,
        "generated":outcome.verified_path,"diagnostic":outcome.output.trim(),"axioms":[]})
 }

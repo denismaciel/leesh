@@ -1368,6 +1368,14 @@ pub fn run_selected_check(
     if mode == Selection::Contracts && report_path.is_some() {
         return Err("--report requires --auto or --python-tests".into());
     }
+    if let Some(path) = report_path
+        && (path.is_symlink()
+            || path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi")
+            }))
+    {
+        return Err("--report cannot overwrite Python source or a symbolic link".into());
+    }
     let mut audit = Vec::new();
     let resolved_root =
         resolve_workspace_root(&opts.paths, opts.root.as_deref()).map_err(|e| e.message)?;

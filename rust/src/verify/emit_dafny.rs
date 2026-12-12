@@ -455,6 +455,7 @@ impl Emitter {
     // declaration signatures for hand-written proof sidecars in contract mode.
     fn emit_python_models(&mut self, p: &PreludeNeeds) {
         for (used, source) in [
+            (p.uuid_lt, include_str!("uuid_ord.dfy")),
             (p.slice_seq, include_str!("slice.dfy")),
             (p.sort_ints, include_str!("sort_ints.dfy")),
             (p.split_all, include_str!("strings/split.dfy")),
@@ -502,7 +503,23 @@ impl Emitter {
             sep(self);
             self.emit_line("  datatype Result<T, E> = Ok(value: T) | Err(error: E)");
         }
-        if p.uuid {
+        // Keep equality-only UUIDs abstract so an unused prelude witness
+        // does not turn an otherwise empty check into a successful proof.
+        if p.uuid
+            && p.python_proof
+            && (p.uuid_hex
+                || p.uuid_to_str
+                || p.uuid_lt
+                || p.uuid_ns_url
+                || p.uuid_ns_dns
+                || p.uuid_ns_oid
+                || p.uuid_ns_x500)
+        {
+            sep(self);
+            for line in include_str!("uuid.dfy").lines() {
+                self.emit_line(format!("  {line}"));
+            }
+        } else if p.uuid {
             sep(self);
             if p.uuid_ns_url || p.uuid_ns_dns || p.uuid_ns_oid || p.uuid_ns_x500 {
                 self.emit_line("  type UUID(==, !new, 0)");
@@ -567,7 +584,10 @@ impl Emitter {
             sep(self);
             self.emit_line("  function {:axiom} FormatDateIso(d: Date): string");
         }
-        if p.uuid_hex {
+        if p.uuid_hex && p.python_proof {
+            sep(self);
+            self.emit_line("  function UuidHex(u: UUID): string { u[..8] + u[9..13] + u[14..18] + u[19..23] + u[24..] }");
+        } else if p.uuid_hex {
             sep(self);
             self.emit_line("  function {:axiom} UuidHex(u: UUID): string");
         }
@@ -575,7 +595,10 @@ impl Emitter {
             sep(self);
             self.emit_line("  function {:axiom} ParseUuid(s: string): Option<UUID>");
         }
-        if p.uuid_to_str {
+        if p.uuid_to_str && p.python_proof {
+            sep(self);
+            self.emit_line("  function UuidToString(u: UUID): string { u }");
+        } else if p.uuid_to_str {
             sep(self);
             self.emit_line("  function {:axiom} UuidToString(u: UUID): string");
             if p.parse_uuid {
@@ -586,21 +609,23 @@ impl Emitter {
             sep(self);
             self.emit_line("  function {:axiom} Uuid5(ns: UUID, name: string): UUID");
         }
-        if p.uuid_ns_url {
-            sep(self);
-            self.emit_line("  const UUID_NAMESPACE_URL: UUID");
-        }
-        if p.uuid_ns_dns {
-            sep(self);
-            self.emit_line("  const UUID_NAMESPACE_DNS: UUID");
-        }
-        if p.uuid_ns_oid {
-            sep(self);
-            self.emit_line("  const UUID_NAMESPACE_OID: UUID");
-        }
-        if p.uuid_ns_x500 {
-            sep(self);
-            self.emit_line("  const UUID_NAMESPACE_X500: UUID");
+        for (used, name, suffix) in [
+            (p.uuid_ns_url, "URL", "11"),
+            (p.uuid_ns_dns, "DNS", "10"),
+            (p.uuid_ns_oid, "OID", "12"),
+            (p.uuid_ns_x500, "X500", "14"),
+        ] {
+            if used {
+                sep(self);
+                let declaration = format!("  const UUID_NAMESPACE_{name}: UUID");
+                if p.python_proof {
+                    self.emit_line(format!(
+                        r#"{declaration} := "6ba7b8{suffix}-9dad-11d1-80b4-00c04fd430c8""#
+                    ));
+                } else {
+                    self.emit_line(declaration);
+                }
+            }
         }
         if p.python_proof {
             self.emit_python_models(p);
@@ -1161,7 +1186,7 @@ impl Emitter {
             self.emit_line("    else a[0] < b[0] || (a[0] == b[0] && StrLt(a[1..], b[1..]))");
             self.emit_line("  }");
         }
-        if p.uuid_lt {
+        if p.uuid_lt && !p.python_proof {
             sep(self);
             self.emit_line("  function {:axiom} UuidOrd(u: UUID): int");
             self.emit_line("  function {:axiom} UuidLt(a: UUID, b: UUID): (r: bool)");

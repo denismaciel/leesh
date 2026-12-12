@@ -662,6 +662,13 @@ impl Lowerer {
                 // 2. Otherwise lower the receiver expression.
                 let (base_expr, base_ty) = self.lower_expr(module, &attr.value, env, None)?;
                 let (res_expr, res_ty) = match &base_ty {
+                    Type::Uuid if self.python_mode && field_py == "int" => (
+                        Expr::Call {
+                            callee: "UuidOrd".into(),
+                            args: vec![base_expr],
+                        },
+                        Type::Int,
+                    ),
                     Type::Uuid if field_py == "hex" => {
                         (Expr::UuidHex(Box::new(base_expr)), Type::Str)
                     }

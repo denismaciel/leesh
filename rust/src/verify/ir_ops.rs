@@ -2400,6 +2400,10 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
     if let Expr::Call { callee, .. } = expr {
         match callee.as_str() {
             "PyAscii" | "PyCheckedAscii" => p.ascii = true,
+            "UuidOrd" => {
+                p.uuid = true;
+                p.uuid_lt = true;
+            }
             "PySortInts" => p.sort_ints = true,
             "PySlice" => p.slice_seq = true,
             "PyTrim" => p.strip = true,
