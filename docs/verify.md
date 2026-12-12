@@ -233,12 +233,19 @@ Checking `display` directly covers strings and every other input. For an
 finite acyclic lists and mappings, concrete frozen dataclasses, `None` and
 an unrestricted group of other values. A classmethod can narrow a value with `isinstance(value, cls)`.
 Record tags assume no subclass overlap, cycles or spoofed classes.
-A boolean satisfies `isinstance(value, int)` and keeps its
-boolean tag. Inside an `isinstance(value, Mapping)` branch, lookup on a
-mapping with unknown key types requires a string key. Leesh assumes ordinary
+A boolean satisfies `isinstance(value, int)` and keeps its boolean tag.
+An integer comparison uses zero for `False` and one for `True`. Dafny must
+prove that the dynamic operand is an integer or boolean on that path.
+A dictionary satisfies `isinstance(value, Mapping)`. A mapping can also
+be a non-dictionary, so a separate test checks `isinstance(value, dict)`.
+Lookup on a mapping with unknown key types requires a string key. Leesh assumes ordinary
 builtin behavior without overrides or spoofed classes. Unmodeled runtime
 types, equality and truthiness on unknown objects still block verification.
 A caller's proof only covers its own inputs.
+
+A plain `StrEnum` member can supply a text default for a mapping of objects.
+The enum must have distinct string literals and no custom behavior. A later
+class test cannot recover enum identity from the projected string.
 
 A helper annotated to return `object` can retain a concrete enum, dataclass
 or projected field type when its explicit return expressions agree. Leesh checks
@@ -294,6 +301,11 @@ and collection constructors. A variable step must be provably nonzero.
 invariants for seeded lists grown by an unconditional append and for rolling
 rows in nested loops. Integer addition, subtraction and multiplication accept
 Boolean costs, such as `previous[j - 1] + (a != b)`.
+
+A workspace call such as `build(owner, *details)` can unpack a local
+fixed-length tuple of supported values, including one narrowed from a union.
+The normal argument checks still apply to the expanded call. A computed
+expression or variable-length sequence cannot be expanded this way.
 
 A positional `Callable` argument can be a named workspace function, a
 supported frozen dataclass constructor or a lambda with no captured locals.
@@ -486,7 +498,13 @@ to `re.compile`, `match`, `search`, `fullmatch` or `finditer`. With
 Python's additional case equivalents `İ`, `ı`, `ſ` and `K`. Leesh blocks
 other flags, named captures, repeated groups, lookbehind and dynamic patterns.
 
-### Date formatting
+### Timezone presence and date formatting
+
+For `stamp.tzinfo is None` and `stamp.tzinfo is not None`, Python proofs
+model the presence of the attribute value independently for each datetime.
+A timezone object alone establishes neither a UTC offset nor awareness.
+Leesh blocks combining this model with timestamp arithmetic, comparisons,
+hashing or formatting. Differential execution cannot encode it yet.
 
 Python proofs model exact `datetime.date` values from years 1 through 9999.
 They support `isoformat()` and literal ASCII `strftime` formats using `%Y`,
@@ -659,7 +677,7 @@ During the test run, `leesh.pytest_verify` wraps `# @ verify` callables (functio
 ### Known modeling caveats
 
 - `float` and `Decimal` are modeled as exact mathematical `real` values in Dafny (IEEE-754 `NaN`/`Infinity` and finite-precision rounding drift are outside the `real` model).
-- `datetime` values are modeled as integer UTC timestamps (seconds by default, or microseconds whenever a module uses `milliseconds`/`microseconds`); IANA timezone/DST transitions (`ZoneInfo`) are not modeled.
+- Outside timezone presence checks, `datetime` values are modeled as integer UTC timestamps (seconds by default, or microseconds whenever a module uses `milliseconds`/`microseconds`); IANA timezone/DST transitions (`ZoneInfo`) are not modeled.
 
 ## Configuration
 

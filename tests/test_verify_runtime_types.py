@@ -380,3 +380,63 @@ def test_dynamic_mapping_refuses_unknown_key(project: Project) -> None:
         valid=False,
         blocked="opaque mapping lookup requires a string key",
     )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_dict_is_a_mapping(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        from collections.abc import Mapping
+
+        def inspect(value: object) -> bool:
+            mapping = isinstance(value, Mapping)
+            concrete = isinstance(value, dict)
+            if {"concrete" if valid else "mapping"}:
+                assert {"mapping" if valid else "concrete"}
+            return concrete
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dynamic_dict_optional_lookup(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(data: dict[str, object]) -> int:
+            value = data.get("config")
+            if isinstance(value, dict):
+                assert len(value) {">=" if valid else ">"} 0
+                return len(value)
+            return 0
+        """),
+        valid=valid,
+    )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_checked_integer_comparison_preserves_bool(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def inspect(value: object) -> bool:
+            if isinstance(value, int):
+                if value == 1:
+                    assert 0 < value
+                if isinstance(value, bool):
+                    assert 0 <= value <= {1 if valid else 0}
+            return isinstance(value, int) and value > 0
+        """),
+        valid=valid,
+    )
+
+
+def test_unguarded_object_ordering_is_not_total(project: Project) -> None:
+    verify(
+        project,
+        "def inspect(value: object) -> bool:\n    return value > 0\n",
+        valid=False,
+        blocked="destructor",
+    )

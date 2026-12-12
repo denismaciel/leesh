@@ -1723,6 +1723,45 @@ impl Lowerer {
         Ok((acc, Type::Bool))
     }
 
+    // Keep dynamic tags intact outside the comparison. Selecting py_int
+    // creates a proof obligation on every path not already known to be bool.
+    fn integer_operand(expr: Expr, ty: &Type) -> Expr {
+        let bit = |value| Expr::If {
+            cond: Box::new(value),
+            then_br: Box::new(Expr::IntLit(1)),
+            else_br: Box::new(Expr::IntLit(0)),
+        };
+        if *ty == Type::Bool {
+            return bit(expr);
+        }
+        let value = if matches!(ty, Type::Option(_)) {
+            Expr::OptionValue(Box::new(expr))
+        } else {
+            expr
+        };
+        let name = "integer'operand";
+        let target = || Box::new(Expr::Var(name.into()));
+        Expr::Let {
+            var: name.into(),
+            val: Box::new(value),
+            body: Box::new(Expr::If {
+                cond: Box::new(Expr::UnionVariantTest {
+                    target: target(),
+                    union_name: "PyObject".into(),
+                    ctor_name: "PyBool".into(),
+                }),
+                then_br: Box::new(bit(Expr::FieldAccess {
+                    target: target(),
+                    field: "py_bool".into(),
+                })),
+                else_br: Box::new(Expr::FieldAccess {
+                    target: target(),
+                    field: "py_int".into(),
+                }),
+            }),
+        }
+    }
+
     pub(super) fn dynamic_object(ty: &Type) -> bool {
         let base = match ty {
             Type::Option(inner) => inner.as_ref(),
@@ -1949,8 +1988,8 @@ impl Lowerer {
             return Ok(acc);
         }
 
-        let (lhs_expr, lhs_ty) = self.lower_expr(module, lhs_ast, env, None)?;
-        let (rhs_expr, rhs_ty) = self.lower_expr(module, rhs_ast, env, None)?;
+        let (mut lhs_expr, mut lhs_ty) = self.lower_expr(module, lhs_ast, env, None)?;
+        let (mut rhs_expr, mut rhs_ty) = self.lower_expr(module, rhs_ast, env, None)?;
 
         if self.python_mode
             && (matches!(lhs_ty, Type::Result(..)) || matches!(rhs_ty, Type::Result(..)))
@@ -1962,6 +2001,26 @@ impl Lowerer {
             ));
         }
 
+        if self.python_mode
+            && matches!(
+                op,
+                py::CmpOp::Eq
+                    | py::CmpOp::NotEq
+                    | py::CmpOp::Gt
+                    | py::CmpOp::GtE
+                    | py::CmpOp::Lt
+                    | py::CmpOp::LtE
+            )
+        {
+            if rhs_ty == Type::Int && (Self::dynamic_object(&lhs_ty) || lhs_ty == Type::Bool) {
+                lhs_expr = Self::integer_operand(lhs_expr, &lhs_ty);
+                lhs_ty = Type::Int;
+            } else if lhs_ty == Type::Int && (Self::dynamic_object(&rhs_ty) || rhs_ty == Type::Bool)
+            {
+                rhs_expr = Self::integer_operand(rhs_expr, &rhs_ty);
+                rhs_ty = Type::Int;
+            }
+        }
         let rhs_compared = match (&op, &rhs_ty) {
             (py::CmpOp::In | py::CmpOp::NotIn, Type::Map(key, _)) => key.as_ref(),
             _ => &rhs_ty,

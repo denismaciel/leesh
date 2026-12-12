@@ -2783,6 +2783,14 @@ impl Lowerer {
                             "shadowed runtime container class",
                         ));
                     }
+                    if n.id.as_str() == "dict"
+                        && Self::dynamic_object(subject)
+                        && matches!(ty, py::Expr::Name(_))
+                    {
+                        let obj = Box::new(Type::Opaque("PyObject".into()));
+                        targets.push(Type::Map(obj.clone(), obj));
+                        continue;
+                    }
                     if n.id.as_str() == "list" && Self::dynamic_object(subject) {
                         targets.push(Type::Seq(Box::new(Type::Opaque("PyObject".into()))));
                         continue;
@@ -2896,6 +2904,26 @@ impl Lowerer {
                 op: BinOp::Or,
                 left: Box::new(acc),
                 right: Box::new(next),
+            };
+        }
+        // All dicts are mappings. Only the concrete dict check needs the
+        // extra discriminator, guarded by presence and the mapping tag.
+        if self.python_mode
+            && Self::dynamic_object(&obj_ty)
+            && matches!(ty_ast, py::Expr::Name(n) if n.id.as_str() == "dict")
+        {
+            let value = if matches!(obj_ty, Type::Option(_)) {
+                Expr::OptionValue(Box::new(obj_expr))
+            } else {
+                obj_expr
+            };
+            acc = Expr::BinOp {
+                op: BinOp::And,
+                left: Box::new(acc),
+                right: Box::new(Expr::FieldAccess {
+                    target: Box::new(value),
+                    field: "py_is_dict".into(),
+                }),
             };
         }
         if let Some((var, val)) = binding {
