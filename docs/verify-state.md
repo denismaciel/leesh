@@ -47,7 +47,7 @@ retry count, resulting state and final violation. It needs no TLC installation.
 | --- | --- |
 | `INITIAL` | Initial application state. |
 | `ACTORS` | Dictionary of actor names to nonempty tuples of events, in delivery order. |
-| `transition(state, actor, event)` | Returns the next application state for one atomic delivery. |
+| `transition(state, actor, event)` | A single function marked with `@leesh_core.transition(...)` can also supply this step. Returns the next application state for one atomic delivery. |
 | `enabled(state, actor, event)` | Optional boolean guard. Defaults to true for both first deliveries and retries. |
 | `invariant(state)` | Optional boolean safety property checked on the initial state and every reachable state. |
 | `ORDER` | Optional tuple of pairs of event references. Each reference is `(actor_name, zero_based_index)`. |

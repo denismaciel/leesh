@@ -12,6 +12,8 @@ findings.
 
 ## Workspace and packages
 
+See the [verified profile](verified-profile.md) for the optional `profile = "verified"` setting.
+
 ```toml
 [workspace]
 kind = "server"            # default kind for every package

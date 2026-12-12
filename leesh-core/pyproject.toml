@@ -2,6 +2,7 @@
 name = "leesh-core"
 version = "0.1.0"
 description = "Immutable Python values and executable contracts for Leesh"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 license = "MIT"

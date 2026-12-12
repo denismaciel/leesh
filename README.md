@@ -156,6 +156,7 @@ See [Formal verification guide](docs/verify.md) for the Pythonic `# @` specifica
 
 - [Rules reference](docs/rules.md)
 - [Configuration reference](docs/configuration.md)
+- [Verified Python profile and leesh-core](docs/verified-profile.md)
 - [Formal verification guide (experimental)](docs/verify.md)
 - [Changelog](CHANGELOG.md)
 

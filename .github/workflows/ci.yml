@@ -43,6 +43,22 @@ jobs:
           name: ci-native
           path: rust/target/release
       - run: chmod +x rust/target/release/leesh-rust
+      - name: Smoke test standalone leesh-core
+        if: matrix.python == '3.12' || matrix.shard == '1/5'
+        run: |
+          (cd leesh-core && uv build --out-dir "$RUNNER_TEMP/core")
+          uv run --isolated --no-project --with "$RUNNER_TEMP"/core/*.whl python -O - <<'PYTHON'
+          from importlib.metadata import requires
+          from leesh_core import ContractError, Ok, PositiveInt, positive_int
+          if requires("leesh-core") or positive_int(1) != Ok(PositiveInt(1)):
+              raise RuntimeError("standalone runtime check failed")
+          try:
+              PositiveInt(0)
+          except ContractError:
+              pass
+          else:
+              raise RuntimeError("invariant disabled under optimization")
+          PYTHON
       - name: Check generated Unicode data
         if: matrix.shard == '1/5'
         run: |

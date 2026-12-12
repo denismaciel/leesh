@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add the experimental [verified profile](docs/verified-profile.md) and standalone Python runtime.
+- Check executable contracts and optional enum matches with Dafny and discover decorated transitions for TLC.
+- Split solver-backed Python CI across five jobs.
+
 ## 0.30.0
 
 - Verify conditional field updates, local assignments, nested records and validator calls in dataclass constructors.

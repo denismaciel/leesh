@@ -6,6 +6,8 @@ Because `leesh check` already keeps `core` modules pure, typed, frozen, and acyc
 
 > **Experimental:** `leesh verify` is opt-in and does not affect `leesh check`. The specification DSL and supported Python subset may evolve across minor releases.
 
+The [verified profile](verified-profile.md) adds solver-free translation checks to core linting and supports executable contracts.
+
 ## Prove existing Python
 
 After `leesh verify setup`, try one function or one test. Both modes are

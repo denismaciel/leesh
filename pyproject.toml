@@ -41,7 +41,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "build_backend.py" }, { file
 
 [tool.uv.build-backend]
 module-name = "leesh"
-source-include = ["leesh-core/src/**", "leesh-core/pyproject.toml", "leesh-core/LICENSE", "build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "native-artifacts.json", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
+source-include = ["leesh-core/src/**", "leesh-core/pyproject.toml", "leesh-core/LICENSE", "leesh-core/README.md", "build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "native-artifacts.json", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
 source-exclude = ["_bin/**", "**/target/**", "**/__pycache__/**"]
 
 [dependency-groups]
