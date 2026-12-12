@@ -184,8 +184,11 @@ def test_display(name: str, count: int) -> None:
 
 Checking `display` directly covers strings and every other input. For an
 `object` or `Any` input, Leesh distinguishes strings, booleans, integers,
-finite acyclic lists and mappings, `None` and an unrestricted group of
-other values. A boolean satisfies `isinstance(value, int)` and keeps its
+finite acyclic lists and mappings, concrete frozen dataclasses, `None` and
+an unrestricted group of
+other values. A classmethod can narrow a value with `isinstance(value, cls)`.
+Record tags assume no subclass overlap, cycles or spoofed classes.
+A boolean satisfies `isinstance(value, int)` and keeps its
 boolean tag. Inside an `isinstance(value, Mapping)` branch, lookup on a
 mapping with unknown key types requires a string key. Leesh assumes ordinary
 builtin behavior without overrides or spoofed classes. Unmodeled runtime

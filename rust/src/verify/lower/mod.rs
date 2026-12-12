@@ -2595,6 +2595,19 @@ impl Lowerer {
     fn finalize_unions(&mut self) -> Vec<UnionDecl> {
         // 1. Find all dataclass names used standalone outside union member slots.
         let mut standalone_dcs: HashSet<String> = HashSet::new();
+        // A record carried by an object tag needs its own datatype even
+        // when every explicit annotation uses it through a union.
+        if self.python_mode && !self.unions.is_empty() {
+            let mut needs = PreludeNeeds::default();
+            for f in self
+                .functions
+                .iter()
+                .chain(self.dataclasses.iter().flat_map(|d| &d.methods))
+            {
+                scan_fn_prelude(f, &mut needs);
+            }
+            standalone_dcs.extend(needs.object_records);
+        }
         for f in &self.functions {
             for p in &f.params {
                 collect_standalone_dataclasses(&p.ty, &mut standalone_dcs);

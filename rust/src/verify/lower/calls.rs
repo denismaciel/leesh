@@ -2649,6 +2649,34 @@ impl Lowerer {
                     pending.push((&b.left, true));
                 }
                 py::Expr::NoneLiteral(_) if inside_union => targets.push(Type::NoneOnly),
+                py::Expr::Name(n)
+                    if self.python_mode
+                        && n.id.as_str() == "cls"
+                        && let Some(owner) = &env.current_cls =>
+                {
+                    if env.vars.contains_key("cls")
+                        || env.local_fns.contains_key("cls")
+                        || self.record_tag(owner).is_none()
+                    {
+                        return Err(self.err_node(
+                            module,
+                            node.range(),
+                            "unsupported or shadowed classmethod receiver",
+                        ));
+                    }
+                    targets.push(Type::Dataclass(owner.clone()));
+                }
+                py::Expr::Name(n)
+                    if self.python_mode
+                        && (env.vars.contains_key(n.id.as_str())
+                            || env.local_fns.contains_key(n.id.as_str())) =>
+                {
+                    return Err(self.err_node(
+                        module,
+                        node.range(),
+                        "shadowed runtime isinstance target",
+                    ));
+                }
                 _ if self.python_mode && self.mapping_class(module, node, env)? => {
                     let inner = match subject {
                         Type::Option(t) => t.as_ref(),
@@ -2840,21 +2868,52 @@ impl Lowerer {
 
     // The remaining object domain is open. Only emit tags that have an
     // explicit payload in the Python-mode PyObject datatype.
-    fn object_tag(target: &Type) -> Option<&'static str> {
+    fn object_tag(&self, target: &Type) -> Option<String> {
         match target {
             Type::Map(key, val)
                 if matches!(key.as_ref(), Type::Opaque(n) if n=="PyObject") && key == val =>
             {
-                Some("PyMapping")
+                Some("PyMapping".into())
             }
-            Type::Str => Some("PyText"),
-            Type::Bool => Some("PyBool"),
-            Type::NoneOnly => Some("PyNull"),
+            Type::Str => Some("PyText".into()),
+            Type::Bool => Some("PyBool".into()),
+            Type::NoneOnly => Some("PyNull".into()),
             Type::Seq(inner) if matches!(inner.as_ref(), Type::Opaque(n) if n == "PyObject") => {
-                Some("PyList")
+                Some("PyList".into())
             }
+            Type::Dataclass(name) => self.record_tag(name),
             _ => None,
         }
+    }
+
+    pub(super) fn record_tag(&self, name: &str) -> Option<String> {
+        let meta = self.dataclass_meta.get(name)?;
+        let pm = self.loader.modules.get(&meta.module)?;
+        let py::Stmt::ClassDef(class) = pm.stmts.get(meta.class_stmt_idx)? else {
+            return None;
+        };
+        // One tag represents exactly one concrete, non-generic class.
+        // Inheritance and custom metaclasses can make isinstance overlap.
+        if class.arguments.is_some() || class.type_params.is_some() || !is_dataclass(class) {
+            return None;
+        }
+        let [decorator] = class.decorator_list.as_slice() else {
+            return None;
+        };
+        let call = decorator.expression.as_call_expr()?;
+        let factory = call.func.as_name_expr()?.id.as_str();
+        pm.require_unique(factory).ok()?;
+        let import = pm.imports.get(factory)?;
+        if import.module != "dataclasses"
+            || import.name != "dataclass"
+            || !call.arguments.keywords.iter().any(|kw| {
+                kw.arg.as_deref() == Some("frozen")
+                    && matches!(&kw.value, py::Expr::BooleanLiteral(b) if b.value)
+            })
+        {
+            return None;
+        }
+        Some(format!("PyRecord'{name}"))
     }
 
     pub(super) fn build_isinstance_check(
@@ -2888,12 +2947,12 @@ impl Lowerer {
                 });
             }
             if matches!(obj_ty, Type::Opaque(name) if name == "PyObject")
-                && let Some(tag) = Self::object_tag(target_ty)
+                && let Some(tag) = self.object_tag(target_ty)
             {
                 return Ok(Expr::UnionVariantTest {
                     target: Box::new(obj_expr.clone()),
                     union_name: "PyObject".into(),
-                    ctor_name: tag.into(),
+                    ctor_name: tag,
                 });
             }
             return Err(VerifyError::new(format!(
@@ -3002,7 +3061,7 @@ impl Lowerer {
                     let target_ty = target.clone();
                     if self.python_mode
                         && Self::dynamic_object(&obj_ty)
-                        && let Some(tag) = Self::object_tag(target)
+                        && let Some(tag) = self.object_tag(target)
                         && *target != Type::NoneOnly
                     {
                         let target_expr = if matches!(obj_ty, Type::Option(_)) {
@@ -3015,7 +3074,7 @@ impl Lowerer {
                             VariantNarrowing {
                                 target_expr,
                                 union_name: "PyObject".into(),
-                                ctor_name: tag.into(),
+                                ctor_name: tag,
                                 variant_ty: target_ty,
                             },
                         );

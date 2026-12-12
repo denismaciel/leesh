@@ -1971,6 +1971,9 @@ impl Lowerer {
                 Type::Str => return Ok(wrap("PyText", vec![expr])),
                 Type::Bool => return Ok(wrap("PyBool", vec![expr])),
                 Type::Int => return Ok(wrap("PyInteger", vec![expr])),
+                Type::Dataclass(name) if let Some(tag) = self.record_tag(name) => {
+                    return Ok(wrap(&tag, vec![expr]));
+                }
                 _ => {}
             }
         }

@@ -734,7 +734,11 @@ impl Emitter {
             if p.python_proof && opaque == "PyObject" {
                 // Keep the domain open: arbitrary other values have no modeled
                 // operations, and are never projected onto a scalar payload.
-                self.emit_line("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyInteger(py_int: int) | PyList(py_list: seq<PyObject>) | PyMapping(py_mapping: map<PyObject, PyObject>) | PyNull | PyOther(py_identity: int)");
+                let mut variants = String::new();
+                for name in &p.object_records {
+                    variants.push_str(&format!(" | PyRecord'{name}(py_record'{name}: {name})"));
+                }
+                self.emit_line(format!("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyInteger(py_int: int) | PyList(py_list: seq<PyObject>) | PyMapping(py_mapping: map<PyObject, PyObject>) | PyNull | PyOther(py_identity: int){variants}"));
             } else {
                 self.emit_line(format!("  type {opaque}(==, !new)"));
             }

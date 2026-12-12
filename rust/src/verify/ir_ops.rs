@@ -1845,7 +1845,10 @@ pub fn rewrite_union_expr(
             } else {
                 *is_merged = false;
                 if field_name.is_empty() {
-                    *field_name = crate::verify::ir::to_snake_case_ident(ctor_name);
+                    *field_name = match ctor_name.strip_prefix("PyRecord'") {
+                        Some(name) if union_name == "PyObject" => format!("py_record'{name}"),
+                        _ => crate::verify::ir::to_snake_case_ident(ctor_name),
+                    };
                 }
             }
         }
@@ -2403,8 +2406,27 @@ pub fn scan_stmts_prelude(stmts: &[Stmt], p: &mut PreludeNeeds) {
 }
 
 pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
-    if matches!(expr, Expr::UnionWrap {union_name,..} if union_name=="PyObject") {
+    if let Expr::UnionWrap {
+        union_name,
+        ctor_name,
+        ..
+    }
+    | Expr::UnionUnwrap {
+        union_name,
+        ctor_name,
+        ..
+    }
+    | Expr::UnionVariantTest {
+        union_name,
+        ctor_name,
+        ..
+    } = expr
+        && union_name == "PyObject"
+    {
         p.record_opaque("PyObject");
+        if let Some(record) = ctor_name.strip_prefix("PyRecord'") {
+            p.object_records.insert(record.to_owned());
+        }
     }
     if let Expr::Call { callee, .. } = expr {
         match callee.as_str() {

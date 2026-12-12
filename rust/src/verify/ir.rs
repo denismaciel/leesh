@@ -161,6 +161,7 @@ pub struct PreludeNeeds {
     pub timedelta: bool,
     pub time_unit_us: bool,
     pub opaque_types: Vec<String>,
+    pub object_records: std::collections::BTreeSet<String>,
     pub weekday: bool,
     pub utc_day: bool,
     pub date_of: bool,
