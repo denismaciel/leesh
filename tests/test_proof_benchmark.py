@@ -131,3 +131,23 @@ def test_real_auto_discovery_and_explicit_scope(project: Project, tmp_path: Path
     assert data["openlexi"] == {f"{core}::square": "passed", f"{policy}::identity": "empty"}
     assert data["coverwatch"] == {**data["openlexi"], f"{model}::bad": "failed"}
     assert {p for p in project.root.rglob("*") if p.is_file()} == before | {base}
+
+
+def test_blocker_summary_counts_each_target_once_without_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = report(tmp_path / "run", a="blocked", b="blocked", c="blocked", d="failed", e="blocked")
+    data = json.loads(raw.read_text())
+    for i, diagnostic in enumerate(
+        ["dynamic import in helper", "dynamic import in loader", "type mismatch", "type mismatch"]
+    ):
+        data["targets"][i]["diagnostic"] = diagnostic + " private source snippet"
+    raw.write_text(json.dumps(data))
+    args = ["--coverwatch-report", str(raw), "--min-verified-percent", "80"]
+    assert main([*args, "--top-blockers", "2"]) == 1
+    output = capsys.readouterr().out
+    assert "2  dynamic imports" in output
+    assert "1  type mismatch" in output
+    assert "unclassified" not in output
+    assert "private source snippet" not in output
+    assert "BELOW TARGET" in output

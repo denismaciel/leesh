@@ -54,6 +54,12 @@ remain visible in the totals. A new success cannot offset a regression elsewhere
 Both runs must cover the same consumers. Review removals and changed results
 before explicitly replacing the baseline.
 
+Use `--top-blockers 10` to rank common translation blockers separately for
+each consumer. The runner matches diagnostics against fixed labels and counts
+each blocked target at most once. Unrecognized diagnostics stay in the
+blocked total. The ranking is approximate and leaves the gate unchanged.
+It prints no source excerpts. Baselines still contain only target statuses.
+
 Add `--min-verified-percent 80` to require at least 80% of **all targets in each
 consumer** to have successful proofs. The gate uses unrounded ratios. It also
 works without a baseline. Use `--fail-on-failure` to reject any failed or blocked

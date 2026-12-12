@@ -27,11 +27,55 @@ class Outcome(StrEnum):
 type Outcomes = dict[str, Outcome]
 
 
+# Only emit fixed labels. A diagnostic can contain paths, source, argument
+# values or counterexamples, none of which belong in a reusable summary.
+_BLOCKERS = (
+    ("dynamic import in", "dynamic imports"),
+    ("unsupported Python dataclass construction", "dataclass construction"),
+    ("trusted axiom in Python proof", "trusted axioms"),
+    ("type mismatch", "type mismatch"),
+    ("unsupported method call", "method calls"),
+    ("unsupported stdlib call", "standard library calls"),
+    ("unsupported stdlib type", "standard library types"),
+    ("unsupported attribute access", "attribute access"),
+    ("unsupported generic type", "generic types"),
+    ("generic dataclass", "generic types"),
+    ("unresolved callable", "unresolved names"),
+    ("unsupported numeric date format", "date formatting"),
+    ("multi-generator", "comprehensions"),
+    ("comprehension iterable", "comprehensions"),
+    ("list mutation requires a fresh local list", "collection aliasing"),
+    ("unsupported non-literal value", "nonliteral values"),
+    ("unresolved identifier", "unresolved names"),
+    ("unresolved type", "unresolved types"),
+    ("opaque value", "opaque values"),
+    ("opaque union", "opaque values"),
+    ("runtime list/dict test", "runtime container checks"),
+    ("unsupported runtime isinstance", "runtime type checks"),
+    ("possible alias or rebinding", "collection aliasing"),
+    ("mutation of possibly borrowed", "collection aliasing"),
+    ("unsupported expression in pure", "expressions"),
+    ("unsupported `try`", "exception handling"),
+    ("cannot be called inside a nested expression", "nested method calls"),
+    ("unsupported re.", "regular expressions"),
+    ("resolution/type errors detected", "Dafny resolution"),
+)
+
+
+def blocker_category(diagnostic: object) -> str | None:
+    if isinstance(diagnostic, str):
+        for fragment, label in _BLOCKERS:
+            if fragment in diagnostic:
+                return label
+    return None
+
+
 @dataclass(frozen=True)
 class Report:
     targets: Outcomes
     verified_obligations: int
     partial_obligations: int
+    blockers: Counter[str]
 
     @classmethod
     def load(cls, path: Path) -> Report:
@@ -41,6 +85,7 @@ class Report:
         if not isinstance(raw.get("targets"), list) or not raw["targets"]:
             raise ValueError(f"{path}: missing or empty target list")
         outcomes: Outcomes = {}
+        blockers: Counter[str] = Counter()
         complete = partial = 0
         for row in raw["targets"]:
             if not isinstance(row, dict):
@@ -59,11 +104,13 @@ class Report:
             if count and status in (Outcome.EMPTY, Outcome.BLOCKED):
                 raise ValueError(f"{name}: inconsistent obligation count")
             outcomes[name] = status
+            if status == Outcome.BLOCKED and (category := blocker_category(row.get("diagnostic"))):
+                blockers[category] += 1
             if status == Outcome.PASSED:
                 complete += count
             else:
                 partial += count
-        return cls(outcomes, complete, partial)
+        return cls(outcomes, complete, partial, blockers)
 
     def summarize(self, label: str) -> int:
         counts = Counter(self.targets.values())
@@ -170,11 +217,20 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", type=Path, help="check for target regressions")
     mode.add_argument("--write-baseline", type=Path, help="save local target statuses")
+    parser.add_argument(
+        "--top-blockers",
+        type=int,
+        default=0,
+        metavar="N",
+        help="show the N most frequent translation blockers per consumer",
+    )
     parser.add_argument("--min-verified-percent", type=float, metavar="PERCENT")
     parser.add_argument(
         "--fail-on-failure", action="store_true", help="reject all failed or blocked targets"
     )
     args = parser.parse_args(argv)
+    if args.top_blockers < 0:
+        parser.error("--top-blockers must be nonnegative")
     threshold = args.min_verified_percent
     if threshold is not None and not 0 <= threshold <= 100:
         parser.error("--min-verified-percent must be between 0 and 100")
@@ -203,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
             snapshots[name] = report.targets
             totals.update(report.targets.values())
             passed = report.summarize(name)
+            if args.top_blockers:
+                ranked = sorted(report.blockers.items(), key=lambda item: (-item[1], item[0]))
+                for category, count in ranked[: args.top_blockers]:
+                    print(f"  {count:5d}  {category}")
             if threshold is not None and 100 * passed < threshold * len(report.targets):
                 print(f"BELOW TARGET {name}: requires {threshold:g}% verified")
                 failed = True
