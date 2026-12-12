@@ -4903,15 +4903,18 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode {
+            self.check_builtin(module, if is_min { "min" } else { "max" }, env, line)?;
+        }
         let (iter_expr, iter_ty) = if let py::Expr::Generator(gen_expr) = iter_ast {
-            if gen_expr.generators.len() != 1 {
+            if !self.python_mode && gen_expr.generators.len() != 1 {
                 return Err(self.err_at(
                     module,
                     line,
                     "multi-generator `min/max(...)` is not supported",
                 ));
             }
-            self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+            self.generator_sequence(module, gen_expr, env, line)?
         } else {
             let (raw, raw_ty) = self.lower_expr(module, iter_ast, env, None)?;
             match raw_ty {
@@ -5006,7 +5009,7 @@ impl Lowerer {
 
         // Handle `default=None` (returns `Option<T>`) or `default=<val>` (returns `T` or `Option<T>`).
         if let Some(def_ast) = default_ast {
-            let (def_expr, def_ty) = self.lower_expr(module, def_ast, env, None)?;
+            let (def_expr, def_ty) = self.lower_bound_value(module, def_ast, env, None, None)?;
             let is_opt = def_ty == Type::NoneOnly
                 || matches!(&def_ty, Type::Option(inner) if inner == &elem_ty);
             let res_ty = if is_opt {
@@ -5051,15 +5054,27 @@ impl Lowerer {
             } else {
                 call_res
             };
+            let select = |default| Expr::If {
+                cond: Box::new(empty_cond),
+                then_br: Box::new(default),
+                else_br: Box::new(nonempty_expr),
+            };
+            // Python evaluates a default argument even for a nonempty input.
+            let body = if self.python_mode {
+                let name = self.fresh_local_name(env, "mm_default");
+                Expr::Let {
+                    var: name.clone(),
+                    val: Box::new(def_coerced),
+                    body: Box::new(select(Expr::Var(name))),
+                }
+            } else {
+                select(def_coerced)
+            };
             return Ok((
                 Expr::Let {
                     var: ys_var,
                     val: Box::new(iter_expr),
-                    body: Box::new(Expr::If {
-                        cond: Box::new(empty_cond),
-                        then_br: Box::new(def_coerced),
-                        else_br: Box::new(nonempty_expr),
-                    }),
+                    body: Box::new(body),
                 },
                 res_ty,
             ));
@@ -5114,13 +5129,25 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        let nested = matches!(iter_ast, py::Expr::Generator(g) if g.generators.len() > 1);
+        if self.python_mode {
+            self.check_builtin(module, if is_min { "min" } else { "max" }, env, line)?;
+        }
         let (iter_expr, iter_ty) = if let py::Expr::Generator(gen_expr) = iter_ast {
-            if gen_expr.generators.len() != 1 {
-                return Err(VerifyError::new(format!(
-                    "line {line}: multi-generator `max/min(..., key=...)` is not supported"
-                )));
+            if nested
+                && !(self.python_mode
+                    && matches!(key_ast, py::Expr::Lambda(lam)
+                if lam.parameters.as_deref().is_some_and(|p| p.args.len() == 1
+                    && p.args[0].default.is_none() && p.posonlyargs.is_empty()
+                    && p.kwonlyargs.is_empty() && p.vararg.is_none() && p.kwarg.is_none())))
+            {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "nested min/max requires a simple key lambda",
+                ));
             }
-            self.lower_seq_comp(module, &gen_expr.generators[0], &gen_expr.elt, env, line)?
+            self.generator_sequence(module, gen_expr, env, line)?
         } else {
             self.lower_expr(module, iter_ast, env, None)?
         };
@@ -5176,6 +5203,21 @@ impl Lowerer {
                 )));
             }
         };
+
+        // A recursive comparison may skip the singleton key or recompute
+        // the winning key. Only total, side-effect-free projections qualify.
+        if nested
+            && !matches!(&key_expr, Expr::IntLit(_) | Expr::RealLit(_))
+            && !matches!(&key_expr, Expr::Var(name) if name == &key_param)
+            && !matches!(&key_expr, Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. }
+                if matches!(target.as_ref(), Expr::Var(name) if name == &key_param))
+        {
+            return Err(self.err_at(
+                module,
+                line,
+                "nested min/max requires a total key projection",
+            ));
+        }
 
         if !matches!(
             key_ty,
@@ -5296,18 +5338,22 @@ impl Lowerer {
         ));
         let spec_cmp = if is_min { ">=" } else { "<=" };
 
+        let order = if nested && matches!(key_expr, Expr::IntLit(_) | Expr::RealLit(_)) {
+            // Constant keys make the comparison tautological. Prove the
+            // stronger first-wins result without a triggerless quantifier.
+            format!("result == {xs_name}[0]")
+        } else {
+            format!(
+                "forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {key_i_str} {spec_cmp} {key_res_str}"
+            )
+        };
         self.helper_functions.push(FunctionDecl {
             name: helper_name.clone(),
             params,
             ret_ty: (*elem_ty).clone(),
             requires: vec![format!("|{xs_name}| > 0")],
             requires_locs: Vec::new(),
-            ensures: vec![
-                format!("result in {xs_name}"),
-                format!(
-                    "forall {i_name} :: 0 <= {i_name} < |{xs_name}| ==> {key_i_str} {spec_cmp} {key_res_str}"
-                ),
-            ],
+            ensures: vec![format!("result in {xs_name}"), order],
             ensures_locs: Vec::new(),
             decreases: vec![format!("|{xs_name}|")],
             decreases_locs: Vec::new(),

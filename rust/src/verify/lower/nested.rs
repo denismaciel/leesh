@@ -115,7 +115,9 @@ impl Lift<'_> {
             }
             py::Expr::ListComp(g) => {
                 self.visit(&mut g.generators[0].iter, true)?;
-                if let Some(value) = self.mapped(&g.generators, &mut g.elt, g.range, false)? {
+                if g.generators.len() == 1
+                    && let Some(value) = self.mapped(&g.generators, &mut g.elt, g.range, false)?
+                {
                     *expr = value;
                     return Ok(true);
                 }
@@ -157,6 +159,33 @@ impl Lift<'_> {
             py::Expr::Tuple(t) => self.sequence(&mut t.elts)?,
             py::Expr::List(l) => self.sequence(&mut l.elts)?,
             py::Expr::Call(call) => {
+                // Only a literal default can be left in place when lifting
+                // the eager traversal. Other defaults can fail before iteration.
+                if let py::Expr::Name(n) = call.func.as_ref()
+                    && matches!(n.id.as_str(), "min" | "max")
+                    && let [py::Expr::Generator(g)] = call.arguments.args.as_mut_slice()
+                    && g.generators.len() == 2
+                    && (call.arguments.keywords.is_empty()
+                        || matches!(call.arguments.keywords.as_slice(), [kw]
+                            if kw.arg.as_deref() == Some("default")
+                            && matches!(kw.value, py::Expr::NumberLiteral(_) | py::Expr::NoneLiteral(_))))
+                    && self.named_method(&g.elt)?
+                {
+                    self.lower.check_builtin(
+                        self.module,
+                        n.id.as_str(),
+                        self.env,
+                        self.lower
+                            .loader
+                            .get(self.module)
+                            .line_index
+                            .line_of(n.range().start().to_usize()),
+                    )?;
+                    if let Some(value) = self.mapped(&g.generators, &mut g.elt, g.range, false)? {
+                        call.arguments.args[0] = value;
+                    }
+                    return Ok(false);
+                }
                 // A literal separator has no evaluation obligations. The
                 // builtin join consumes every string from its generator.
                 if let py::Expr::Attribute(a) = call.func.as_ref()
