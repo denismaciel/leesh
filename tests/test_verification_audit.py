@@ -461,3 +461,44 @@ def test_enum_field_exhaustiveness_and_guard_fallthrough(project: Project, dafny
     assert result.returncode == 1
     assert "PASS logic::complete" in result.stdout
     assert "FAIL logic::incomplete" in result.stderr
+
+
+def test_guarded_consumption_proves_termination_and_parameter_rebinding(
+    project: Project, dafny: str
+) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        def consume(items: list[int], limit: int, step: int) -> int:
+            index = 0
+            while limit > 0:
+                if index >= len(items):
+                    return index
+                index += 1
+                limit -= step
+            return index
+
+        #@ ensures result == x + 1
+        def rebound(x: int) -> int:
+            if x > 0:
+                x += 1
+                return x
+            return x + 1
+
+        def stuck(items: list[int], keep: bool) -> int:
+            index = 0
+            while keep:
+                if index >= len(items):
+                    return index
+                if items[index] > 0:
+                    index += 1
+            return index
+        """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "PASS logic::consume" in result.stdout
+    assert "PASS logic::rebound" in result.stdout
+    assert "FAIL logic::stuck" in result.stderr
+    assert "termination" in result.stderr or "decrease" in result.stderr

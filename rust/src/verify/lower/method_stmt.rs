@@ -91,6 +91,59 @@ fn stable_bound(expr: &Expr, changed: &HashSet<&str>) -> bool {
     }
 }
 
+/// A loop may progress by consuming a finite input even if its condition
+/// is unrelated to that input. A checked early exit bounds the remaining
+/// iterations. Never assume that the other loop variables make progress.
+fn remaining_input(body: &[Stmt], env: &LocalEnv) -> Option<String> {
+    for (i, stmt) in body.iter().enumerate() {
+        let Stmt::If {
+            cond:
+                Expr::BinOp {
+                    op: BinOp::Ge,
+                    left,
+                    right,
+                },
+            then_body,
+            else_body,
+        } = bare(stmt)
+        else {
+            continue;
+        };
+        let (Expr::Var(counter), Expr::Len(seq)) = (&**left, &**right) else {
+            continue;
+        };
+        let Expr::Var(input) = &**seq else { continue };
+        if !else_body.is_empty()
+            || !matches!(then_body.as_slice(), [exit] if matches!(bare(exit), Stmt::Return(_) | Stmt::Break))
+            || !env.has_dafny_name(input)
+            || !env
+                .vars
+                .values()
+                .any(|(name, ty)| name == counter && *ty == Type::Int)
+        {
+            continue;
+        }
+        let mut writes = Updates::new();
+        collect_updates(&body[..i], false, &mut writes)?;
+        if writes.contains_key(counter.as_str()) {
+            continue;
+        }
+        collect_updates(&body[i + 1..], false, &mut writes)?;
+        if !writes.contains_key(input.as_str())
+            && matches!(
+                writes.get(counter.as_str()),
+                Some(Some(Update {
+                    step: Step::Up,
+                    conditional: false
+                }))
+            )
+        {
+            return Some(format!("|{input}| - {counter}"));
+        }
+    }
+    None
+}
+
 /// Derive candidate bounds from lowered unit steps. Dafny still checks every
 /// invariant on entry and every back edge, including the empty-loop case.
 fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Vec<String>> {
@@ -2888,6 +2941,13 @@ impl Lowerer {
             stmt_end_line,
             true,
         )?;
+        if self.python_mode
+            && decreases.is_empty()
+            && let Some(measure) = remaining_input(&body, env)
+        {
+            decreases.push(measure);
+            decreases_locs.push(Some(self.loc_at(module, stmt_line)));
+        }
         out.push(Stmt::While {
             cond,
             invariants,
@@ -3438,6 +3498,48 @@ impl Lowerer {
                 return cand;
             }
             n += 1;
+        }
+    }
+}
+
+/// Python assignments rebind parameter names locally. A Dafny method input
+/// itself is immutable, and its contract must still see the original value.
+pub(super) fn localize_rebound_params(function: &mut FunctionDecl) {
+    fn writes(stmts: &[Stmt], name: &str) -> bool {
+        stmts.iter().any(|stmt| match bare(stmt) {
+            Stmt::Assign { var, .. }
+            | Stmt::MethodCallAssign {
+                var,
+                declare: false,
+                ..
+            } => var == name,
+            Stmt::MethodCallUnpack { vars, .. } => {
+                vars.iter().any(|(var, declare)| !declare && var == name)
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => writes(then_body, name) || writes(else_body, name),
+            Stmt::Match { arms, .. } => arms.iter().any(|(_, body)| writes(body, name)),
+            Stmt::While { body, .. } => writes(body, name),
+            _ => false,
+        })
+    }
+
+    let Some(FnBody::Stmts(stmts)) = &mut function.body else {
+        return;
+    };
+    for p in function.params.iter().rev() {
+        if writes(stmts, &p.name) {
+            stmts.insert(
+                0,
+                Stmt::VarDecl {
+                    var: p.name.clone(),
+                    ty: Some(p.ty.clone()),
+                    val: Expr::Var(p.name.clone()),
+                },
+            );
         }
     }
 }

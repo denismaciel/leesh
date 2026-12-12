@@ -639,6 +639,18 @@ pub(super) fn lower_selected(
     lowerer.python_mode = mode != Selection::Contracts;
     let mut report = lowerer.run(rel_module_no_ext, source_rel_path)?;
     report.ir.prelude.python_proof = mode != Selection::Contracts;
+    if report.ir.prelude.python_proof {
+        let ir = &mut report.ir;
+        for function in ir
+            .functions
+            .iter_mut()
+            .chain(ir.dataclasses.iter_mut().flat_map(|d| &mut d.methods))
+            .chain(ir.enums.iter_mut().flat_map(|e| &mut e.methods))
+            .chain(ir.unions.iter_mut().flat_map(|u| &mut u.methods))
+        {
+            method_stmt::localize_rebound_params(function);
+        }
+    }
     for name in targets {
         let f = report
             .ir
