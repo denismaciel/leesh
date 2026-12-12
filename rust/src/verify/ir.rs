@@ -574,6 +574,11 @@ pub enum Expr {
     SetLit(Vec<Expr>),
     SeqLit(Vec<Expr>),
     MapLit(Vec<(Expr, Expr)>),
+    /// A local empty dictionary with explicit Python key and value types.
+    EmptyMap {
+        key: Type,
+        value: Type,
+    },
     MapGet {
         map: Box<Expr>,
         key: Box<Expr>,

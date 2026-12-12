@@ -299,8 +299,10 @@ function needs no verification annotations.
 ```python
 from collections.abc import Callable
 
+
 def optional[T](raw: object, parse: Callable[[object], T]) -> T | None:
     return None if raw is None else parse(raw)
+
 
 def reciprocal(n: int | None) -> int | None:
     if n is not None and n == 0:

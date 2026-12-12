@@ -1102,6 +1102,19 @@ impl Lowerer {
                     decl_ty
                 };
                 let val_expr = self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
+                // Dafny cannot infer an empty map's value type from a
+                // subsequent dynamic tag test on a lookup.
+                let val_expr = if self.python_mode
+                    && matches!(&val_expr, Expr::MapLit(entries) if entries.is_empty())
+                    && let Type::Map(key, value) = &decl_ty
+                {
+                    Expr::EmptyMap {
+                        key: key.as_ref().clone(),
+                        value: value.as_ref().clone(),
+                    }
+                } else {
+                    val_expr
+                };
                 let target_py = target_name.id.as_str();
                 if target_py == "_" {
                     let body =

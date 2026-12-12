@@ -159,3 +159,36 @@ def test_optional_choice(project: Project, guard: bool) -> None:
         """,
     )
     assert code == int(not guard) and ("1 passed" if guard else "FAIL") in output, output
+
+
+@pytest.mark.parametrize("lookup", ['{"key": None}', "{}"])
+def test_optional_dynamic_null(project: Project, lookup: str) -> None:
+    code, output = check(
+        project,
+        f"""\
+        def optional[T](x: object, f: Callable[[object], T]) -> T | None:
+            return f(x) if x is not None else None
+
+        def check() -> bool:
+            data: dict[str, object] = {lookup}
+            result = optional(data.get("key"), lambda x: 7)
+            assert result is None
+            return True
+        """,
+    )
+    assert code == 0 and "1 passed" in output, output
+
+
+def test_optional_evaluates_argument(project: Project) -> None:
+    code, output = check(
+        project,
+        """\
+        def optional[T](x: object, f: Callable[[object], T]) -> T | None:
+            return f(x) if x is not None else None
+
+        def check(n: int) -> bool:
+            result = optional(1 // n, lambda x: 7)
+            return True
+        """,
+    )
+    assert code == 1 and "FAIL" in output, output

@@ -2353,6 +2353,11 @@ impl Emitter {
                 let rendered: Vec<String> = elts.iter().map(|e| self.fmt_expr(e, 0)).collect();
                 format!("[{}]", rendered.join(", "))
             }
+            Expr::EmptyMap { key, value } => format!(
+                "(var empty'map: map<{}, {}> := map[]; empty'map)",
+                key.dafny_name(),
+                value.dafny_name()
+            ),
             Expr::MapLit(pairs) => {
                 let rendered: Vec<String> = pairs
                     .iter()

@@ -315,6 +315,7 @@ pub fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -365,6 +366,7 @@ pub fn subst_expr(expr: &Expr, var: &str, replacement: &Expr) -> Expr {
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -913,6 +915,7 @@ pub fn rewrite_captures(
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -1423,6 +1426,7 @@ pub fn collect_free_vars(
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -2118,6 +2122,7 @@ pub fn rewrite_union_expr(
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -2534,6 +2539,10 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         }
     }
     match expr {
+        Expr::EmptyMap { key, value } => {
+            p.record_type(key);
+            p.record_type(value);
+        }
         Expr::UnitLit => p.unit = true,
         Expr::NoneLit
         | Expr::Some(_)
@@ -2961,6 +2970,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
@@ -3305,6 +3315,7 @@ pub fn collect_enum_value_uses_expr(expr: &Expr, out: &mut HashSet<String>) {
         | Expr::RealLit(_)
         | Expr::BoolLit(_)
         | Expr::StrLit(_)
+        | Expr::EmptyMap { .. }
         | Expr::NoneLit
         | Expr::DateMax
         | Expr::UuidNamespace(_)
