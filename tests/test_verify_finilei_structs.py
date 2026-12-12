@@ -157,7 +157,7 @@ def translate(adapter: Path, source: str) -> tuple[str, str]:
     [
         "pub opaque struct Secret:\n    size: Int",
         "pub struct Secret[T]:\n    size: T",
-        "pub struct Secret:\n    size: List[Int]",
+        "pub struct Secret:\n    size: Map[String, Int]",
         "pub struct Secret:\n    class: Int",
     ],
 )
@@ -171,7 +171,7 @@ def test_unsupported_record_is_not_exported(adapter: Path, decl: str) -> None:
     ("parameter", "available"),
     [
         ("value: Option[Entry]", True),
-        ("value: Option[Entry], extra: List[Int]", False),
+        ("value: Option[Entry], extra: Map[String, Int]", False),
     ],
 )
 def test_complete_option_input_for_unsupported_body(

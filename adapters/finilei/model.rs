@@ -66,6 +66,9 @@ impl Model {
         let mut params = vec![];
         let mut args = vec![];
         for (i, (_, t)) in fields.iter().enumerate() {
+            if matches!(t, Ty::List(_)) {
+                return Err("unconverted list in Python variant constructor".into());
+            }
             params.push(format!("param{i}: {}", self.ty(p, t)?));
             args.push(format!("param{i}"));
         }
@@ -111,7 +114,11 @@ impl Model {
     }
 
     pub fn wrapper(&mut self, ctor: &str, field: &str, ty: &str) -> String {
-        let name = format!("Fini{ctor}{}", ty.replace(" | ", "Or"));
+        let tag = ty
+            .replace(" | ", "Or")
+            .replace("tuple[", "List")
+            .replace(", ...]", "End");
+        let name = format!("Fini{ctor}{tag}");
         self.declarations.entry(name.clone()).or_insert_with(|| {
             let body = if field.is_empty() {
                 "pass".into()
@@ -178,6 +185,11 @@ impl Model {
         let mut params = vec![];
         let mut args = vec![];
         for (field, ty) in records::fields(p, id)? {
+            // The Python dataclass constructor stores its argument verbatim.
+            // Only VM-produced records guarantee tuple-valued list fields.
+            if matches!(ty, Ty::List(_)) {
+                return Err("unconverted list in Python struct constructor".into());
+            }
             if field == &record {
                 return Err("shadowed struct constructor".into());
             }
@@ -196,6 +208,9 @@ impl Model {
             Ty::Str => Ok("str".into()),
             Ty::Int => Ok("int".into()),
             Ty::Bool => Ok("bool".into()),
+            Ty::List(inner) if matches!(**inner, Ty::Int | Ty::Str | Ty::Bool | Ty::Named(..)) => {
+                Ok(format!("tuple[{}, ...]", self.ty(p, inner)?))
+            }
             Ty::Named(id, args) if args.is_empty() => match p.declarations[*id].kind {
                 DeclKindMeta::Struct { .. } => self.record(p, *id),
                 DeclKindMeta::Enum { .. } => self.enumeration(p, *id),

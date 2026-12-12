@@ -23,7 +23,8 @@ enum Value {
     Record(usize, String),
     OptionalRecord(usize, String),
     Chars(String),
-    Closure(usize),
+    Closure(usize, Vec<Value>),
+    Native(NativeId),
     List(Vec<Value>),
 }
 
@@ -31,7 +32,15 @@ impl Value {
     fn code(self) -> Check<String> {
         match self {
             Self::Code(c) | Self::Record(_, c) | Self::OptionalRecord(_, c) => Ok(c),
-            _ => Err("expected scalar expression".into()),
+            Self::Chars(s) => Ok(format!("tuple(char for char in {s})")),
+            Self::List(items) => {
+                let items = items
+                    .into_iter()
+                    .map(Self::code)
+                    .collect::<Check<Vec<_>>>()?;
+                Ok(format!("tuple([{}])", items.join(", ")))
+            }
+            _ => Err("expected value expression".into()),
         }
     }
 }
@@ -39,6 +48,7 @@ impl Value {
 #[derive(Clone)]
 struct Frame {
     locals: Vec<Option<Value>>,
+    captures: Vec<Value>,
     stack: Vec<Value>,
     options: std::collections::HashMap<String, String>,
     payloads: std::collections::HashMap<String, String>,
@@ -76,7 +86,12 @@ impl Translator<'_> {
         let expr = match (id, args.as_slice()) {
             (NativeId::TextLength, [Code(s)]) => format!("len({s})"),
             (NativeId::TextChars, [Code(s)]) => return Ok(Chars(s.clone())),
-            (NativeId::TextJoin, [Code(xs), Code(sep)]) => format!("({sep}).join({xs})"),
+            (NativeId::TextJoin, [xs, Code(sep)]) => {
+                format!("({sep}).join({})", xs.clone().code()?)
+            }
+            (NativeId::TextIsAsciiDigits, [Code(s)]) => {
+                format!("(len({s}) > 0 and all({item} in '0123456789' for {item} in {s}))")
+            }
             (NativeId::TextContains, [Code(s), Code(part)]) => format!("({part} in {s})"),
             (NativeId::TextReplace, [Code(s), Code(a), Code(b)])
                 if a.starts_with('\'') && a != "''" =>
@@ -92,34 +107,155 @@ impl Translator<'_> {
                 let space = whitespace();
                 let words =
                     format!("''.join(' ' if {item} in {space} else {item} for {item} in {s})");
-                format!("[word{depth} for word{depth} in ({words}).split(' ') if word{depth}]")
+                format!("tuple(word{depth} for word{depth} in ({words}).split(' ') if word{depth})")
             }
-            (NativeId::Map, [Chars(s), Closure(f)]) => {
+            (NativeId::Length, [xs]) => format!("len({})", xs.clone().code()?),
+            (NativeId::Append, [xs, x]) => {
+                format!(
+                    "(tuple({}) + tuple([{}]))",
+                    xs.clone().code()?,
+                    x.clone().code()?
+                )
+            }
+            (NativeId::Concat, [xs, ys]) => {
+                format!(
+                    "(tuple({}) + tuple({}))",
+                    xs.clone().code()?,
+                    ys.clone().code()?
+                )
+            }
+            (NativeId::Map | NativeId::Filter, [xs, callback]) => {
+                let source = match xs {
+                    Chars(s) => s.clone(),
+                    other => other.clone().code()?,
+                };
                 let restore = self.straight_line;
                 self.straight_line = false;
-                let mapped = self.call(*f, vec![Code(item.clone())], depth + 1)?.code()?;
+                let body = self
+                    .apply(callback, vec![Code(item.clone())], depth + 1)?
+                    .code()?;
                 self.straight_line = restore;
-                format!("[{mapped} for {item} in {s}]")
+                if id == NativeId::Map {
+                    format!("tuple({body} for {item} in {source})")
+                } else {
+                    format!("tuple({item} for {item} in {source} if {body})")
+                }
             }
-            (NativeId::Fold, [List(items), init, Closure(f)]) => {
+            (NativeId::Fold, [List(items), init, callback]) => {
                 let mut acc = init.clone();
                 for val in items {
-                    acc = self.call(*f, vec![acc, val.clone()], depth + 1)?;
+                    acc = self.apply(callback, vec![acc, val.clone()], depth + 1)?;
                 }
                 return Ok(acc);
+            }
+            (NativeId::Fold, [items, Code(initial), callback @ Closure(f, captures)]) => {
+                // A left fold from False with acc || p(x) is any(p).
+                // Require the precise short-circuit path to Return, and
+                // prove p does not inspect the accumulator.
+                let FuncBodyIr::Bytecode(chunk) = &self.program.functions[*f].body else {
+                    return Err("unsupported native Fold".into());
+                };
+                let [
+                    Op::LocalGet(0),
+                    Op::Dup,
+                    jump,
+                    Op::Pop,
+                    body @ ..,
+                    Op::Return,
+                ] = chunk.ops.as_slice()
+                else {
+                    return Err("unsupported native Fold".into());
+                };
+                let (quantifier, offset) = match (initial.as_str(), jump) {
+                    ("False", Op::JumpIfTrue(n)) => ("any", *n),
+                    ("True", Op::JumpIfFalse(n)) => ("all", *n),
+                    _ => return Err("unsupported native Fold".into()),
+                };
+                if usize::try_from(offset).ok() != Some(body.len() + 1)
+                    || body
+                        .iter()
+                        .any(|op| matches!(op, Op::LocalGet(0) | Op::LocalSet(0)))
+                {
+                    return Err("unsupported accumulator-dependent Fold".into());
+                }
+                // Membership avoids a quantifier over a potentially complex
+                // conditional list and evaluates the captured value once.
+                if quantifier == "any"
+                    && let [Op::LocalGet(1), Op::CaptureGet(i), Op::Eq] = body
+                    && self.program.functions[*f].meta.effect == Effect::Pure
+                    && let Some(needle) = captures.get(*i as usize)
+                {
+                    return Ok(Code(format!(
+                        "({} in {})",
+                        needle.clone().code()?,
+                        items.clone().code()?
+                    )));
+                }
+                return self.quantify(
+                    quantifier,
+                    items,
+                    callback,
+                    vec![Code(initial.clone())],
+                    depth,
+                );
             }
             _ => return Err(format!("unsupported native {id:?}")),
         };
         Ok(Code(expr))
     }
 
-    fn call(&mut self, id: usize, args: Vec<Value>, depth: usize) -> Check<Value> {
+    fn quantify(
+        &mut self,
+        quantifier: &str,
+        values: &Value,
+        predicate: &Value,
+        mut args: Vec<Value>,
+        depth: usize,
+    ) -> Check<Value> {
+        let item = format!("item{depth}");
+        let source = match values {
+            Value::Chars(s) => s.clone(),
+            other => other.clone().code()?,
+        };
+        args.push(Value::Code(item.clone()));
+        let restore = self.straight_line;
+        self.straight_line = false;
+        let test = self.apply(predicate, args, depth + 1)?.code()?;
+        self.straight_line = restore;
+        Ok(Value::Code(format!(
+            "{quantifier}({test} for {item} in {source})"
+        )))
+    }
+
+    fn apply(&mut self, callback: &Value, args: Vec<Value>, depth: usize) -> Check<Value> {
+        match callback {
+            Value::Closure(func, captures) => self.call(*func, args, captures.clone(), depth),
+            Value::Native(native) if depth <= 48 => self.native(*native, args, depth),
+            _ => Err("unknown callback".into()),
+        }
+    }
+
+    fn call(
+        &mut self,
+        id: usize,
+        args: Vec<Value>,
+        captures: Vec<Value>,
+        depth: usize,
+    ) -> Check<Value> {
         let func = &self.program.functions[id];
         if depth > 48
             || func.meta.effect != Effect::Pure
             || func.meta.parameters.len() != args.len()
         {
             return Err("unsupported depth, effect or arity".into());
+        }
+        // std.* is reserved and bundled into the pinned 0.6.0 compiler.
+        // Match its pure quantifiers only, never workspace functions by name.
+        if func.meta.module == "std.list"
+            && matches!(func.meta.name.as_str(), "any" | "all")
+            && let [items, callback] = args.as_slice()
+        {
+            return self.quantify(&func.meta.name, items, callback, vec![], depth);
         }
         match &func.body {
             FuncBodyIr::Native(n) => self.native(*n, args, depth),
@@ -136,6 +272,7 @@ impl Translator<'_> {
                     chunk,
                     Frame {
                         locals,
+                        captures,
                         stack: vec![],
                         options: Default::default(),
                         payloads: Default::default(),
@@ -248,7 +385,13 @@ impl Translator<'_> {
                     self.straight_line = restore;
                     return Ok(Code(format!("({a} if {cond} else {b})")));
                 }
-                Op::MakeClosure { func, captures: 0 } => Value::Closure(func),
+                Op::MakeClosure { func, captures } => Value::Closure(func, frame.args(captures)?),
+                Op::MakeNativeClosure(native) => Value::Native(native),
+                Op::CaptureGet(i) => frame
+                    .captures
+                    .get(i as usize)
+                    .ok_or("missing capture")?
+                    .clone(),
                 Op::MakeList(n) => {
                     let mut items = frame.args(n)?;
                     // Evaluate eager list arguments once before any branches.
@@ -289,13 +432,10 @@ impl Translator<'_> {
                 }
                 Op::CallValue(argc) => {
                     let args = frame.args(argc)?;
-                    let Value::Closure(func) = frame.pop()? else {
-                        return Err("unknown callback".into());
-                    };
-                    self.call(func, args, depth + 1)?
+                    self.apply(&frame.pop()?, args, depth + 1)?
                 }
                 Op::CallFunc { func, argc } => {
-                    let result = self.call(func, frame.args(argc)?, depth + 1)?;
+                    let result = self.call(func, frame.args(argc)?, vec![], depth + 1)?;
                     let ty = &self.program.functions[func].meta.return_type;
                     if let Code(s) | Value::OptionalRecord(_, s) = &result
                         && matches!(ty, Ty::Option(t) if !matches!(**t, Ty::Param(_)))
@@ -458,6 +598,8 @@ fn export(p: &Program, id: usize, model: &mut Model) -> Check<String> {
                 | "Ok"
                 | "FiniViolation"
                 | "len"
+                | "tuple"
+                | "any"
                 | "all"
                 | "dataclass"
                 | "Enum"
@@ -468,7 +610,14 @@ fn export(p: &Program, id: usize, model: &mut Model) -> Check<String> {
     let mut args = vec![];
     let mut params = vec![];
     for (i, (_, ty)) in f.parameters.iter().enumerate() {
-        args.push(Value::Code(format!("param{i}")));
+        // Finilei accepts both Python list and tuple, and returns a fresh
+        // immutable tuple even for an identity function.
+        let param = if matches!(ty, Ty::List(_)) {
+            format!("tuple(param{i})")
+        } else {
+            format!("param{i}")
+        };
+        args.push(Value::Code(param));
         params.push(format!("param{i}: {}", model.ty(p, ty)?));
     }
     let result = model.ty(p, &f.return_type)?;
@@ -479,7 +628,7 @@ fn export(p: &Program, id: usize, model: &mut Model) -> Check<String> {
         straight_line: true,
         model: model.clone(),
     };
-    let expr = translator.call(id, args, 0)?.code()?;
+    let expr = translator.call(id, args, vec![], 0)?.code()?;
     if expr.len() > 100_000 {
         return Err("expression budget".into());
     }

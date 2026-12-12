@@ -105,6 +105,20 @@ impl Lowerer {
         Ok(())
     }
 
+    pub(super) fn accepts_finilei_list(
+        &self,
+        env: &LocalEnv,
+        source: &py::Expr,
+        value: &Expr,
+        actual: &Type,
+    ) -> bool {
+        match actual {
+            Type::Tuple(_) => true,
+            Type::Seq(_) => self.sequence_class(env, source, value).is_some(),
+            _ => false,
+        }
+    }
+
     pub(super) fn check_sequence_arguments(
         &self,
         meta: &FnMeta,

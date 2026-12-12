@@ -1580,6 +1580,17 @@ impl Lowerer {
                 return Ok(expr);
             }
             let (expr, actual) = argument(this, Some(ty))?;
+            if this.python_mode
+                && def_module.starts_with("fini'")
+                && matches!(ty, Type::Seq(_))
+                && !this.accepts_finilei_list(env, arg, &expr, &actual)
+            {
+                return Err(this.err_at(
+                    call_module,
+                    line,
+                    "Finilei List requires a Python list or tuple",
+                ));
+            }
             this.coerce_expr_with_env(expr, &actual, ty, Some(arg), env, line)
         };
         let mut bound: Vec<Option<Expr>> = vec![None; params.len()];
