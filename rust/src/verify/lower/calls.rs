@@ -4342,9 +4342,25 @@ impl Lowerer {
             )));
         }
         let arg = &call.arguments.args[0];
+        let mut parser = None;
         let (arg_e, arg_ty) =
             if self.python_mode && env.bound_arguments == Some(call.arguments.range()) {
-                self.lower_bound_value(module, arg, env, None, None)?
+                let (expr, ty) = self.lower_bound_expression(module, arg, env, None)?;
+                match ty {
+                    // The string enum conversion itself returns Result. Pass
+                    // through a compatible error without running the conversion.
+                    Type::Result(ok, err)
+                        if *ok == Type::Str
+                            && self.enum_meta[enum_name].boolean.is_none()
+                            && *err == self.register_error_type("ValueError") =>
+                    {
+                        let name = format!("text'{}", arg.range().start().to_usize());
+                        parser = Some((expr, name.clone()));
+                        (Expr::Var(name), *ok)
+                    }
+                    Type::Result(ok, _) => (self.checked_result_value(module, arg, expr), *ok),
+                    _ => (expr, ty),
+                }
             } else {
                 self.lower_expr(module, arg, env, None)?
             };
@@ -4388,6 +4404,21 @@ impl Lowerer {
                     ),
                 ),
             ],
+        };
+        let parsed = if let Some((source, name)) = parser {
+            let error = format!("error'{}", arg.range().start().to_usize());
+            Expr::Match {
+                scrutinee: Box::new(source),
+                arms: vec![
+                    (
+                        MatchPattern::CtorBind("Err".into(), error.clone()),
+                        Expr::Err(Box::new(Expr::Var(error))),
+                    ),
+                    (MatchPattern::CtorBind("Ok".into(), name), parsed),
+                ],
+            }
+        } else {
+            parsed
         };
         Ok((
             parsed,

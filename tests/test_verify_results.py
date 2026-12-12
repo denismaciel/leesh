@@ -212,3 +212,29 @@ def test_conditional_enum_parser(project: Project, cutoff: int, valid: bool) -> 
         assert status == 0 and "PASS" in output, output
     else:
         assert status == 1 and "assertion might not hold" in output, output
+
+
+def test_text_error_propagates_through_enum(project: Project) -> None:
+    status, output = verify(
+        project,
+        """\
+        from enum import StrEnum
+
+        class Reason(StrEnum):
+            MISSING = "missing"
+            DENIED = "denied"
+
+        def parse(n: int) -> str:
+            if n <= 0:
+                raise ValueError("nonpositive")
+            return "missing" if 10 // n > 0 else "denied"
+
+        def outer(n: int) -> Reason:
+            return Reason(parse(n))
+        """,
+    )
+    assert status == 0 and "1 passed" in output, output
+    generated = next(project.root.rglob("outer.dfy.gen")).read_text()
+    assert "match parse(n)" in generated
+    assert "case Err(" in generated and "=> Err(error'" in generated
+    assert generated.count("parse(n)") == 1
