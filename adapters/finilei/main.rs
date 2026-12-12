@@ -27,6 +27,10 @@ enum LookupResult {
 #[derive(Clone)]
 enum Value {
     Code(String),
+    Outcome(Ty, String, Option<finilei_ir::MatchTag>),
+    // A branch-local Result cannot be hoisted above its guards. Keep
+    // both alternatives until a consumer matches the tag in each arm.
+    ResultChoice(String, Box<Value>, Box<Value>),
     Record(usize, String),
     OptionalRecord(usize, String),
     Chars(String),
@@ -44,11 +48,43 @@ enum Value {
 }
 
 impl Value {
+    fn branch(cond: String, yes: Self, no: Self) -> Check<Self> {
+        let outcome = |v: &Self| matches!(v, Self::Outcome(..) | Self::ResultChoice(..));
+        if outcome(&yes) && outcome(&no) {
+            return Ok(Self::ResultChoice(cond, Box::new(yes), Box::new(no)));
+        }
+        Ok(Self::Code(format!(
+            "({} if {cond} else {})",
+            yes.code()?,
+            no.code()?
+        )))
+    }
+
+    fn expression_len(&self) -> usize {
+        match self {
+            Self::ResultChoice(cond, yes, no) => {
+                cond.len() + yes.expression_len() + no.expression_len() + 12
+            }
+            Self::Code(s)
+            | Self::Outcome(_, s, _)
+            | Self::IntList(s)
+            | Self::Record(_, s)
+            | Self::OptionalRecord(_, s)
+            | Self::Chars(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     fn code(self) -> Check<String> {
         match self {
-            Self::Code(c) | Self::IntList(c) | Self::Record(_, c) | Self::OptionalRecord(_, c) => {
-                Ok(c)
+            Self::ResultChoice(cond, yes, no) => {
+                Ok(format!("({} if {cond} else {})", yes.code()?, no.code()?))
             }
+            Self::Outcome(_, c, _)
+            | Self::Code(c)
+            | Self::IntList(c)
+            | Self::Record(_, c)
+            | Self::OptionalRecord(_, c) => Ok(c),
             Self::Chars(s) => Ok(format!("tuple(char for char in {s})")),
             Self::List(items) => {
                 let items = items
@@ -426,6 +462,22 @@ impl Translator<'_> {
             self.fuel = self.fuel.checked_sub(1).ok_or("instruction budget")?;
             let op = chunk.ops.get(pc).ok_or("invalid instruction")?;
             pc += 1;
+            // Replay the consumer in each branch. LocalSet must see the
+            // chosen leaf too, as later arms can reload the same local.
+            if matches!(op, Op::LocalSet(_) | Op::JumpIfNoMatch { .. })
+                && matches!(frame.stack.last(), Some(Value::ResultChoice(..)))
+                && let Value::ResultChoice(cond, yes, no) = frame.pop()?
+            {
+                let restore = self.straight_line;
+                self.straight_line = false;
+                let mut positive = frame.clone();
+                positive.stack.push(*yes);
+                frame.stack.push(*no);
+                let a = self.run(chunk, positive, pc - 1, depth + 1)?;
+                let b = self.run(chunk, frame, pc - 1, depth + 1)?;
+                self.straight_line = restore;
+                return Value::branch(cond, a, b);
+            }
             let value = match *op {
                 Op::LocalGet(i) => frame.locals[i as usize]
                     .clone()
@@ -434,6 +486,7 @@ impl Translator<'_> {
                     let mut value = frame.pop()?;
                     if self.straight_line
                         && let Code(s)
+                        | Value::Outcome(_, s, _)
                         | Value::IntList(s)
                         | Value::Record(_, s)
                         | Value::OptionalRecord(_, s) = &mut value
@@ -528,10 +581,10 @@ impl Translator<'_> {
                     };
                     let restore = self.straight_line;
                     self.straight_line = false;
-                    let a = self.run(chunk, frame.clone(), yes, depth + 1)?.code()?;
-                    let b = self.run(chunk, frame, no, depth + 1)?.code()?;
+                    let a = self.run(chunk, frame.clone(), yes, depth + 1)?;
+                    let b = self.run(chunk, frame, no, depth + 1)?;
                     self.straight_line = restore;
-                    return Ok(Code(format!("({a} if {cond} else {b})")));
+                    return Value::branch(cond, a, b);
                 }
                 Op::MakeClosure { func, captures } => Value::Closure(func, frame.args(captures)?),
                 Op::MakeNativeClosure(native) => Value::Native(native),
@@ -669,7 +722,23 @@ impl Translator<'_> {
                     frame.pop()?;
                     Code(original)
                 }
-                Op::MakeOk | Op::MakeErr | Op::MakeSome => self.model.wrap(
+                Op::MakeOk | Op::MakeErr => {
+                    let result = &self.program.functions[frame.function].meta.return_type;
+                    let code = self
+                        .model
+                        .wrap(self.program, result, op, frame.pop()?)?
+                        .code()?;
+                    Value::Outcome(
+                        result.clone(),
+                        code,
+                        Some(if matches!(op, Op::MakeOk) {
+                            finilei_ir::MatchTag::Ok
+                        } else {
+                            finilei_ir::MatchTag::Err
+                        }),
+                    )
+                }
+                Op::MakeSome => self.model.wrap(
                     self.program,
                     &self.program.functions[frame.function].meta.return_type,
                     op,
@@ -690,18 +759,35 @@ impl Translator<'_> {
                 Op::UnpackWrapper => {
                     let wrapped = frame.stack.last().ok_or("missing wrapper")?;
                     let value = wrapped.clone().code()?;
-                    if !matches!(frame.matched.get(&value), Some(finilei_ir::MatchTag::Some)) {
-                        return Err("unconfirmed wrapper payload".into());
-                    }
-                    let payload = format!("({value}).value");
-                    frame.payloads.insert(payload.clone(), value);
-                    if let Value::OptionalRecord(id, _) = wrapped {
-                        Value::Record(*id, payload)
+                    if let Value::Outcome(Ty::Result(ok, err), _, _) = wrapped {
+                        let (field, ty) = match frame.matched.get(&value) {
+                            Some(finilei_ir::MatchTag::Ok) => ("value", ok),
+                            Some(finilei_ir::MatchTag::Err) => ("error", err),
+                            _ => return Err("unconfirmed result payload".into()),
+                        };
+                        records::typed(self.program, ty, Code(format!("({value}).{field}")))?
                     } else {
-                        Code(payload)
+                        if !matches!(frame.matched.get(&value), Some(finilei_ir::MatchTag::Some)) {
+                            return Err("unconfirmed wrapper payload".into());
+                        }
+                        let payload = format!("({value}).value");
+                        frame.payloads.insert(payload.clone(), value);
+                        if let Value::OptionalRecord(id, _) = wrapped {
+                            Value::Record(*id, payload)
+                        } else {
+                            Code(payload)
+                        }
                     }
                 }
                 Op::JumpIfNoMatch { tag, offset } if offset >= 0 => {
+                    if let Some(Value::Outcome(_, code, Some(actual))) = frame.stack.last() {
+                        if *actual == tag {
+                            frame.matched.insert(code.clone(), tag);
+                        } else {
+                            pc += offset as usize;
+                        }
+                        continue;
+                    }
                     if let Some(Value::Lookup { known: value, .. }) = frame.stack.last() {
                         let present = match value {
                             LookupResult::Dynamic => {
@@ -740,25 +826,39 @@ impl Translator<'_> {
                         .code()?;
                     frame.matched.insert(subject.clone(), tag);
                     let excluded = frame.excluded.entry(subject.clone()).or_default();
-                    let Some(cond) = self.model.test(self.program, tag, &subject, excluded)? else {
+                    let condition = match (tag, frame.stack.last()) {
+                        (
+                            finilei_ir::MatchTag::Ok | finilei_ir::MatchTag::Err,
+                            Some(Value::Outcome(Ty::Result(ok, err), _, _)),
+                        ) => {
+                            let (other, ctor, field, ty) = if tag == finilei_ir::MatchTag::Ok {
+                                (finilei_ir::MatchTag::Err, "Ok", "value", ok)
+                            } else {
+                                (finilei_ir::MatchTag::Ok, "Err", "error", err)
+                            };
+                            let payload = self.model.ty(self.program, ty)?;
+                            let name = self.model.wrapper(ctor, field, &payload);
+                            (!excluded.contains(&other))
+                                .then(|| format!("isinstance({subject}, {name})"))
+                        }
+                        _ => self.model.test(self.program, tag, &subject, excluded)?,
+                    };
+                    let Some(cond) = condition else {
                         continue;
                     };
                     let restore = self.straight_line;
                     self.straight_line = false;
-                    let a = self.run(chunk, frame.clone(), pc, depth + 1)?.code()?;
+                    let a = self.run(chunk, frame.clone(), pc, depth + 1)?;
                     frame.matched.remove(&subject);
                     frame.excluded.entry(subject).or_default().push(tag);
-                    let b = self
-                        .run(chunk, frame, pc + offset as usize, depth + 1)?
-                        .code()?;
+                    let b = self.run(chunk, frame, pc + offset as usize, depth + 1)?;
                     self.straight_line = restore;
-                    return Ok(Code(format!("({a} if {cond} else {b})")));
+                    return Value::branch(cond, a, b);
                 }
                 Op::Return if frame.stack.len() == 1 => return frame.pop(),
                 _ => return Err(format!("unsupported instruction {op:?}")),
             };
-            if matches!(&value,Code(s)|Value::IntList(s)|Value::Record(_, s)|Value::OptionalRecord(_, s)|Value::Chars(s) if s.len()>100_000)
-            {
+            if value.expression_len() > 100_000 {
                 return Err("expression budget".into());
             }
             frame.stack.push(value);

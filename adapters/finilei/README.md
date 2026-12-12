@@ -121,7 +121,10 @@ and `Nothing` for `split_once`. Substring indices clamp to the text bounds.
 The translator also supports positional scalar parameters, pure calls,
 forward branches, integer arithmetic, text operations, enum constructors
 and matches with positional payloads, and multiple typed Option and Result
-signatures in one module. Python callers can construct Some and Nothing for
+signatures in one module. Finilei matches can unpack typed `Ok` and `Err`
+payloads, including records. Branches returning different tags stay separate
+until the consumer can inspect the tag within the original branch guards.
+Python callers can construct Some and Nothing for
 modeled payloads and narrow wrappers with isinstance. The adapter checks both
 directions of enum conversion. Python-to-Finilei conversion requires a public
 zero-field constructor for each source member, all in the same enum.

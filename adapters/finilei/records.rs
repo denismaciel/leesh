@@ -23,6 +23,18 @@ pub fn identifier(name: &str) -> bool {
 // Only attach a declaration from a compiler-checked signature, field or
 // constructor. A raw expression with no provenance cannot select a field.
 pub fn typed(p: &Program, ty: &Ty, value: Value) -> Check<Value> {
+    // Retain checked payload types for Result matches. The runtime tags
+    // are shared across payloads, but the generated dataclasses are not.
+    if matches!(ty, Ty::Result(..)) {
+        return match value {
+            Value::Code(code) => Ok(Value::Outcome(ty.clone(), code, None)),
+            Value::ResultChoice(cond, a, b) => {
+                Value::branch(cond, typed(p, ty, *a)?, typed(p, ty, *b)?)
+            }
+            Value::Outcome(ref original, _, _) if original == ty => Ok(value),
+            _ => Err("incompatible Result argument".into()),
+        };
+    }
     if matches!(ty, Ty::List(inner) if **inner == Ty::Int)
         && let Value::Code(xs) = value
     {
