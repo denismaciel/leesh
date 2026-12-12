@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.31.0
 
 - [Infer Python transition paths](docs/inference.md), explore finite actions, prove inductive invariants, and check stale writes.
 - Carry record refinements through nested Python signatures and successful returns.
+- Add [`leesh complexity`](docs/complexity.md) for per-function branch metrics and a
+  `--baseline`/`--max-complexity` ratchet.
+- Add `leesh complexity FILE --prove` to classify `if` guards in small top-level
+  functions over `int`/`bool` inputs, including keyword-only parameters and
+  string-label results, as removable, significant or unknown.
 
 - Add the experimental [verified profile](docs/verified-profile.md) and standalone Python runtime.
 - Check executable contracts and optional enum matches with Dafny and discover decorated transitions for TLC.
