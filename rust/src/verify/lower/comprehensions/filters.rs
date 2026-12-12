@@ -180,7 +180,7 @@ impl Lowerer {
                         ));
                     }
                     let var = format!("walrus'{}", target.range.start().to_usize());
-                    let sequence = self.sequence_class(env, &n.value, &value);
+                    let sequence = self.sequence_class(module, env, &n.value, &value);
                     env.insert(name.into(), var.clone(), ty);
                     if let Some(kind) = sequence {
                         env.sequences.insert(name.into(), kind);

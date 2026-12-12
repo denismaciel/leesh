@@ -724,7 +724,7 @@ impl Lowerer {
                                 let sequence = if self.python_mode
                                     && matches!(val_ty, Type::Seq(_) | Type::Tuple(_))
                                 {
-                                    self.sequence_class(env, &assign.value, &val_expr)
+                                    self.sequence_class(module, env, &assign.value, &val_expr)
                                 } else {
                                     None
                                 };
@@ -1030,7 +1030,7 @@ impl Lowerer {
                             if target_py != "_" {
                                 let sequence =
                                     if self.python_mode && matches!(decl_ty, Type::Seq(_)) {
-                                        self.sequence_class(env, val_ast, &val_expr)
+                                        self.sequence_class(module, env, val_ast, &val_expr)
                                     } else {
                                         None
                                     };

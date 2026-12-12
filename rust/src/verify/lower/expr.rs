@@ -1947,6 +1947,7 @@ impl Lowerer {
                     && (matches!(left, Type::Seq(_)) || matches!(right, Type::Seq(_)))
                 {
                     self.check_sequence_equality(
+                        module,
                         env,
                         (lhs_ast, &lhs_expr, left),
                         (rhs_ast, &rhs_expr, right),

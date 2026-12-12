@@ -119,3 +119,22 @@ def test_generic_raising_helper_keeps_failure(project: Project) -> None:
     )
     assert "PASS logic::check " in output, output
     assert "FAIL logic::wrong " in output, output
+
+
+def test_literal_arguments_keep_tuple_semantics(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import get_args
+        from choices import Shade
+
+        def check() -> None:
+            values = get_args(Shade)
+            assert values == ("red", "blue")
+
+        def mismatch() -> list[str]:
+            return get_args(Shade)
+    """,
+    )
+    assert "PASS logic::check " in output, output
+    assert "BLOCKED logic.py::mismatch" in output, output

@@ -171,7 +171,7 @@ impl Lowerer {
                 }
             }
         }
-        self.check_sequence_arguments(&meta, env, call, &args, line)?;
+        self.check_sequence_arguments(caller, &meta, env, call, &args, line)?;
         if meta
             .params
             .iter()

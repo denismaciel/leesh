@@ -42,6 +42,7 @@ impl LocalEnv {
 impl Lowerer {
     pub(super) fn sequence_class(
         &self,
+        module: &str,
         env: &LocalEnv,
         source: &py::Expr,
         value: &Expr,
@@ -78,9 +79,18 @@ impl Lowerer {
                 })
             }
             py::Expr::Subscript(s) if matches!(s.slice.as_ref(), py::Expr::Slice(_)) => {
-                self.sequence_class(env, &s.value, value)
+                self.sequence_class(module, env, &s.value, value)
             }
             py::Expr::Call(c) => {
+                if self.python_mode
+                    && matches!(value, Expr::SeqLit(_))
+                    && self
+                        .loader
+                        .get(module)
+                        .imported_call(&c.func, env, "typing", "get_args")
+                {
+                    return Some(Tuple);
+                }
                 if let py::Expr::Name(n) = c.func.as_ref()
                     && !env.vars.contains_key(n.id.as_str())
                 {
@@ -122,7 +132,7 @@ impl Lowerer {
         }
         if self.python_mode
             && matches!(next.vars.get(name), Some((_, Type::Seq(_))))
-            && let Some(kind) = self.sequence_class(env, source, value)
+            && let Some(kind) = self.sequence_class(module, env, source, value)
         {
             next.sequences.insert(name.to_owned(), kind);
         }
@@ -130,6 +140,7 @@ impl Lowerer {
 
     pub(super) fn check_sequence_return(
         &self,
+        module: &str,
         env: &LocalEnv,
         source: &py::Expr,
         value: &Expr,
@@ -137,7 +148,7 @@ impl Lowerer {
     ) -> Result<(), VerifyError> {
         if self.python_mode
             && let Some(expected) = env.returned_sequence
-            && let Some(actual) = self.sequence_class(env, source, value)
+            && let Some(actual) = self.sequence_class(module, env, source, value)
             && actual != expected
         {
             return Err(VerifyError::new(format!(
@@ -149,6 +160,7 @@ impl Lowerer {
 
     pub(super) fn accepts_finilei_list(
         &self,
+        module: &str,
         env: &LocalEnv,
         source: &py::Expr,
         value: &Expr,
@@ -156,13 +168,14 @@ impl Lowerer {
     ) -> bool {
         match actual {
             Type::Tuple(_) => true,
-            Type::Seq(_) => self.sequence_class(env, source, value).is_some(),
+            Type::Seq(_) => self.sequence_class(module, env, source, value).is_some(),
             _ => false,
         }
     }
 
     pub(super) fn check_sequence_arguments(
         &self,
+        module: &str,
         meta: &FnMeta,
         env: &LocalEnv,
         call: &py::ExprCall,
@@ -196,7 +209,7 @@ impl Lowerer {
                     .map(|kw| &kw.value)
             });
             if let Some(ast) = source
-                && let Some(actual) = self.sequence_class(env, ast, ir)
+                && let Some(actual) = self.sequence_class(module, env, ast, ir)
                 && actual != expected
             {
                 return Err(VerifyError::new(format!(
@@ -209,6 +222,7 @@ impl Lowerer {
 
     pub(super) fn check_sequence_equality(
         &self,
+        module: &str,
         env: &LocalEnv,
         left: (&py::Expr, &Expr, &Type),
         right: (&py::Expr, &Expr, &Type),
@@ -216,7 +230,7 @@ impl Lowerer {
     ) -> Result<(), VerifyError> {
         let kind = |(ast, value, ty): (&py::Expr, &Expr, &Type)| match ty {
             Type::Tuple(_) => Some(SequenceClass::Tuple),
-            _ => self.sequence_class(env, ast, value),
+            _ => self.sequence_class(module, env, ast, value),
         };
         match (kind(left), kind(right)) {
             (Some(a), Some(b)) if a == b => Ok(()),

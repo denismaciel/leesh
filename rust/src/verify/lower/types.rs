@@ -1717,7 +1717,7 @@ impl Lowerer {
             if this.python_mode
                 && def_module.starts_with("fini'")
                 && matches!(ty, Type::Seq(_))
-                && !this.accepts_finilei_list(env, arg, &expr, &actual)
+                && !this.accepts_finilei_list(call_module, env, arg, &expr, &actual)
             {
                 return Err(this.err_at(
                     call_module,
