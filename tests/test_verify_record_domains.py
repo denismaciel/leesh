@@ -130,3 +130,16 @@ def test_union_of_field_and_property(project: Project, valid: bool) -> None:
         """,
     )
     assert ("PASS logic::check" if valid else "FAIL logic::check") in output, output
+
+
+def test_builtin_record_has_no_source_annotations(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from email.headerregistry import Address
+
+        def first_domain(addresses: tuple[Address, ...]) -> str:
+            return addresses[0].domain if addresses else ""
+        """,
+    )
+    assert "PASS logic::first_domain " in output, output

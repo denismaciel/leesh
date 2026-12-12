@@ -885,6 +885,10 @@ impl Lowerer {
         };
         // Recursive records stop at the back edge. No assumptions about
         // deeper elements are needed to type the outer record.
+        // Built-in records such as email.headerregistry.Address have no Python class body.
+        if meta.module.is_empty() {
+            return Ok(Vec::new());
+        }
         if !meta.type_args.is_empty() || !visiting.insert(name.clone()) {
             return Ok(Vec::new());
         }
