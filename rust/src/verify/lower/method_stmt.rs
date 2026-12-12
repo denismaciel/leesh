@@ -293,6 +293,8 @@ impl Lowerer {
                 return Ok(out);
             }
 
+            let lifted = self.lift_nested_calls(module, stmt, env, &mut out)?;
+            let stmt = lifted.as_ref().unwrap_or(stmt);
             match stmt {
                 py::Stmt::Assert(a) => {
                     let (condition, next) = self.lower_python_assert(module, &a.test, env)?;
