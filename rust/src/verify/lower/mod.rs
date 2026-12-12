@@ -750,9 +750,13 @@ impl Lowerer {
             )
         };
 
-        // Auto-discover optional sibling `<stem>.verify.dfy` sidecar next to `<stem>.py`.
+        // Handwritten declarations belong only to contract mode. A Python
+        // proof must stand on its own even if a sibling sidecar is present.
+        // Keep inline contracts intact: any missing dependency blocks Dafny.
         let mut sidecar_path: Option<PathBuf> = None;
-        if let Some(stem) = target_file_path.file_stem() {
+        if !self.python_mode
+            && let Some(stem) = target_file_path.file_stem()
+        {
             let candidate =
                 target_file_path.with_file_name(format!("{}.verify.dfy", stem.to_string_lossy()));
             if candidate.is_file() {

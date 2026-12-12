@@ -80,7 +80,7 @@ pub(super) fn checked(
 }
 
 pub(super) fn write(path: &Path, mode: Selection, targets: Vec<Value>) -> Result<(), String> {
-    let data = json!({"schema":1,"mode":if mode==Selection::Automatic {"auto"} else {"python-tests"},
+    let data = json!({"schema":1,"sidecars":"excluded","mode":if mode==Selection::Automatic {"auto"} else {"python-tests"},
         "assumptions":["Static annotations describe runtime inputs and imports resolve as written",
         "Pure values with no hidden mutation, monkey patching, I/O or concurrency",
         "Mathematical integers and reals, finite sequences and maps, modeled time and UUID values",

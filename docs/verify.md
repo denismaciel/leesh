@@ -60,7 +60,10 @@ imports the test or executes a suggested call.
   records, enums and literal pytest parametrization. Fixtures are unsupported.
 - Give a directory or omit paths for discovery. Repeat `--function` for several
   names in one file. Each selected function gets its own proof and cache file
-  under `__python__/`. These modes reject trusted axioms and companion overrides.
+  under `__python__/`. Python proofs exclude sibling `.verify.dfy` files and reject
+  trusted axioms, raw proof declarations and companion overrides. Inline
+  contracts and proof-escape lint still apply. A contract depending on a sidecar definition blocks
+  the Python proof. Use contract mode to verify it with its sidecar.
   Use the contract workflow for `--changed`.
 
 A **PASS** covers only the modeled Python subset and the obligations Dafny

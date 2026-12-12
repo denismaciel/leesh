@@ -371,3 +371,52 @@ def test_strict_zip_comprehension(project: Project, dafny: str) -> None:
     assert "PASS strict::safe" in result.stdout
     assert "FAIL strict::unsafe" in result.stderr
     assert "assertion might not hold" in result.stderr
+
+
+def test_python_proof_excludes_sidecar_but_keeps_inline_contracts(
+    project: Project, dafny: str
+) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        def independent(x: int) -> int:
+            assert x + 1 > x
+            return x
+
+        #@ ensures DeclaredOnlyInSidecar(result)
+        def dependent(x: int) -> int:
+            return x
+
+        #@ ensures result == 0
+        def wrong(x: int) -> int:
+            return x
+        """,
+            "logic.verify.dfy": """\
+        ghost predicate DeclaredOnlyInSidecar(x: int) { true }
+        """,
+        }
+    )
+    report = project.root / "audit.json"
+    result = project.run(
+        "verify", "check", "--auto", "--dafny", dafny, "--report", str(report), "logic.py"
+    )
+    assert result.returncode == 1
+    audit = json.loads(report.read_text())
+    assert audit["sidecars"] == "excluded"
+    targets = {row["target"]: row for row in audit["targets"]}
+    assert targets["logic.py::independent"]["status"] == "passed"
+    assert targets["logic.py::dependent"]["status"] == "blocked"
+    assert "DeclaredOnlyInSidecar" in targets["logic.py::dependent"]["diagnostic"]
+    assert targets["logic.py::wrong"]["status"] == "failed"
+
+
+def test_excluded_sidecar_still_gets_escape_lint(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": "def identity(n: int) -> int: return n",
+            "logic.verify.dfy": "lemma {:axiom} Unsound() ensures false",
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1
+    assert "VER002" in result.stdout + result.stderr
