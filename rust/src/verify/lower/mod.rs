@@ -158,6 +158,7 @@ struct LocalEnv {
     bound_arguments: Option<ruff_text_size::TextRange>,
     vars: HashMap<String, (String, Type)>, // py_name -> (dafny_name, type)
     narrowed_some: HashSet<String>,        // dotted py paths proven `is not None` / truthy
+    narrowed_groups: HashMap<String, (Expr, Type)>,
     narrowed_variant: HashMap<String, VariantNarrowing>, // dotted py paths narrowed to union variant
     excluded_variants: HashMap<String, HashSet<Type>>, // dotted py paths proven NOT these union variants
     declared_in_method: HashSet<String>, // py_names already declared with `var` in method scope
@@ -186,6 +187,8 @@ impl LocalEnv {
         let prefix = format!("{py_name}.");
         self.narrowed_some
             .retain(|p| p != py_name && !p.starts_with(&prefix));
+        self.narrowed_groups
+            .retain(|p, _| p != py_name && !p.starts_with(&prefix));
         self.narrowed_variant
             .retain(|p, _| p != py_name && !p.starts_with(&prefix));
         self.excluded_variants

@@ -110,3 +110,79 @@ def test_reject_ambiguous_runtime_checks(project: Project) -> None:
     )
     assert "BLOCKED logic.py::shadowed" in output, output
     assert "BLOCKED logic.py::mutable" in output, output
+
+
+def test_group_narrows_only_inside_checked_branch(project: Project) -> None:
+    output = check(
+        project,
+        """
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class A:
+            n: int
+
+        @dataclass(frozen=True)
+        class B:
+            k: int
+
+        type Choice = A | B
+
+        def parse(raw: object) -> Choice:
+            if isinstance(raw, (B, A)):
+                return raw
+            return A(0)
+
+        def keep_value(n: int) -> None:
+            assert parse(A(n)) == A(n)
+            assert parse(B(n)) == B(n)
+            assert parse("unrecognized") == A(0)
+
+        def wrong(n: int) -> None:
+            assert parse(B(n)) == A(0)
+
+        def outside(raw: object) -> Choice:
+            if isinstance(raw, (A, B)):
+                return A(0)
+            return raw
+
+        def nested(raw: object) -> None:
+            if isinstance(raw, (A, B)):
+                if isinstance(raw, A):
+                    assert raw.n == raw.n
+                if isinstance(raw, B):
+                    assert raw.k == raw.k
+        """,
+    )
+    assert "PASS logic::keep_value " in output, output
+    assert "FAIL logic::wrong " in output, output
+    assert "BLOCKED logic.py::outside " in output, output
+    assert "PASS logic::nested " in output, output
+
+
+def test_dynamic_group_in_mapping(project: Project) -> None:
+    output = check(
+        project,
+        """
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Record:
+            value: int
+
+        def read(data: dict[str, object]) -> str | Record:
+            v = data.get("key")
+            if isinstance(v, (Record, str)):
+                return v
+            return "absent"
+
+        def missing() -> None:
+            data: dict[str, object] = {}
+            assert read(data) == "absent"
+
+        def wrong(data: dict[str, object]) -> None:
+            assert read(data) == "absent"
+        """,
+    )
+    assert "PASS logic::missing " in output, output
+    assert "FAIL logic::wrong " in output, output

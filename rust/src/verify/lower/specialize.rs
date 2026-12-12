@@ -176,6 +176,16 @@ impl Lowerer {
 pub(super) fn known_bool(test: &Expr) -> Option<bool> {
     match test {
         Expr::BoolLit(b) => Some(*b),
+        Expr::BinOp {
+            op: BinOp::Or,
+            left,
+            right,
+        } => Some(known_bool(left)? | known_bool(right)?),
+        Expr::BinOp {
+            op: BinOp::And,
+            left,
+            right,
+        } => Some(known_bool(left)? & known_bool(right)?),
         Expr::UnaryOp {
             op: UnaryOp::Not,
             expr,

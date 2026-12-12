@@ -354,6 +354,13 @@ impl Lowerer {
             .line_index
             .line_of(expr.range().start().to_usize());
 
+        if !env.narrowed_groups.is_empty()
+            && let Some(path) = expr_path(expr)
+            && !env.narrowed_variant.contains_key(&path)
+            && let Some(narrowed) = env.narrowed_groups.get(&path)
+        {
+            return Ok(narrowed.clone());
+        }
         match expr {
             py::Expr::BooleanLiteral(b) => Ok((Expr::BoolLit(b.value), Type::Bool)),
             py::Expr::StringLiteral(s) => {
@@ -2147,7 +2154,32 @@ impl Lowerer {
                         }
                     });
                 }
+                let text_union = |name: &str| {
+                    self.python_mode
+                        && self.union_indices.get(name).is_some_and(|&i| {
+                            self.unions[i]
+                                .member_types
+                                .iter()
+                                .all(|m| matches!(m, Type::Dataclass(_) | Type::Str | Type::Bool))
+                        })
+                };
                 let (l, r) = match (&lhs_ty, &rhs_ty) {
+                    (Type::Union(name), Type::Str)
+                        if text_union(name) && matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq) =>
+                    {
+                        (
+                            lhs_expr,
+                            self.coerce_expr(rhs_expr, &rhs_ty, &lhs_ty, line)?,
+                        )
+                    }
+                    (Type::Str, Type::Union(name))
+                        if text_union(name) && matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq) =>
+                    {
+                        (
+                            self.coerce_expr(lhs_expr, &lhs_ty, &rhs_ty, line)?,
+                            rhs_expr,
+                        )
+                    }
                     (Type::Union(_), Type::Dataclass(_))
                         if matches!(op, py::CmpOp::Eq | py::CmpOp::NotEq) =>
                     {

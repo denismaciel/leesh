@@ -1464,9 +1464,10 @@ impl Lowerer {
         line: usize,
         env: &LocalEnv,
         params: &[Type],
+        constructed: &Type,
         result: &Type,
     ) -> Result<Expr, VerifyError> {
-        let Type::Dataclass(name) = result else {
+        let Type::Dataclass(name) = constructed else {
             return Err(self.err_at(module, line, "expected a dataclass callback"));
         };
         let meta = &self.dataclass_meta[name];
@@ -1504,7 +1505,8 @@ impl Lowerer {
                 .iter()
                 .any(|kw| kw.arg.as_deref() == Some("frozen"))
             || !dec.arguments.keywords.iter().all(|kw| {
-                matches!(kw.arg.as_deref(), Some("frozen" | "slots"))
+                (matches!(kw.arg.as_deref(), Some("frozen" | "slots"))
+                    || (params.is_empty() && kw.arg.as_deref() == Some("kw_only")))
                     && matches!(kw.value, py::Expr::BooleanLiteral(ref b) if b.value)
             })
             || !meta.fields.iter().map(|field| &field.ty).eq(params)
@@ -1513,6 +1515,33 @@ impl Lowerer {
                 .iter()
                 .any(|field| !field.init || field.default_expr.is_some())
             || class.body.iter().any(|stmt| match stmt {
+                py::Stmt::AnnAssign(field)
+                    if params.is_empty()
+                        && field
+                            .target
+                            .as_name_expr()
+                            .is_some_and(|n| meta.class_vars.contains_key(n.id.as_str())) =>
+                {
+                    false
+                }
+                py::Stmt::Assign(a)
+                    if params.is_empty()
+                        && a.value
+                            .as_name_expr()
+                            .is_some_and(|n| pm.functions.contains_key(n.id.as_str()))
+                        && a.targets.iter().all(|t| {
+                            t.as_name_expr()
+                                .is_some_and(|n| !n.id.as_str().starts_with("__"))
+                        }) =>
+                {
+                    false
+                }
+                py::Stmt::Pass(_) => false,
+                py::Stmt::FunctionDef(f)
+                    if params.is_empty() && !f.name.as_str().starts_with("__") =>
+                {
+                    false
+                }
                 py::Stmt::AnnAssign(field) => {
                     field.value.is_some()
                         || !field
@@ -1543,6 +1572,7 @@ impl Lowerer {
             args: formals.iter().map(|p| Expr::Var(p.name.clone())).collect(),
         };
         let body = self.checked_construction(module, line, &LocalEnv::default(), meta, value)?;
+        let body = self.coerce_expr(body, constructed, result, line)?;
         let helper = self.alloc_helper_name("constructor");
         if env.has_dafny_name(&helper) {
             return Err(self.err_at(module, line, "shadowed constructor helper"));
@@ -1625,11 +1655,15 @@ impl Lowerer {
             }) = &symbol
         {
             let actual = self.register_class_with_args(source, *stmt_idx, Some(vec![]))?;
-            if !infer && actual != **result {
+            if infer {
+                **result = actual.clone();
+            } else if actual != **result
+                && !matches!(result.as_ref(), Type::Union(u)
+                if self.union_indices.get(u).is_some_and(|&i| self.unions[i].member_types.contains(&actual)))
+            {
                 return Err(self.err_at(module, line, "constructor callback result mismatch"));
             }
-            **result = actual;
-            let helper = self.constructor_callback(module, line, env, params, result)?;
+            let helper = self.constructor_callback(module, line, env, params, &actual, result)?;
             *domain = CallbackDomain::Checked;
             return Ok(helper);
         }

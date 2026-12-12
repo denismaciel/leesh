@@ -1673,12 +1673,15 @@ impl Lowerer {
             ));
         }
 
-        // 2. Named calls (`f(...)`, `Dataclass(...)`, builtins)
-        let py::Expr::Name(callee) = call.func.as_ref() else {
-            return Err(self.err_node(module, call.range(), "unsupported call target"));
-        };
-        let callee_name = callee.id.as_str();
-        if self.python_mode && env.vars.contains_key(callee_name) {
+        // A checked table lookup carries the same signature as a local
+        // callback. Keep the lookup in the Let so its key must be present.
+        if self.python_mode
+            && (matches!(call.func.as_ref(), py::Expr::Subscript(_))
+                || call
+                    .func
+                    .as_name_expr()
+                    .is_some_and(|n| env.vars.contains_key(n.id.as_str())))
+        {
             let (callback, ty) = self.lower_expr(module, &call.func, env, None)?;
             if let Type::Callable {
                 params,
@@ -1724,6 +1727,11 @@ impl Lowerer {
                 return Err(self.err_at(module, line, "optional callback requires narrowing"));
             }
         }
+        // 2. Named calls (`f(...)`, `Dataclass(...)`, builtins)
+        let py::Expr::Name(callee) = call.func.as_ref() else {
+            return Err(self.err_node(module, call.range(), "unsupported call target"));
+        };
+        let callee_name = callee.id.as_str();
 
         // `cls(...)` inside a `@classmethod` constructs the enclosing dataclass or casts/parses an enum.
         if callee_name == "cls"
@@ -2866,12 +2874,16 @@ impl Lowerer {
         let (obj_expr, obj_ty) = self.lower_expr(module, obj_ast, env, None)?;
         let target_tys = self.isinstance_targets(module, ty_ast, &obj_ty, env)?;
         // A constant type-test result must not discard constructor checks.
-        let (obj_expr, binding) = if self.python_mode && !is_cheap_scrutinee(&obj_expr) {
-            let name = self.fresh_local_name(env, "checked_subject");
-            (Expr::Var(name.clone()), Some((name, obj_expr)))
-        } else {
-            (obj_expr, None)
-        };
+        let narrowed_name = obj_ast
+            .as_name_expr()
+            .is_some_and(|n| env.narrowed_variant.contains_key(n.id.as_str()));
+        let (obj_expr, binding) =
+            if self.python_mode && !narrowed_name && !is_cheap_scrutinee(&obj_expr) {
+                let name = self.fresh_local_name(env, "checked_subject");
+                (Expr::Var(name.clone()), Some((name, obj_expr)))
+            } else {
+                (obj_expr, None)
+            };
         let mut checks = Vec::with_capacity(target_tys.len());
         for tty in target_tys {
             let check = self.build_isinstance_check(&obj_expr, &obj_ty, &tty, line)?;
@@ -3081,6 +3093,79 @@ impl Lowerer {
         }
     }
 
+    // A positive multi-class test closes an otherwise open object domain
+    // only inside that branch. Each projection, including the final one,
+    // still requires Dafny to prove its PyObject discriminator.
+    fn narrow_object_group(
+        &mut self,
+        subject: Expr,
+        ty: Type,
+        targets: Vec<Type>,
+    ) -> Result<Option<(Expr, Type)>, VerifyError> {
+        let mut members = Vec::new();
+        for target in targets {
+            if !matches!(target, Type::Dataclass(_) | Type::Str | Type::Bool)
+                || self.object_tag(&target).is_none()
+            {
+                return Ok(None);
+            }
+            if !members.contains(&target) {
+                members.push(target);
+            }
+        }
+        if members.len() < 2 {
+            return Ok(None);
+        }
+        let subject = if matches!(ty, Type::Option(_)) {
+            Expr::OptionValue(Box::new(subject))
+        } else {
+            subject
+        };
+        // Reuse a declared union even when the guard lists classes in a
+        // different order. Otherwise construct a narrower, anonymous union.
+        let union = if let Some(spec) = self.unions.iter().find(|s| {
+            s.member_types.len() == members.len()
+                && members.iter().all(|m| s.member_types.contains(m))
+        }) {
+            Type::Union(spec.name.clone())
+        } else {
+            self.intern_union(members.clone(), None, false, false)?
+        };
+        let Type::Union(ref name) = union else {
+            return Ok(None);
+        };
+        let mut result = None;
+        for member in members.into_iter().rev() {
+            let tag = self.object_tag(&member).expect("checked dynamic tag");
+            let payload = Expr::UnionUnwrap {
+                target: Box::new(subject.clone()),
+                union_name: "PyObject".into(),
+                ctor_name: tag.clone(),
+                field_name: String::new(),
+                is_merged: false,
+            };
+            let wrapped = Expr::UnionWrap {
+                union_name: name.clone(),
+                ctor_name: member.union_member_name(),
+                qualified: true,
+                args: vec![payload],
+            };
+            result = Some(match result {
+                None => wrapped,
+                Some(other) => Expr::If {
+                    cond: Box::new(Expr::UnionVariantTest {
+                        target: Box::new(subject.clone()),
+                        union_name: "PyObject".into(),
+                        ctor_name: tag,
+                    }),
+                    then_br: Box::new(wrapped),
+                    else_br: Box::new(other),
+                },
+            });
+        }
+        Ok(result.map(|expr| (expr, union)))
+    }
+
     pub(super) fn apply_isinstance_narrowing(
         &mut self,
         module: &str,
@@ -3099,8 +3184,17 @@ impl Lowerer {
                 if let Some(path) = expr_path(obj_ast)
                     && let Ok((obj_expr, obj_ty)) = self.lower_expr(module, obj_ast, orig_env, None)
                     && let Ok(targets) = self.isinstance_targets(module, ty_ast, &obj_ty, orig_env)
-                    && let [target] = targets.as_slice()
                 {
+                    let [target] = targets.as_slice() else {
+                        if self.python_mode
+                            && Self::dynamic_object(&obj_ty)
+                            && let Some(group) =
+                                self.narrow_object_group(obj_expr, obj_ty, targets)?
+                        {
+                            target_env.narrowed_groups.insert(path, group);
+                        }
+                        return Ok(());
+                    };
                     let target_ty = target.clone();
                     if self.python_mode
                         && Self::dynamic_object(&obj_ty)
