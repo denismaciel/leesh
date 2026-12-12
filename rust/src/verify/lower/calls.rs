@@ -2380,7 +2380,7 @@ impl Lowerer {
         }
     }
 
-    fn check_builtin(
+    pub(super) fn check_builtin(
         &self,
         module: &str,
         name: &str,
@@ -3296,6 +3296,17 @@ impl Lowerer {
         } else {
             self.lower_expr(module, arg0, env, None)?
         };
+        if self.python_mode {
+            let (iter_expr, iter_ty) =
+                self.coerce_tuple_to_seq_if_unifiable(iter_expr, iter_ty, line)?;
+            let (values, elem) = match iter_ty {
+                Type::Seq(t) => (iter_expr, *t),
+                Type::Set(t) => (Expr::SetToSeq(Box::new(iter_expr)), *t),
+                Type::Map(t, _) => (Expr::MapKeysSeq(Box::new(iter_expr)), *t),
+                _ => return Err(self.err_at(module, line, "unsupported sorted input")),
+            };
+            return self.python_sort(module, call, env, line, values, elem);
+        }
         let (elem_ty, input_is_set) = match iter_ty {
             Type::Seq(inner) => (*inner, false),
             Type::Set(inner) => (*inner, true),
@@ -3307,27 +3318,6 @@ impl Lowerer {
             }
         };
 
-        if self.python_mode
-            && !input_is_set
-            && elem_ty == Type::Int
-            && call.arguments.keywords.is_empty()
-        {
-            let pm = self.loader.get(module);
-            if env.vars.contains_key("sorted")
-                || pm.functions.contains_key("sorted")
-                || pm.imports.contains_key("sorted")
-                || pm.constants.contains_key("sorted")
-            {
-                return Err(self.err_at(module, line, "shadowed builtin sorted"));
-            }
-            return Ok((
-                Expr::Call {
-                    callee: "PySortInts".into(),
-                    args: vec![iter_expr],
-                },
-                Type::Seq(Box::new(Type::Int)),
-            ));
-        }
         enum SortReverse {
             Const(bool),
             Dynamic(Expr),

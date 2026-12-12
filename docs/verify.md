@@ -155,6 +155,16 @@ Dafny checks the integer sorting model, including preservation of the input
 multiset. The test itself specifies length and adjacent ordering. A different
 implementation returning the same number of zeros could satisfy both assertions.
 
+Python proofs also support stable sorting of strings, numeric values and
+tuples. Keys can be unary Python functions, single-argument lambdas, `len`
+or supported string case conversions. Keys are computed for every element,
+so a key such as `lambda s: (len(s), s[0])` requires proof that each string
+is nonempty. The model preserves equal-key order in both directions.
+Dafny checks length, membership, multiplicities and preservation of distinct
+values for the generic model. Ordering and stability for arbitrary key
+functions are tested against Python. The integer model additionally proves
+ordering. Unpacking a sequence requires a proof of its exact length.
+
 ### Audit a proof
 
 ```bash

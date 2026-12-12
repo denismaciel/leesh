@@ -446,8 +446,10 @@ impl Emitter {
     fn has_prelude(&self, p: &PreludeNeeds) -> bool {
         p.unit
             || p.slice_seq
+            || p.sort_by
             || p.sort_ints
             || p.ascii
+            || p.char_at
             || p.ord
             || p.split_lines
             || !p.patterns.is_empty()
@@ -523,6 +525,7 @@ impl Emitter {
             (p.format_date_iso, include_str!("date.dfy")),
             (p.uuid_lt, include_str!("uuid_ord.dfy")),
             (p.slice_seq, include_str!("slice.dfy")),
+            (p.sort_by, include_str!("sort_by.dfy")),
             (p.sort_ints, include_str!("sort_ints.dfy")),
             (p.split_all, include_str!("strings/split.dfy")),
             (p.split_words, include_str!("strings/words.dfy")),
@@ -530,6 +533,7 @@ impl Emitter {
                 p.ascii || p.casefold || p.lower_str || p.upper_str,
                 include_str!("strings/ascii.dfy"),
             ),
+            (p.char_at, include_str!("strings/char_at.dfy")),
             (p.ord, include_str!("unicode/ord.dfy")),
             (p.split_lines, include_str!("strings/lines.dfy")),
             (p.escape_html, include_str!("strings/html.dfy")),

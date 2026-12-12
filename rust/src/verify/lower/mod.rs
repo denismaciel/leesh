@@ -58,6 +58,7 @@ mod nested;
 mod order;
 mod patterns;
 mod selection;
+mod sort;
 mod specialize;
 pub use selection::Selection;
 use specialize::Binding;

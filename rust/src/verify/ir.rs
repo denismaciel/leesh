@@ -101,11 +101,13 @@ impl Type {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreludeNeeds {
     pub python_proof: bool,
+    pub sort_by: bool,
     pub sort_ints: bool,
     pub split_all: bool,
     pub split_words: bool,
     pub slice_seq: bool,
     pub ascii: bool,
+    pub char_at: bool,
     pub ord: bool,
     pub split_lines: bool,
     pub escape_html: bool,

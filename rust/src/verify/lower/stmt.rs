@@ -939,10 +939,16 @@ impl Lowerer {
                     py::Expr::Tuple(t) => {
                         let (val_expr, val_ty) =
                             self.lower_expr(module, &assign.value, env, None)?;
-                        let Type::Tuple(elem_tys) = val_ty else {
-                            return Err(VerifyError::new(format!(
-                                "line {stmt_line}: tuple unpacking requires a tuple value"
-                            )));
+                        let (elem_tys, sequence) = match val_ty {
+                            Type::Tuple(types) => (types, false),
+                            Type::Seq(elem) if self.python_mode => {
+                                (vec![*elem; t.elts.len()], true)
+                            }
+                            _ => {
+                                return Err(VerifyError::new(format!(
+                                    "line {stmt_line}: tuple unpacking requires a tuple value"
+                                )));
+                            }
                         };
                         if elem_tys.len() != t.elts.len() {
                             return Err(VerifyError::new(format!(
@@ -981,11 +987,25 @@ impl Lowerer {
                         for (dafny_n, idx) in bindings.into_iter().rev() {
                             body = Expr::Let {
                                 var: dafny_n,
-                                val: Box::new(Expr::TupleIndex {
-                                    target: Box::new(Expr::Var(tmp.clone())),
-                                    index: idx,
+                                val: Box::new(if sequence {
+                                    Expr::Index {
+                                        target: Box::new(Expr::Var(tmp.clone())),
+                                        index: Box::new(Expr::IntLit(idx as i64)),
+                                    }
+                                } else {
+                                    Expr::TupleIndex {
+                                        target: Box::new(Expr::Var(tmp.clone())),
+                                        index: idx,
+                                    }
                                 }),
                                 body: Box::new(body),
+                            };
+                        }
+                        if sequence {
+                            body = Expr::Assert {
+                                expr: format!("|{tmp}| == {}", t.elts.len()),
+                                body: Box::new(body),
+                                loc: Some(self.loc_at(module, stmt_line)),
                             };
                         }
                         Ok(Expr::Let {

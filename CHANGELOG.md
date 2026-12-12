@@ -7,6 +7,9 @@
   loop bounds, collection operations and integer sorting.
 - Extended Python proofs to eager nested helper calls, numeric date formatting,
   a subset of regular expressions, line splitting, trimming and HTML escaping.
+- Added proofs over mapping and set traversal, stable sorting with keys,
+  sequence unpacking, dynamic type checks and dataclass normalization.
+  Python proofs now reject more aliasing and identity comparisons.
 - Added proof audit reports, mutation checks for Python tests, differential
   execution against Python and a [consumer regression runner](docs/proof-benchmarks.md).
 - Added [bounded TLA+ checks](docs/verify-state.md) for trusted Python transitions,

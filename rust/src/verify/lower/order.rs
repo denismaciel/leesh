@@ -150,6 +150,7 @@ impl Orders {
                     self.value(arg, out);
                 }
             }
+            Expr::JoinStr { xs, .. } => self.value(xs, out),
             Expr::Index { target, .. } => self.value(target, out),
             Expr::Some(v) | Expr::Len(v) | Expr::SeqToSet(v) | Expr::SeqReversed(v) => {
                 self.value(v, out)

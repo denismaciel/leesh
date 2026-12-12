@@ -913,6 +913,13 @@ impl Lowerer {
                     )));
                 }
                 match target_ty {
+                    Type::Str if self.python_mode => Ok((
+                        Expr::Call {
+                            callee: "Py'CharAt".into(),
+                            args: vec![target_expr, idx_expr],
+                        },
+                        Type::Str,
+                    )),
                     Type::Seq(inner) => {
                         let resolved_idx = match &idx_expr {
                             Expr::IntLit(k) if self.python_mode && *k >= 0 => idx_expr,

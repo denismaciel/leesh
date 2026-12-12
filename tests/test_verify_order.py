@@ -103,3 +103,61 @@ def test_visited_keys_must_come_from_the_input(project: Project, dafny: str) -> 
     output = result.stdout + result.stderr
     assert "PASS graph::walk" in output, output
     assert "FAIL graph::escapes" in output and "assertion might not hold" in output, output
+
+
+def test_stable_sort_matches_python(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "sorting.py": """\
+                def last(s: str) -> str:
+                    return s[-1] if s else ""
+
+                def score(s: str) -> tuple[int, str]:
+                    return (len(s), s.lower())
+
+                def by_length(xs: list[str], desc: bool) -> list[str]:
+                    return sorted(xs + ["aa", "b", "a", "dd"], key=len, reverse=desc)
+
+                def by_key(xs: list[str], desc: bool) -> list[str]:
+                    return sorted(xs + ["a", "A", "B", "b"], key=score, reverse=desc)
+
+                def folded(xs: list[str]) -> list[str]:
+                    return sorted(xs + ["SS", "ß", "Ss"], key=str.casefold)
+
+                def captured(xs: list[int], n: int, desc: bool) -> list[int]:
+                    return sorted(xs, key=lambda x: (abs(x - n), x), reverse=desc)
+
+                def keys(d: dict[str, int]) -> list[str]:
+                    return sorted(d)
+
+                def lengths(a: str, b: str) -> tuple[str, str]:
+                    short, long = sorted((a, b), key=len)
+                    return short, long
+            """
+        }
+    )
+    args = [str(project.root / "sorting.py"), "--dafny", dafny, "--samples", "40", "--allow-exec"]
+    assert checked_main(args, binary_path()) == 0
+
+
+def test_sort_preserves_keys_and_checks_unpacking(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "sorting.py": """\
+                def ordered(d: dict[str, int]) -> list[int]:
+                    return [d[k] for k in sorted(d)]
+
+                def invalid(xs: list[str]) -> str:
+                    a, b = sorted(xs)
+                    return a + b
+
+                def incomplete(xs: list[str]) -> list[str]:
+                    return sorted(xs, key=lambda s: (len(s), s[0]))
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "sorting.py")
+    output = result.stdout + result.stderr
+    assert "PASS sorting::ordered" in output, output
+    assert "FAIL sorting::invalid" in output and "assertion might not hold" in output, output
+    assert "FAIL sorting::incomplete" in output and "precondition" in output, output
