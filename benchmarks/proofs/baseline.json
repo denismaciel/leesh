@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "mode": "auto",
+  "targets": [
+    {"target": "benchmarks/proofs/examples.py::buckets", "status": "passed", "verified": 2},
+    {"target": "benchmarks/proofs/examples.py::normalize", "status": "passed", "verified": 3},
+    {"target": "benchmarks/proofs/examples.py::select", "status": "passed", "verified": 1}
+  ]
+}

@@ -219,7 +219,7 @@ def load_baseline(path: Path) -> dict[str, Outcomes]:
     return baseline
 
 
-def compare(name: str, before: Outcomes, after: Outcomes) -> int:
+def compare(name: str, before: Outcomes, after: Outcomes, *, details: bool = True) -> int:
     regressions = 0
     for target in sorted(before.keys() | after.keys()):
         old, new = before.get(target), after.get(target)
@@ -230,7 +230,8 @@ def compare(name: str, before: Outcomes, after: Outcomes) -> int:
             label = "REGRESSION"
         else:
             label = "CHANGE"
-        print(f"{label} {name} {target}: {old or 'new'} -> {new or 'removed'}")
+        if details:
+            print(f"{label} {name} {target}: {old or 'new'} -> {new or 'removed'}")
     previous = {key for key, status in before.items() if status == Outcome.PASSED}
     current = {key for key, status in after.items() if status == Outcome.PASSED}
     exposed = sum(

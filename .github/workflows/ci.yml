@@ -47,6 +47,21 @@ jobs:
           rust/target/release/leesh-rust verify setup
           echo "LEESH_DAFNY=$HOME/.cache/leesh/dafny/4.11.0/dafny/dafny" >> "$GITHUB_ENV"
       - run: make test
+      - name: Compare Python and generated Dafny on deterministic examples
+        if: matrix.python == '3.14'
+        env:
+          PYTHONHASHSEED: "0"
+        run: |
+          uv run --no-sync leesh verify diff benchmarks/proofs/examples.py \
+            --root . --dafny "$LEESH_DAFNY" --seed 731 --samples 48 --allow-exec
+      - name: Check public proof benchmarks for per-target regressions
+        if: matrix.python == '3.14'
+        run: |
+          uv run --no-sync leesh verify check --auto benchmarks/proofs/examples.py \
+            --root . --dafny "$LEESH_DAFNY" --forbid-all-axioms \
+            --out "$RUNNER_TEMP/proof-units" --report "$RUNNER_TEMP/proof-report.json"
+          uv run --no-sync python -m benchmarks.compare_proofs \
+            benchmarks/proofs/baseline.json "$RUNNER_TEMP/proof-report.json"
 
   check:
     needs: rust
