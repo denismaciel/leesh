@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.30.0
+
+- Verify conditional field updates, local assignments, nested records and validator calls in dataclass constructors.
+- Infer checked loop invariants for exhaustive partitions and allow local collection writes after eager reads.
+- Compare generated Dafny with Python in CI and check public proof benchmarks for regressions.
 
 - Added an [optional Finilei adapter](adapters/finilei/README.md) for pure rule
   functions reached through literal imports.
