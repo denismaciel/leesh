@@ -2683,17 +2683,6 @@ impl Lowerer {
                     }
                     targets.push(Type::Dataclass(owner.clone()));
                 }
-                py::Expr::Name(n)
-                    if self.python_mode
-                        && (env.vars.contains_key(n.id.as_str())
-                            || env.local_fns.contains_key(n.id.as_str())) =>
-                {
-                    return Err(self.err_node(
-                        module,
-                        node.range(),
-                        "shadowed runtime isinstance target",
-                    ));
-                }
                 _ if self.python_mode && self.mapping_class(module, node, env)? => {
                     let inner = match subject {
                         Type::Option(t) => t.as_ref(),
@@ -2787,6 +2776,17 @@ impl Lowerer {
                             })
                             .cloned(),
                     );
+                }
+                py::Expr::Name(n)
+                    if self.python_mode
+                        && (env.vars.contains_key(n.id.as_str())
+                            || env.local_fns.contains_key(n.id.as_str())) =>
+                {
+                    return Err(self.err_node(
+                        module,
+                        node.range(),
+                        "shadowed runtime isinstance target",
+                    ));
                 }
                 _ => {
                     if self.python_mode
