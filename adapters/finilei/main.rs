@@ -13,14 +13,8 @@ fn quote(s: &str) -> String {
     out + "'"
 }
 
-fn scalar(t: &Ty) -> Check<&'static str> {
-    match t {
-        Ty::Int => Ok("int"),
-        Ty::Bool => Ok("bool"),
-        Ty::Str => Ok("str"),
-        _ => Err(format!("unsupported scalar {t:?}")),
-    }
-}
+mod model;
+use model::Model;
 
 #[derive(Clone)]
 enum Value {
@@ -43,6 +37,8 @@ impl Value {
 struct Frame {
     locals: Vec<Option<Value>>,
     stack: Vec<Value>,
+    excluded: std::collections::HashMap<String, Vec<finilei_ir::MatchTag>>,
+    function: usize,
 }
 
 impl Frame {
@@ -64,7 +60,7 @@ struct Translator<'a> {
     fuel: usize,
     bindings: Vec<String>,
     straight_line: bool,
-    error: Option<usize>,
+    model: Model,
 }
 
 impl Translator<'_> {
@@ -131,6 +127,8 @@ impl Translator<'_> {
                     Frame {
                         locals,
                         stack: vec![],
+                        excluded: Default::default(),
+                        function: id,
                     },
                     0,
                     depth,
@@ -242,20 +240,46 @@ impl Translator<'_> {
                     decl,
                     variant,
                     fields: 0,
-                } if self.error == Some(decl) => {
-                    let DeclKindMeta::Enum { variants } = &self.program.declarations[decl].kind
-                    else {
-                        return Err("expected enum".into());
-                    };
-                    Code(format!("FiniViolation.{}", variants[variant as usize].name))
+                } => Code(self.model.variant(self.program, decl, variant)?),
+                Op::MakeOk | Op::MakeErr | Op::MakeSome => self.model.wrap(
+                    self.program,
+                    &self.program.functions[frame.function].meta.return_type,
+                    op,
+                    frame.pop()?,
+                )?,
+                Op::MakeNothing => {
+                    let name = self.model.wrapper("Nothing", "", "");
+                    Code(format!("{name}()"))
                 }
-                Op::MakeOk | Op::MakeErr => {
-                    let ctor = if matches!(op, Op::MakeOk) {
-                        "Ok"
-                    } else {
-                        "Err"
+                Op::UnpackWrapper => {
+                    let value = frame
+                        .stack
+                        .last()
+                        .ok_or("missing wrapper")?
+                        .clone()
+                        .code()?;
+                    Code(format!("({value}).value"))
+                }
+                Op::JumpIfNoMatch { tag, offset } if offset >= 0 => {
+                    let subject = frame
+                        .stack
+                        .last()
+                        .ok_or("missing match subject")?
+                        .clone()
+                        .code()?;
+                    let excluded = frame.excluded.entry(subject.clone()).or_default();
+                    let Some(cond) = self.model.test(self.program, tag, &subject, excluded)? else {
+                        continue;
                     };
-                    Code(format!("Fini{ctor}({})", frame.pop()?.code()?))
+                    let restore = self.straight_line;
+                    self.straight_line = false;
+                    let a = self.run(chunk, frame.clone(), pc, depth + 1)?.code()?;
+                    frame.excluded.entry(subject).or_default().push(tag);
+                    let b = self
+                        .run(chunk, frame, pc + offset as usize, depth + 1)?
+                        .code()?;
+                    self.straight_line = restore;
+                    return Ok(Code(format!("({a} if {cond} else {b})")));
                 }
                 Op::Return if frame.stack.len() == 1 => return frame.pop(),
                 _ => return Err(format!("unsupported instruction {op:?}")),
@@ -274,9 +298,10 @@ fn whitespace() -> String {
     )
 }
 
-fn export(p: &Program, id: usize, signature: &mut Option<(String, usize)>) -> Check<String> {
+fn export(p: &Program, id: usize, model: &mut Model) -> Check<String> {
     let f = &p.functions[id].meta;
-    if !f.type_parameters.is_empty()
+    if f.name.starts_with("Fini")
+        || !f.type_parameters.is_empty()
         || !f.public
         || matches!(
             f.name.as_str(),
@@ -297,44 +322,21 @@ fn export(p: &Program, id: usize, signature: &mut Option<(String, usize)>) -> Ch
     let mut params = vec![];
     for (i, (_, ty)) in f.parameters.iter().enumerate() {
         args.push(Value::Code(format!("param{i}")));
-        params.push(format!("param{i}: {}", scalar(ty)?));
+        params.push(format!("param{i}: {}", model.ty(p, ty)?));
     }
-    let sig = if let Ty::Result(ok, err) = &f.return_type {
-        let Ty::Named(decl, types) = err.as_ref() else {
-            return Err("expected error enum".into());
-        };
-        let DeclKindMeta::Enum { variants } = &p.declarations[*decl].kind else {
-            return Err("expected enum".into());
-        };
-        if !types.is_empty() || variants.is_empty() || variants.iter().any(|v| !v.fields.is_empty())
-        {
-            return Err("expected simple enum".into());
-        }
-        let pair = (scalar(ok)?.to_string(), *decl);
-        if signature.as_ref().is_some_and(|s| s != &pair) {
-            return Err("mixed result signatures".into());
-        }
-        Some(pair)
-    } else {
-        None
-    };
+    let result = model.ty(p, &f.return_type)?;
     let mut translator = Translator {
         program: p,
         fuel: 4096,
         bindings: vec![],
         straight_line: true,
-        error: sig.as_ref().map(|s| s.1),
+        model: model.clone(),
     };
     let expr = translator.call(id, args, 0)?.code()?;
     if expr.len() > 100_000 {
         return Err("expression budget".into());
     }
-    let result = if sig.is_some() {
-        *signature = sig;
-        "FiniOk | FiniErr"
-    } else {
-        scalar(&f.return_type)?
-    };
+    *model = translator.model;
     if !params.is_empty() {
         params.push("/".into());
     }
@@ -357,13 +359,19 @@ fn main() -> Check<()> {
             .map_err(|e| e.to_string())?;
         finilei_check::compile_source(&text)?
     };
-    let mut signature = None;
+    let mut model = Model::default();
     let mut exports = String::new();
     let public = &p.modules[&p.entry];
     // Distinguish an exported type or constructor from a misspelled function
     // when a Python caller consumes a richer interface than this model covers.
-    for name in public.variants.keys() {
-        eprintln!("{name}: unsupported variant constructor");
+    for (name, &(decl, variant)) in &public.variants {
+        match model.variant(&p, decl, variant) {
+            Ok(value) if !name.starts_with("Fini") => {
+                let ty = model.enumeration(&p, decl)?;
+                exports.push_str(&format!("def {name}() -> {ty}:\n    return {value}\n"));
+            }
+            _ => eprintln!("{name}: unsupported variant constructor"),
+        }
     }
     for name in public.declarations.keys() {
         eprintln!("{name}: unsupported named type constructor");
@@ -372,28 +380,18 @@ fn main() -> Check<()> {
         eprintln!("{name}: unsupported wrapper constructor");
     }
     for (name, &id) in &public.functions {
-        match export(&p, id, &mut signature) {
-            Ok(def) => exports.push_str(&def),
+        let mut candidate = model.clone();
+        match export(&p, id, &mut candidate) {
+            Ok(def) => {
+                model = candidate;
+                exports.push_str(&def);
+            }
             Err(error) => eprintln!("{name}: {error}"),
         }
     }
     if exports.is_empty() && path.is_none() {
         return Err("no supported exports".into());
     }
-    if let Some((ok, decl)) = signature {
-        let DeclKindMeta::Enum { variants } = &p.declarations[decl].kind else {
-            unreachable!()
-        };
-        println!(
-            "from dataclasses import dataclass\nfrom enum import Enum\nclass FiniViolation(Enum):"
-        );
-        for v in variants {
-            println!("    {} = '{}'", v.name, v.name);
-        }
-        println!(
-            "@dataclass(frozen=True)\nclass FiniOk:\n    value: {ok}\n@dataclass(frozen=True)\nclass FiniErr:\n    error: FiniViolation"
-        );
-    }
-    print!("{exports}");
+    print!("{}{exports}", model.render());
     Ok(())
 }

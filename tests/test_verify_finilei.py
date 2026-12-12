@@ -33,6 +33,17 @@ RULES = """
 
     pub def double(n: Int) -> Int:
         n * 2
+
+    pub def matches(item: Option[String], raw: String) -> Bool:
+        match item:
+            Some(existing) => existing == raw
+            Nothing => False
+
+    pub def choose(flag: Bool) -> Option[Violation]:
+        if flag:
+            Some(TooShort)
+        else:
+            Nothing
 """
 
 CLIENT = """
@@ -193,7 +204,34 @@ def test_imported_rule_dependency_and_specific_refusal(project: Project) -> None
 
 
 @pytest.mark.usefixtures("adapter")
-def test_unsupported_constructors_are_identified(project: Project) -> None:
+@pytest.mark.parametrize("wrong", [False, True])
+def test_variants_and_options(project: Project, wrong: bool) -> None:
+    source = """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def agrees(flag: bool) -> bool:
+            result = rules.choose(flag)
+            if isinstance(result, rules.Some):
+                return flag and result.value == rules.TooShort()
+            else:
+                return not flag
+
+        def test_variant(flag: bool) -> None:
+            assert agrees(flag)
+
+        def test_option(raw: str) -> None:
+            assert rules.matches(rules.Some(raw), raw)
+            assert not rules.matches(rules.Nothing(), raw)
+    """
+    if wrong:
+        source = source.replace("TooShort", "Unused").replace("assert not rules", "assert rules")
+    output = check(project, source)
+    assert ("2 failed" if wrong else "2 passed") in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+def test_synthetic_enum_details_are_private(project: Project) -> None:
     output = check(
         project,
         """
@@ -201,11 +239,41 @@ def test_unsupported_constructors_are_identified(project: Project) -> None:
         rules = load_rules("policies", "validation")
 
         def test_variant() -> None:
-            assert rules.TooShort() is not None
+            assert rules.TooShort() is rules.TooShort()
 
-        def test_empty() -> None:
-            assert rules.Nothing() is not None
+        def test_value() -> None:
+            assert rules.TooShort().value == "TooShort"
+
+        def test_unknown() -> None:
+            assert rules.Ok(1).value == 1
         """,
     )
-    assert "unsupported variant constructor" in output, output
+    assert "3 blocked" in output, output
     assert "unsupported wrapper constructor" in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("change", ["valid", "wrong", "unknown", "shadow"])
+def test_from_enum_requires_public_variants(project: Project, change: str) -> None:
+    source = """
+        from enum import Enum
+        from finilei.interop import from_enum, to_enum
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        class Reason(Enum):
+            too_short = "short"
+            unused = "other"
+
+        def test_roundtrip(reason: Reason) -> None:
+            assert to_enum(Reason, from_enum(rules, reason)) == reason
+    """
+    if change == "unknown":
+        source = source.replace("unused", "missing")
+    if change == "wrong":
+        source = source.replace("== reason", "!= reason")
+    if change == "shadow":
+        source = source.replace("reason: Reason", "rules: int, reason: Reason")
+    output = check(project, source)
+    expected = {"valid": "1 passed", "wrong": "1 failed"}.get(change, "1 blocked")
+    assert expected in output, output

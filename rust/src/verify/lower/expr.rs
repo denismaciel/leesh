@@ -711,6 +711,17 @@ impl Lowerer {
                         (Expr::TimeDeltaDays(Box::new(base_expr)), Type::Int)
                     }
                     Type::Enum(enum_name) if field_py == "value" => {
+                        if self
+                            .enum_meta
+                            .get(enum_name)
+                            .is_some_and(|m| m.module.starts_with("fini'"))
+                        {
+                            return Err(self.err_node(
+                                module,
+                                expr.range(),
+                                "Finilei variants have no enum value",
+                            ));
+                        }
                         let eidx = self.enum_indices[enum_name];
                         self.enums[eidx].emit_value_fn = true;
                         let val_ty = if self.enums[eidx].kind == EnumKind::Int {
@@ -1839,6 +1850,7 @@ impl Lowerer {
             }
             if !matches!(present(&lhs_ty), Type::Bool | Type::Enum(_))
                 || present(&lhs_ty) != present(&rhs_ty)
+                || matches!(present(&lhs_ty),Type::Enum(name) if self.enum_meta.get(name).is_some_and(|m| m.module.starts_with("fini'")))
             {
                 return Err(self.err_at(
                     module,

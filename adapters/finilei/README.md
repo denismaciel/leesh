@@ -60,9 +60,14 @@ loaders stay blocked. The Finilei compiler resolves the rule's own imports.
 ## Coverage and trust
 
 The translator supports positional scalar parameters, pure calls, forward
-branches, integer arithmetic, text operations, selected collection operations
-and a single result signature per module with a scalar success value and
-fieldless enum errors. The model distinguishes Finilei whitespace from
+branches, integer arithmetic, text operations, selected collection operations,
+fieldless enum constructors and matches, and multiple typed Option and Result
+signatures in one module. Python callers can construct Some and Nothing for
+modeled payloads and narrow wrappers with isinstance. The adapter checks both
+directions of enum conversion. Python-to-Finilei conversion requires a public
+zero-field constructor for each source member, all in the same enum.
+
+The model distinguishes Finilei whitespace from
 Python's four extra information separators. A missing Python enum member
 creates a proof obligation that the corresponding error cannot occur.
 

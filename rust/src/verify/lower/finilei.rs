@@ -180,6 +180,246 @@ impl Lowerer {
         Ok(())
     }
 
+    pub(in super::super) fn finilei_option(
+        &mut self,
+        module: &str,
+        attr: &py::ExprAttribute,
+        args: &py::Arguments,
+        env: &LocalEnv,
+    ) -> Result<Option<(Expr, Type)>, VerifyError> {
+        let py::Expr::Name(n) = attr.value.as_ref() else {
+            return Ok(None);
+        };
+        let ctor = attr.attr.as_str();
+        if !matches!(ctor, "Some" | "Nothing") {
+            return Ok(None);
+        }
+        let root = n.id.as_str();
+        self.resolve_finilei(module, root)?;
+        let pm = self.loader.get(module);
+        let Some(path) = pm
+            .module_imports
+            .get(root)
+            .filter(|p| p.starts_with("fini'"))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        pm.require_unique(root)?;
+        if env.vars.contains_key(root)
+            || env.local_fns.contains_key(root)
+            || !args.keywords.is_empty()
+        {
+            return Err(self.err_node(
+                module,
+                attr.range(),
+                "shadowed or unsupported Finilei option constructor",
+            ));
+        }
+        let (class, values, types) = match (ctor, args.args.as_ref()) {
+            ("Nothing", []) => ("FiniNothing".to_string(), vec![], vec![]),
+            ("Some", [arg]) => {
+                let (expr, ty) = self.lower_expr(module, arg, env, None)?;
+                let tag = match &ty {
+                    Type::Str => "str",
+                    Type::Bool => "bool",
+                    Type::Int => "int",
+                    Type::Enum(name) if self.enum_meta[name].module == path => {
+                        let py::Stmt::ClassDef(c) =
+                            &self.loader.get(&path).stmts[self.enum_meta[name].class_stmt_idx]
+                        else {
+                            return Ok(None);
+                        };
+                        c.name.as_str()
+                    }
+                    _ => return Ok(None),
+                };
+                (format!("FiniSome{tag}"), vec![expr], vec![ty])
+            }
+            _ => return Ok(None),
+        };
+        let Some(&idx) = self.loader.get(&path).classes.get(&class) else {
+            return Ok(None);
+        };
+        let Type::Dataclass(name) = self.register_class_type(&path, idx)? else {
+            return Ok(None);
+        };
+        if !self.dataclass_meta[&name]
+            .fields
+            .iter()
+            .map(|f| &f.ty)
+            .eq(&types)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            Expr::DataclassCtor {
+                type_name: name.clone(),
+                qualified: false,
+                args: values,
+            },
+            Type::Dataclass(name),
+        )))
+    }
+
+    // The runtime has a single class per wrapper. The typed model
+    // specializes it for each payload, so recover the matching alternatives
+    // from the subject, never from an unrelated module's spelling.
+    pub(in super::super) fn finilei_targets(
+        &mut self,
+        module: &str,
+        node: &py::Expr,
+        subject: &Type,
+        env: &LocalEnv,
+    ) -> Result<Option<Vec<Type>>, VerifyError> {
+        let py::Expr::Attribute(a) = node else {
+            return Ok(None);
+        };
+        let py::Expr::Name(n) = a.value.as_ref() else {
+            return Ok(None);
+        };
+        let attr = a.attr.as_str();
+        if !matches!(attr, "Some" | "Nothing" | "Ok" | "Err") {
+            return Ok(None);
+        }
+        let root = n.id.as_str();
+        self.resolve_finilei(module, root)?;
+        let pm = self.loader.get(module);
+        let Some(path) = pm
+            .module_imports
+            .get(root)
+            .filter(|p| p.starts_with("fini'"))
+        else {
+            return Ok(None);
+        };
+        pm.require_unique(root)?;
+        if env.vars.contains_key(root) || env.local_fns.contains_key(root) {
+            return Err(self.err_node(module, node.range(), "shadowed Finilei module"));
+        }
+        let members = match subject {
+            Type::Union(name) => self.unions[self.union_indices[name]]
+                .member_types
+                .as_slice(),
+            ty => std::slice::from_ref(ty),
+        };
+        let prefix = format!("Fini{attr}");
+        let mut targets = vec![];
+        for ty in members {
+            if let Type::Dataclass(name) = ty
+                && let Some(meta) = self.dataclass_meta.get(name)
+                && &meta.module == path
+                && let py::Stmt::ClassDef(class) = &self.loader.get(path).stmts[meta.class_stmt_idx]
+                && class.name.as_str().starts_with(&prefix)
+            {
+                targets.push(ty.clone());
+            }
+        }
+        if targets.is_empty() {
+            return Err(self.err_node(module, node.range(), "unresolved Finilei wrapper type"));
+        }
+        Ok(Some(targets))
+    }
+
+    // Accept only actual public zero-field constructors in the translated
+    // module. Every source member must map to the same target enum.
+    fn finilei_from_enum(
+        &mut self,
+        module: &str,
+        root: &str,
+        src: &str,
+        value: Expr,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let bad = || {
+            VerifyError::new(format!(
+                "line {line}: incomplete or ambiguous Finilei constructor mapping"
+            ))
+        };
+        self.resolve_finilei(module, root)?;
+        let path = self
+            .loader
+            .get(module)
+            .module_imports
+            .get(root)
+            .filter(|p| p.starts_with("fini'"))
+            .cloned()
+            .ok_or_else(bad)?;
+        let info = self.enum_meta.get(src).ok_or_else(bad)?;
+        let py::Stmt::ClassDef(def) = &self.loader.get(&info.module).stmts[info.class_stmt_idx]
+        else {
+            return Err(bad());
+        };
+        let mut seen = HashSet::new();
+        let mut pairs = vec![];
+        for (member, raw) in &self.enums[self.enum_indices[src]].members {
+            if !seen.insert(raw) {
+                return Err(bad());
+            }
+            let mut candidates = def
+                .body
+                .iter()
+                .filter_map(|s| match s {
+                    py::Stmt::Assign(a) if a.targets.len() == 1 => {
+                        a.targets[0].as_name_expr().map(|n| n.id.as_str())
+                    }
+                    _ => None,
+                })
+                .filter(|m| sanitize_ident(m) == *member);
+            let name = candidates.next().ok_or_else(bad)?;
+            if candidates.next().is_some() || !name.is_ascii() {
+                return Err(bad());
+            }
+            let ctor = name
+                .split('_')
+                .filter(|s| !s.is_empty())
+                .map(|s| s[..1].to_ascii_uppercase() + &s[1..])
+                .collect::<String>();
+            pairs.push((member.clone(), ctor));
+        }
+        let mut arms = vec![];
+        let mut dest = None;
+        for (member, ctor) in pairs {
+            let pm = self.loader.get(&path);
+            let idx = *pm.functions.get(&ctor).ok_or_else(bad)?;
+            let py::Stmt::FunctionDef(f) = &pm.stmts[idx] else {
+                return Err(bad());
+            };
+            let Some(py::Expr::Name(n)) = f.returns.as_deref() else {
+                return Err(bad());
+            };
+            if !f.parameters.is_empty() || !n.id.starts_with("FiniEnum") {
+                return Err(bad());
+            }
+            let idx = *pm.classes.get(n.id.as_str()).ok_or_else(bad)?;
+            let Type::Enum(target) = self.register_class_type(&path, idx)? else {
+                return Err(bad());
+            };
+            if dest.as_ref().is_some_and(|d| d != &target) {
+                return Err(bad());
+            }
+            let (variant, _) = self.enums[self.enum_indices[&target]]
+                .members
+                .iter()
+                .find(|(_, raw)| *raw == ctor)
+                .ok_or_else(bad)?;
+            arms.push((
+                MatchPattern::Ctor(member),
+                Expr::EnumLit {
+                    enum_name: target.clone(),
+                    member: variant.clone(),
+                },
+            ));
+            dest = Some(target);
+        }
+        Ok((
+            Expr::Match {
+                scrutinee: Box::new(value),
+                arms,
+            },
+            Type::Enum(dest.ok_or_else(bad)?),
+        ))
+    }
+
     pub(in super::super) fn finilei_enum(
         &mut self,
         module: &str,
@@ -210,6 +450,13 @@ impl Lowerer {
         let (value, Type::Enum(src)) = self.lower_expr(module, arg, env, None)? else {
             return Err(bad());
         };
+        if self
+            .loader
+            .get(module)
+            .imported_call(&call.func, env, "finilei.interop", "from_enum")
+        {
+            return self.finilei_from_enum(module, target.id.as_str(), &src, value, line);
+        }
         if !self
             .enum_meta
             .get(&src)

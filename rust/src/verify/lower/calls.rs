@@ -21,10 +21,11 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         if self.python_mode
-            && self
-                .loader
-                .get(module)
-                .imported_call(&call.func, env, "finilei.interop", "to_enum")
+            && ["to_enum", "from_enum"].iter().any(|name| {
+                self.loader
+                    .get(module)
+                    .imported_call(&call.func, env, "finilei.interop", name)
+            })
         {
             return self.finilei_enum(module, call, env, line);
         }
@@ -145,6 +146,12 @@ impl Lowerer {
         // 1. Method / module-qualified calls (`obj.method(...)` or `math.ceil(...)`)
         if let py::Expr::Attribute(attr) = call.func.as_ref() {
             let method = attr.attr.as_str();
+
+            if self.python_mode
+                && let Some(value) = self.finilei_option(module, attr, &call.arguments, env)?
+            {
+                return Ok(value);
+            }
 
             if self.python_mode
                 && let Some(ResolvedSymbol::Function {
@@ -2628,6 +2635,12 @@ impl Lowerer {
                                 .line_index
                                 .line_of(n.range().start().to_usize()),
                         )?;
+                    }
+                    if self.python_mode
+                        && let Some(matches) = self.finilei_targets(module, node, subject, env)?
+                    {
+                        targets.extend(matches);
+                        continue;
                     }
                     let target = self.lower_type(module, node)?;
                     if self.python_mode
