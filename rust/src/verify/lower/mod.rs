@@ -55,6 +55,7 @@ mod inspect;
 mod method_stmt;
 mod mutations;
 mod nested;
+mod object_returns;
 mod order;
 mod patterns;
 mod results;
@@ -2042,7 +2043,14 @@ impl Lowerer {
                 format!("function `{py_name}` is missing a return type annotation"),
             )
         })?;
-        let raw_ret_ty = self.lower_type(module, ret_ann)?;
+        let mut raw_ret_ty = self.lower_type(module, ret_ann)?;
+        if self.python_mode
+            && class_body_idx.is_none()
+            && matches!(&raw_ret_ty, Type::Opaque(name) if name == "PyObject")
+            && let Some(concrete) = self.concrete_object_return(module, &func)?
+        {
+            raw_ret_ty = concrete;
+        }
         self.type_param_bounds = saved_tps;
 
         let is_leaf = self.fn_is_uninterpreted_leaf(module, py_name, &func, &fn_spec)?;
