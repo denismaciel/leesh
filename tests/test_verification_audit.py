@@ -420,3 +420,44 @@ def test_excluded_sidecar_still_gets_escape_lint(project: Project, dafny: str) -
     result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
     assert result.returncode == 1
     assert "VER002" in result.stdout + result.stderr
+
+
+def test_enum_field_exhaustiveness_and_guard_fallthrough(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "logic.py": """\
+        from dataclasses import dataclass
+        from enum import StrEnum
+        from typing import assert_never
+
+        class Direction(StrEnum):
+            INBOUND = "inbound"
+            OUTBOUND = "outbound"
+
+        @dataclass(frozen=True)
+        class Message:
+            direction: Direction
+            flagged: bool
+
+        def complete(msg: Message) -> bool:
+            match msg.direction:
+                case Direction.OUTBOUND:
+                    return True
+                case Direction.INBOUND:
+                    return msg.flagged
+                case _:
+                    assert_never(msg.direction)
+
+        def incomplete(msg: Message) -> bool:
+            match msg.direction:
+                case Direction.OUTBOUND if msg.flagged:
+                    return True
+                case Direction.INBOUND:
+                    return msg.flagged
+        """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "logic.py")
+    assert result.returncode == 1
+    assert "PASS logic::complete" in result.stdout
+    assert "FAIL logic::incomplete" in result.stderr

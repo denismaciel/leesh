@@ -2372,6 +2372,23 @@ impl Lowerer {
             py::Pattern::MatchValue(mv) => {
                 let (val_expr, val_ty) = self.lower_expr(module, &mv.value, env, Some(subj_ty))?;
                 let val_expr = self.coerce_expr(val_expr, &val_ty, subj_ty, line)?;
+                // Datatype discriminators expose exhaustiveness directly to
+                // the solver, including on nested fields and guarded arms.
+                if self.python_mode
+                    && let Type::Enum(name) = subj_ty
+                    && let Expr::EnumLit { enum_name, member } = &val_expr
+                    && enum_name == name
+                {
+                    return Ok((
+                        Some(Expr::UnionVariantTest {
+                            target: Box::new(scrut_expr.clone()),
+                            union_name: name.clone(),
+                            ctor_name: member.clone(),
+                        }),
+                        env.clone(),
+                        Vec::new(),
+                    ));
+                }
                 Ok((
                     Some(Expr::BinOp {
                         op: BinOp::Eq,
