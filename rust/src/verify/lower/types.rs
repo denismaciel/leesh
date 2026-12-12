@@ -2023,6 +2023,45 @@ impl Lowerer {
         self.coerce_expr(expr, actual, expected, line)
     }
 
+    // Erasing an enum to its text is valid only for the ordinary StrEnum
+    // implementation. Hooks or mixins can change equality and conversion.
+    fn plain_text_enum(&self, name: &str) -> bool {
+        let Some(meta) = self.enum_meta.get(name) else {
+            return false;
+        };
+        let pm = self.loader.get(&meta.module);
+        let py::Stmt::ClassDef(class) = &pm.stmts[meta.class_stmt_idx] else {
+            return false;
+        };
+        let [base] = class.bases() else { return false };
+        let binding = match base {
+            py::Expr::Name(n) => n,
+            py::Expr::Attribute(a) if let Some(n) = a.value.as_name_expr() => n,
+            _ => return false,
+        };
+        if !self.is_str_enum(name)
+            || pm.require_unique(binding.id.as_str()).is_err()
+            || !pm.imported_call(base, &LocalEnv::default(), "enum", "StrEnum")
+            || !class.decorator_list.is_empty()
+            || !class.keywords().is_empty()
+            || class.type_params.is_some()
+        {
+            return false;
+        }
+        let mut values = HashSet::new();
+        class.body.iter().all(|stmt| {
+            if is_docstring_stmt(stmt) {
+                return true;
+            }
+            let py::Stmt::Assign(a) = stmt else {
+                return false;
+            };
+            matches!((a.targets.as_slice(), a.value.as_ref()),
+                ([py::Expr::Name(n)], py::Expr::StringLiteral(v))
+                if !n.id.as_str().starts_with('_') && values.insert(v.value.to_str()))
+        })
+    }
+
     pub(super) fn coerce_expr(
         &self,
         expr: Expr,
@@ -2067,6 +2106,10 @@ impl Lowerer {
             }
             match actual {
                 Type::Str => return Ok(wrap("PyText", vec![expr])),
+                Type::Enum(name) if self.plain_text_enum(name) => {
+                    let text = self.coerce_expr(expr, actual, &Type::Str, line)?;
+                    return Ok(wrap("PyText", vec![text]));
+                }
                 Type::Bool => return Ok(wrap("PyBool", vec![expr])),
                 Type::Int => return Ok(wrap("PyInteger", vec![expr])),
                 Type::Dataclass(name) if let Some(tag) = self.record_tag(name) => {

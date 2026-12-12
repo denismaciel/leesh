@@ -2978,6 +2978,18 @@ impl Lowerer {
         target_ty: &Type,
         _line: usize,
     ) -> Result<Expr, VerifyError> {
+        // str includes StrEnum instances. After a string projection the
+        // exact class cannot be reconstructed from the text alone.
+        if self.python_mode
+            && matches!(target_ty, Type::Enum(name) if self.is_str_enum(name))
+            && (*obj_ty == Type::Str
+                || matches!(obj_ty, Type::Union(u)
+                if self.union_indices.get(u).is_some_and(|&i| self.unions[i].member_types.contains(&Type::Str))))
+        {
+            return Err(VerifyError::new(format!(
+                "line {_line}: cannot recover StrEnum identity from text"
+            )));
+        }
         if self.python_mode && matches!(obj_ty, Type::Callable { .. }) {
             return Err(VerifyError::new(format!(
                 "line {_line}: cannot inspect the runtime class of a callback"
