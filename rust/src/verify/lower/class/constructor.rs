@@ -2,6 +2,7 @@
 //! Each supported statement must be total or emit a checked assertion.
 use super::*;
 
+mod body;
 mod frozen_children;
 mod specialize;
 
@@ -545,16 +546,17 @@ impl Lowerer {
     /// Check the completed record once. Replacement calls also run __post_init__,
     /// including when the guarded field comes from the original instance.
     pub(in crate::verify::lower) fn checked_construction(
-        &self,
+        &mut self,
         module: &str,
         line: usize,
         env: &LocalEnv,
-        meta: &DataclassMeta,
+        dc: &str,
         value: Expr,
     ) -> Result<Expr, VerifyError> {
         if !self.python_mode {
             return Ok(value);
         }
+        let meta = &self.dataclass_meta[dc];
         let unsupported = |what: &str| {
             self.err_at(
                 module,
@@ -587,7 +589,7 @@ impl Lowerer {
             return Err(unsupported("custom or disabled __init__"));
         }
         let name = self.fresh_local_name(env, "post_init_value");
-        let mut steps = None;
+        let mut hook = None;
         let mut ctx = GuardContext {
             meta,
             module: self.loader.get(&meta.module),
@@ -599,14 +601,8 @@ impl Lowerer {
         };
         for stmt in &class.body {
             match stmt {
-                py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && steps.is_none() => {
-                    steps = Some(checked_steps(self, f, &mut ctx, &value).ok_or_else(|| {
-                        unsupported(&format!(
-                            "{} in `{}.__post_init__` at {}:{}",
-                            ctx.refusal.as_deref().unwrap_or("unrecognized __post_init__ guard or normalization"),
-                            class.name, ctx.module.display_path, ctx.hook_line
-                        ))
-                    })?);
+                py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && hook.is_none() => {
+                    hook = Some(f);
                 }
                 py::Stmt::FunctionDef(f)
                     if matches!(f.name.as_str(), "__init__" | "__post_init__" | "__new__" | "__setattr__" | "__getattribute__") =>
@@ -620,9 +616,36 @@ impl Lowerer {
                 _ => return Err(unsupported("dynamic class body or assigned hook")),
             }
         }
-        let Some(steps) = steps.filter(|s| !s.is_empty()) else {
+        let Some(hook) = hook else {
             return Ok(value);
         };
+        let Some(steps) = checked_steps(self, hook, &mut ctx, &value) else {
+            let reason = unsupported(&format!(
+                "{} in `{}.__post_init__` at {}:{}",
+                ctx.refusal
+                    .as_deref()
+                    .unwrap_or("unrecognized __post_init__ guard or normalization"),
+                class.name,
+                ctx.module.display_path,
+                ctx.hook_line
+            ));
+            if !body::supported(self, &ctx, hook) {
+                return Err(reason);
+            }
+            let owner = meta.module.clone();
+            let hook = hook.clone();
+            let body = self
+                .lower_hook_body(&owner, dc, &hook, &name)
+                .map_err(|e| VerifyError::new(format!("{} ({})", reason.message, e.message)))?;
+            return Ok(Expr::Let {
+                var: name,
+                val: Box::new(value),
+                body: Box::new(body),
+            });
+        };
+        if steps.is_empty() {
+            return Ok(value);
+        }
         let mut body = Expr::Var(ctx.record);
         for step in steps.into_iter().rev() {
             body = match step {

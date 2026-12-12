@@ -155,6 +155,7 @@ struct VariantNarrowing {
 
 #[derive(Clone, Default)]
 struct LocalEnv {
+    post_init: bool,
     decimal_sequences: HashSet<String>,
     returned_sequence: Option<sequence_class::SequenceClass>,
     sequences: HashMap<String, sequence_class::SequenceClass>,
@@ -242,6 +243,7 @@ pub struct LowerReport {
 }
 
 struct Lowerer {
+    active_hooks: HashSet<String>,
     python_mode: bool,
     loader: ModuleLoader,
     target_module: String,
@@ -294,6 +296,7 @@ struct Lowerer {
 impl Lowerer {
     fn new(loader: ModuleLoader, target_module: String) -> Self {
         Self {
+            active_hooks: HashSet::new(),
             python_mode: false,
             loader,
             target_module,

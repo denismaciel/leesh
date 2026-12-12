@@ -1571,7 +1571,7 @@ impl Lowerer {
             qualified: false,
             args: formals.iter().map(|p| Expr::Var(p.name.clone())).collect(),
         };
-        let body = self.checked_construction(module, line, &LocalEnv::default(), meta, value)?;
+        let body = self.checked_construction(module, line, &LocalEnv::default(), name, value)?;
         let body = self.coerce_expr(body, constructed, result, line)?;
         let helper = self.alloc_helper_name("constructor");
         if env.has_dafny_name(&helper) {

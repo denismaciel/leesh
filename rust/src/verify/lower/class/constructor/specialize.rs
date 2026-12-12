@@ -54,7 +54,7 @@ struct Path<'a, 'b> {
 }
 
 impl<'a> GuardContext<'a> {
-    fn helper(&self, name: &str) -> Option<&'a py::StmtFunctionDef> {
+    pub(super) fn helper(&self, name: &str) -> Option<&'a py::StmtFunctionDef> {
         if name.starts_with("__") {
             return None;
         }

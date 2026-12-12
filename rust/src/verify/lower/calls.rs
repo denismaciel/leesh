@@ -4384,7 +4384,7 @@ impl Lowerer {
             args,
         };
         Ok((
-            self.checked_construction(module, line, env, &meta, value)?,
+            self.checked_construction(module, line, env, name, value)?,
             Type::Dataclass(name.to_string()),
         ))
     }
@@ -4466,7 +4466,7 @@ impl Lowerer {
                 updates,
             };
             return Ok((
-                self.checked_construction(module, line, env, meta, value)?,
+                self.checked_construction(module, line, env, dc_name, value)?,
                 target_ty,
             ));
         };
@@ -4482,7 +4482,7 @@ impl Lowerer {
             name.push('_');
         }
         let mut chain = None;
-        for (dc, meta) in records.into_iter().rev() {
+        for (dc, _) in records.into_iter().rev() {
             let original = Expr::UnionUnwrap {
                 target: Box::new(Expr::Var(name.clone())),
                 union_name: union_name.clone(),
@@ -4494,7 +4494,7 @@ impl Lowerer {
                 target: Box::new(original),
                 updates: updates.clone(),
             };
-            let checked = self.checked_construction(module, line, env, &meta, value)?;
+            let checked = self.checked_construction(module, line, env, dc, value)?;
             let result =
                 self.coerce_expr(checked, &Type::Dataclass(dc.clone()), &target_ty, line)?;
             chain = Some(match chain {

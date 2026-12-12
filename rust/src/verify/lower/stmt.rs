@@ -168,6 +168,9 @@ impl Lowerer {
         prev_line: usize,
     ) -> Result<Expr, VerifyError> {
         let Some((first, rest)) = stmts.split_first() else {
+            if env.post_init {
+                return Ok(Expr::Var(env.vars["self"].0.clone()));
+            }
             if matches!(ret_ty, Type::Result(ok, _) if **ok == Type::Unit) {
                 return Ok(Expr::Ok(Box::new(Expr::UnitLit)));
             }
@@ -869,6 +872,38 @@ impl Lowerer {
                 if matches!(a.test.as_ref(), py::Expr::BooleanLiteral(b) if !b.value))
         {
             return Ok(self.impossible_branch(module, stmt_line));
+        }
+        if env.post_init {
+            match stmt {
+                py::Stmt::Return(r)
+                    if r.value
+                        .as_deref()
+                        .is_none_or(|v| matches!(v, py::Expr::NoneLiteral(_))) =>
+                {
+                    return Ok(Expr::Var(env.vars["self"].0.clone()));
+                }
+                py::Stmt::Return(_) => {
+                    return Err(self.err_at(
+                        module,
+                        stmt_line,
+                        "unexpected post-init return value",
+                    ));
+                }
+                py::Stmt::Raise(_) => return Ok(self.impossible_branch(module, stmt_line)),
+                py::Stmt::Expr(e) if let py::Expr::Call(call) = e.value.as_ref() => {
+                    let mut next = env.clone();
+                    let (var, value) =
+                        self.hook_call(module, call, &e.value, &mut next, stmt_line)?;
+                    let body =
+                        self.lower_stmts(module, rest, &next, ret_ty, inline_asserts, stmt_line)?;
+                    return Ok(Expr::Let {
+                        var,
+                        val: Box::new(value),
+                        body: Box::new(body),
+                    });
+                }
+                _ => {}
+            }
         }
         match stmt {
             py::Stmt::Assert(a) => {

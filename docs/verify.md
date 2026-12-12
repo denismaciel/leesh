@@ -78,6 +78,30 @@ Leesh infers bounds for simple counting loops and tracks narrowed types in
 supported unions. It checks field comparisons, boolean conditions, collection
 lengths and simple arithmetic in `__post_init__` at constructor and
 `dataclasses.replace` calls. Incoming records still need their own checks.
+If a hook needs local variables or a conditional update, Leesh can inline
+its ordinary Python statements at the construction site. For example,
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Magnitude:
+    value: int
+
+    def __post_init__(self) -> None:
+        original = self.value
+        if original < 0:
+            object.__setattr__(self, "value", -original)
+        assert self.value >= 0
+```
+
+Later expressions see the updated fields. A validator must succeed, and
+Dafny must prove that explicit raises are unreachable. The inline path
+supports plain methods, early returns, scalar and nested record updates.
+It rejects escaping references to the unfinished record, recursive
+construction, decorated validators and loops in the hook. To bound expansion
+it accepts up to ten branch arms across the hook.
+
 With concrete constructor arguments, Leesh can follow branches through
 no-argument validators called on `self`. It emits a proof obligation for
 each selected condition. Unknown branches and unsupported operations on a
@@ -89,6 +113,14 @@ with the builtin, such as Python 3.15. A tuple freeze needs an explicit tuple
 field annotation. Unsupported hooks report the class and statement line.
 Python proofs reject writes through possibly shared collections and identity
 comparisons on collections, since the model represents their contents.
+
+A read-only traversal of a local list may precede a write. Eager searches
+such as `next((x for x in items if x > 0), 0)` consume the generator during
+the call. Keeping the generator for later can expose changes to the list
+and blocks mutation. For loops that partition input into zero-initialized
+counters or empty lists, Leesh can infer that their combined count equals
+the number of items processed. Dafny checks this invariant on entry and
+on every iteration.
 
 Leesh recognizes a recursive helper that freezes a finite, acyclic tree.
 It must preserve every mapping key, recursively freeze the values into a
