@@ -36,6 +36,15 @@ def test_known_constructor_in_nested_loop(project: Project) -> None:
     assert status == 0 and "PASS" in output, output
     code = next(project.root.rglob("outer.dfy.gen")).read_text()
     assert "seq<Count>" in code
+    # Both loops carry the accumulator's record invariant; the ensures stays.
+    invariants = [
+        line
+        for line in code.splitlines()
+        if line.strip().startswith("invariant") and ".n >= 0" in line
+    ]
+    assert len(invariants) == 2, code
+    ensures = [line for line in code.splitlines() if line.strip().startswith("ensures")]
+    assert any(".n >= 0" in line for line in ensures), code
 
 
 def test_constructor_guard_still_required(project: Project) -> None:
