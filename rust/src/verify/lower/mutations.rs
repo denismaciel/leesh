@@ -154,19 +154,56 @@ impl<'a> Writes<'a> {
 
 struct Uses<'a> {
     container: &'a str,
-    builtin_len: bool,
+    builtin: &'a dyn Fn(&str) -> bool,
+    reject_capture: bool,
     escape: Option<TextRange>,
+}
+
+impl Uses<'_> {
+    // and/or may return a reference to either operand. Only descend as
+    // predicates when the enclosing expression consumes just their truth.
+    fn predicate(&mut self, expr: &py::Expr) {
+        match expr {
+            py::Expr::Name(n) if n.id.as_str() == self.container => {}
+            py::Expr::BoolOp(b) => {
+                for value in &b.values {
+                    self.predicate(value);
+                }
+            }
+            _ => self.visit_expr(expr),
+        }
+    }
 }
 
 impl<'a> Visitor<'a> for Uses<'_> {
     fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
-        if let py::Stmt::AugAssign(a) = stmt
-            && name(&a.target) == Some(self.container)
-        {
-            self.visit_expr(&a.value);
-            return;
+        match stmt {
+            _ if self.reject_capture => visitor::walk_stmt(self, stmt),
+            py::Stmt::FunctionDef(_) => {
+                self.reject_capture = true;
+                visitor::walk_stmt(self, stmt);
+                self.reject_capture = false;
+            }
+            py::Stmt::If(i) => {
+                self.predicate(&i.test);
+                self.visit_body(&i.body);
+                for clause in &i.elif_else_clauses {
+                    if let Some(test) = &clause.test {
+                        self.predicate(test);
+                    }
+                    self.visit_body(&clause.body);
+                }
+            }
+            py::Stmt::While(w) => {
+                self.predicate(&w.test);
+                self.visit_body(&w.body);
+                self.visit_body(&w.orelse);
+            }
+            py::Stmt::AugAssign(a) if name(&a.target) == Some(self.container) => {
+                self.visit_expr(&a.value);
+            }
+            _ => visitor::walk_stmt(self, stmt),
         }
-        visitor::walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &'a py::Expr) {
@@ -174,6 +211,22 @@ impl<'a> Visitor<'a> for Uses<'_> {
             return;
         }
         match expr {
+            py::Expr::Name(n) if n.id.as_str() == self.container => {
+                self.escape = Some(expr.range())
+            }
+            _ if self.reject_capture => visitor::walk_expr(self, expr),
+            // Even a truth test in a delayed expression could observe a later write.
+            py::Expr::Generator(_) | py::Expr::Lambda(_) => {
+                self.reject_capture = true;
+                visitor::walk_expr(self, expr);
+                self.reject_capture = false;
+            }
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => self.predicate(&u.operand),
+            py::Expr::If(i) => {
+                self.predicate(&i.test);
+                self.visit_expr(&i.body);
+                self.visit_expr(&i.orelse);
+            }
             // Reading an element, a slice or a length does not expose the container.
             py::Expr::Subscript(s) if name(&s.value) == Some(self.container) => {
                 self.visit_expr(&s.slice)
@@ -191,13 +244,35 @@ impl<'a> Visitor<'a> for Uses<'_> {
             {
                 self.visit_expr(&c.operands[0])
             }
+            // Built-in conversions consume the container immediately and
+            // return a scalar or a snapshot. Nested values remain borrowed.
             py::Expr::Call(c)
-                if self.builtin_len
-                    && name(&c.func) == Some("len")
-                    && matches!(c.arguments.args.as_slice(), [arg] if name(arg) == Some(self.container))
+                if name(&c.func).is_some_and(|id| {
+                    matches!(id, "len" | "bool" | "list" | "tuple" | "set" | "frozenset")
+                        && (self.builtin)(id)
+                }) && matches!(c.arguments.args.as_slice(), [arg] if name(arg) == Some(self.container))
                     && c.arguments.keywords.is_empty() => {}
-            py::Expr::Name(n) if n.id.as_str() == self.container => {
-                self.escape = Some(expr.range())
+            py::Expr::Call(c)
+                if name(&c.func)
+                    .is_some_and(|id| matches!(id, "any" | "all") && (self.builtin)(id))
+                    && c.arguments.keywords.is_empty() =>
+            {
+                if let [py::Expr::Generator(g)] = c.arguments.args.as_slice()
+                    && let [comp] = g.generators.as_slice()
+                    && !comp.is_async
+                    && name(&comp.iter) == Some(self.container)
+                {
+                    // Only the iteration source may reference the container.
+                    self.reject_capture = true;
+                    self.visit_expr(&comp.target);
+                    for test in &comp.ifs {
+                        self.visit_expr(test);
+                    }
+                    self.visit_expr(&g.elt);
+                    self.reject_capture = false;
+                } else {
+                    self.visit_arguments(&c.arguments);
+                }
             }
             _ => visitor::walk_expr(self, expr),
         }
@@ -277,7 +352,8 @@ pub(super) fn validate(
         };
         let mut uses = Uses {
             container,
-            builtin_len: builtin("len"),
+            builtin: &builtin,
+            reject_capture: false,
             escape: None,
         };
         uses.visit_body(statements);

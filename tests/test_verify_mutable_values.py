@@ -30,6 +30,15 @@ def dafny() -> str:
         "ys = xs\nys += [1]",
         "ys = [1]\nif xs:\n    ys = xs\nys.extend([2])",
         "ys = [1]\nalias = ys\nys.append(2)\nassert alias == [1]",
+        "ys = [1]\nalias = ys or []\nys.append(2)",
+        "ys = [1]\nalias = xs and ys\nys.append(2)",
+        "ys = [1]\nif ys and (alias := ys):\n    ys.append(2)",
+        "ys = [1]\nlater = (not ys for x in xs)\nys.append(2)",
+        "ys = [1]\nlater = (x for x in ys)\nys.append(2)",
+        "ys = [1]\nfound = any(ys.append(x) for x in ys)\nys.append(2)",
+        "ys = [1]\nfound = all(x for x in ys if ys)\nys.append(2)",
+        "ys = [1]\nlist = tuple\nalias = list(ys)\nys.append(2)",
+        "ys = [1]\nany = tuple\nlater = any(x for x in ys)\nys.append(2)",
         "ys = [1]\nwrapper = (ys,)\nys.extend([2])",
         "ys = [1]\nfor x in ys:\n    ys.append(x)",
         "ys = [1]\nfor x in xs:\n    ys.append(x)\n    alias = ys",
@@ -140,3 +149,62 @@ def test_per_iteration_accumulator(project: Project, dafny: str) -> None:
     )
     result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_snapshot_and_predicate_reads_before_mutation(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """\
+                def collect(n: int) -> list[int]:
+                    items: list[int] = [n]
+                    before = list(items)
+                    frozen = tuple(items)
+                    was_empty = not items
+                    if items and items[-1] == n:
+                        items.append(2)
+                    assert not was_empty
+                    assert len(before) == 1
+                    assert len(frozen) == 1
+                    assert len(items) == 2
+                    return items
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_immediate_quantifier_before_write(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """\
+                def insert(n: int) -> list[int]:
+                    items: list[int] = [0]
+                    if not any(n == x for x in items):
+                        items.append(n)
+                    assert n in items
+                    return items
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_snapshot_does_not_observe_later_append(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """\
+                def collect(n: int) -> list[int]:
+                    items: list[int] = [n]
+                    snapshot = list(items)
+                    if items:
+                        items.append(n)
+                    assert len(snapshot) == len(items)
+                    return items
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "assertion might not hold" in result.stderr, result.stderr
