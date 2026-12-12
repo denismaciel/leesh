@@ -475,6 +475,7 @@ impl Emitter {
             || p.ascii
             || p.char_at
             || p.ord
+            || p.freeze_object
             || p.utf16_bytes
             || p.split_lines
             || !p.patterns.is_empty()
@@ -566,6 +567,7 @@ impl Emitter {
             ),
             (p.char_at, include_str!("strings/char_at.dfy")),
             (p.ord, include_str!("unicode/ord.dfy")),
+            (p.freeze_object, include_str!("freeze.dfy")),
             (p.utf16_bytes, include_str!("unicode/utf16.dfy")),
             (p.split_lines, include_str!("strings/lines.dfy")),
             (p.escape_html, include_str!("strings/html.dfy")),
@@ -747,7 +749,7 @@ impl Emitter {
                 for name in &p.object_records {
                     variants.push_str(&format!(" | PyRecord'{name}(py_record'{name}: {name})"));
                 }
-                self.emit_line(format!("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyInteger(py_int: int) | PyList(py_list: seq<PyObject>) | PyMapping(py_mapping: map<PyObject, PyObject>, py_is_dict: bool) | PyNull | PyOther(py_identity: int){variants}"));
+                self.emit_line(format!("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyInteger(py_int: int) | PyList(py_list: seq<PyObject>) | PyTuple(py_tuple: seq<PyObject>) | PyMapping(py_mapping: map<PyObject, PyObject>, py_is_dict: bool) | PyNull | PyOther(py_identity: int){variants}"));
             } else {
                 self.emit_line(format!("  type {opaque}(==, !new)"));
             }

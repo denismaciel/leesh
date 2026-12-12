@@ -90,6 +90,12 @@ field annotation. Unsupported hooks report the class and statement line.
 Python proofs reject writes through possibly shared collections and identity
 comparisons on collections, since the model represents their contents.
 
+Leesh recognizes a recursive helper that freezes a finite, acyclic tree.
+It must preserve every mapping key, recursively freeze the values into a
+builtin `frozendict`, turn lists and tuples into tuples in order and return
+other leaves unchanged. Keys must stay hashable and stable. Dafny checks
+termination on smaller values. This model excludes Python's recursion limit.
+
 A Python list and a tuple can contain the same elements and still compare
 unequal. Both use Dafny sequences, so Leesh tracks the Python container
 through supported assignments, tuple unpacking, slices and dataclass fields.
@@ -115,6 +121,11 @@ For `next((i for i, x in enumerate(xs) if x == key), len(xs))`, Leesh
 proves that the result is an index produced by the generator or the supplied
 default. Python evaluates the default even when the first item matches.
 An unsafe default such as `xs[0]` still needs a nonempty input.
+
+A local declaration such as `total: int` can precede its assignment or
+an exhaustive `if` or `match` that initializes it on every branch. Leesh
+checks for reads before initialization. For nested generators passed to
+`min` or `max`, Leesh checks the default even when the input is nonempty.
 
 Leesh handles a leading assignment expression in an `if` condition and
 local bindings in comprehension filters, including
@@ -230,7 +241,7 @@ def test_display(name: str, count: int) -> None:
 
 Checking `display` directly covers strings and every other input. For an
 `object` or `Any` input, Leesh distinguishes strings, booleans, integers,
-finite acyclic lists and mappings, concrete frozen dataclasses, `None` and
+finite acyclic lists, tuples and mappings, concrete frozen dataclasses, `None` and
 an unrestricted group of other values. A classmethod can narrow a value with `isinstance(value, cls)`.
 Record tags assume no subclass overlap, cycles or spoofed classes.
 A boolean satisfies `isinstance(value, int)` and keeps its boolean tag.
@@ -449,6 +460,10 @@ checks for drift. Differential tests exercise the compiled tables, including
 context-sensitive Greek sigma and multi-character expansions.
 
 ### Text processing
+
+For `len(text.encode("utf-16-le"))`, each Unicode scalar contributes two
+bytes within the basic multilingual plane and four above it. This models
+the length only and excludes lone surrogates.
 
 For `hashlib.sha256(text.encode("utf-8")).hexdigest()`, Leesh models UTF-8,
 padding, SHA-256 compression and lowercase hexadecimal output. The intermediate

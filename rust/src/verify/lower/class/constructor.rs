@@ -130,7 +130,13 @@ impl GuardContext<'_> {
         Some(union.left.as_ref())
     }
 
-    fn optional_freeze(&self, key: &str, choice: &py::ExprIf, finite: bool) -> Option<()> {
+    fn optional_freeze(
+        &mut self,
+        key: &str,
+        choice: &py::ExprIf,
+        finite: bool,
+        steps: &mut Vec<Step>,
+    ) -> Option<()> {
         let test = choice.test.as_compare_expr()?;
         let [field, py::Expr::NoneLiteral(_)] = test.operands.as_ref() else {
             return None;
@@ -145,11 +151,15 @@ impl GuardContext<'_> {
             || !matches!(choice.orelse.as_ref(), py::Expr::NoneLiteral(_))
             || !self.unshadowed(factory)
             || !call.arguments.keywords.is_empty()
-            || self.data_field(arg)?.py_name != key
         {
             return None;
         }
-        let Type::Option(inner) = self.field(arg)?.1 else {
+        let recursive = freeze::mapping(&choice.body);
+        let source = recursive.map_or(arg, |(src, _)| src);
+        if self.data_field(source)?.py_name != key {
+            return None;
+        }
+        let Type::Option(inner) = self.field(source)?.1 else {
             return None;
         };
         let collection = self.optional_annotation(key)?.as_subscript_expr()?;
@@ -167,7 +177,53 @@ impl GuardContext<'_> {
         }
         match (factory, import.name.as_str(), inner.as_ref()) {
             ("tuple", "Sequence", Type::Seq(_)) if finite => Some(()),
-            ("frozendict", "Mapping", Type::Map(..)) => Some(()),
+            ("frozendict", "Mapping", Type::Map(k, v)) => {
+                if let Some((_, helper)) = recursive {
+                    if **k != Type::Str
+                        || !matches!(v.as_ref(), Type::Opaque(n) if n == "PyObject")
+                        || helper == "self"
+                    {
+                        return None;
+                    }
+                    let py::Stmt::FunctionDef(f) =
+                        &self.module.stmts[*self.module.functions.get(helper)?]
+                    else {
+                        return None;
+                    };
+                    freeze::recognizes(self.module, f)?;
+                    let field = self.data_field(source)?.name.clone();
+                    let previous = Expr::Var(self.record.clone());
+                    let original = Expr::FieldAccess {
+                        target: Box::new(previous.clone()),
+                        field: field.clone(),
+                    };
+                    let mapping = Expr::OptionValue(Box::new(original.clone()));
+                    let var = "freeze'key".to_string();
+                    let frozen = Expr::MapComp {
+                        var: var.clone(),
+                        map: Box::new(mapping.clone()),
+                        cond: None,
+                        val: Box::new(freeze::apply(Expr::Index {
+                            target: Box::new(mapping),
+                            index: Box::new(Expr::Var(var)),
+                        })),
+                    };
+                    let replacement = Expr::If {
+                        cond: Box::new(Expr::OptionIsSome(Box::new(original))),
+                        then_br: Box::new(Expr::Some(Box::new(frozen))),
+                        else_br: Box::new(Expr::NoneLit),
+                    };
+                    self.record.push('\'');
+                    steps.push(Step::Bind(
+                        self.record.clone(),
+                        Expr::DatatypeUpdate {
+                            target: Box::new(previous),
+                            updates: vec![(field, replacement)],
+                        },
+                    ));
+                }
+                Some(())
+            }
             _ => None,
         }
     }
@@ -191,7 +247,7 @@ impl GuardContext<'_> {
             return None;
         }
         if let py::Expr::If(choice) = rhs {
-            return self.optional_freeze(key.value.to_str(), choice, false);
+            return self.optional_freeze(key.value.to_str(), choice, false, steps);
         }
         if self.freezes_same_value(key.value.to_str(), rhs) {
             return Some(());

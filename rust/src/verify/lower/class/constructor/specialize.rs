@@ -487,7 +487,14 @@ impl Path<'_, '_> {
             }
             let finite =
                 self.literal_length(field).is_some() || constructed_sequence(self.value(field)?);
-            return self.ctx.optional_freeze(key, choice, finite);
+            if let Some((_, helper)) = freeze::mapping(&choice.body)
+                && scope.locals.contains(helper)
+            {
+                return None;
+            }
+            return self
+                .ctx
+                .optional_freeze(key, choice, finite, &mut self.steps);
         }
         let py::Expr::Call(freeze) = rhs else {
             return None;

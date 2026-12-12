@@ -2888,6 +2888,31 @@ impl Lowerer {
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
         let (obj_expr, obj_ty) = self.lower_expr(module, obj_ast, env, None)?;
+        // A Mapping guard projects the payload but the original container
+        // still carries the discriminator needed for a later dict test.
+        if self.python_mode
+            && let py::Expr::Name(n) = ty_ast
+            && matches!(n.id.as_str(), "dict" | "list")
+            && let Expr::UnionUnwrap {
+                target,
+                union_name,
+                ctor_name,
+                ..
+            } = &obj_expr
+            && union_name == "PyObject"
+        {
+            self.check_builtin(module, n.id.as_str(), env, line)?;
+            self.check_helper_name(module, n.id.as_str(), ty_ast.range())?;
+            let test = match (n.id.as_str(), ctor_name.as_str()) {
+                ("dict", "PyMapping") => Expr::FieldAccess {
+                    target: target.clone(),
+                    field: "py_is_dict".into(),
+                },
+                ("list", "PyList") => Expr::BoolLit(true),
+                _ => Expr::BoolLit(false),
+            };
+            return Ok((test, Type::Bool));
+        }
         let target_tys = self.isinstance_targets(module, ty_ast, &obj_ty, env)?;
         // A constant type-test result must not discard constructor checks.
         let narrowed_name = obj_ast

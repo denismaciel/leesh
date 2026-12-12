@@ -2451,6 +2451,10 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             "PyAscii" => p.ascii = true,
             "Py'CharAt" => p.char_at = true,
             "PyOrd" => p.ord = true,
+            "Py'Freeze" => {
+                p.freeze_object = true;
+                p.record_opaque("PyObject");
+            }
             "Py'Utf16Bytes" => p.utf16_bytes = true,
             "Py'ReEscape" => {
                 p.patterns.insert("escape");

@@ -150,6 +150,7 @@ pub struct PreludeNeeds {
     pub char_at: bool,
     pub ord: bool,
     pub utf16_bytes: bool,
+    pub freeze_object: bool,
     pub split_lines: bool,
     pub escape_html: bool,
     pub patterns: std::collections::BTreeSet<&'static str>,

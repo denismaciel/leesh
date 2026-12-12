@@ -50,6 +50,7 @@ mod class;
 mod comprehensions;
 mod domains;
 mod expr;
+mod freeze;
 mod generics;
 mod helpers;
 mod imports;
@@ -2564,14 +2565,24 @@ impl Lowerer {
                 .filter(|s| s.kind == InlineSpecKind::Assert)
                 .map(|s| (s.line, s.text.clone()))
                 .collect();
-            self.lower_stmts(
-                &meta.module,
-                &exec_stmts,
-                &env,
-                &meta.ret_ty,
-                &inline_asserts,
-                0,
-            )
+            if self.python_mode
+                && meta.class_body_idx.is_none()
+                && let [arg] = meta.params.as_slice()
+                && matches!(&arg.ty, Type::Opaque(n) if n == "PyObject")
+                && arg.ty == meta.ret_ty
+                && freeze::recognizes(self.loader.get(&meta.module), &func).is_some()
+            {
+                Ok(freeze::apply(Expr::Var(arg.name.clone())))
+            } else {
+                self.lower_stmts(
+                    &meta.module,
+                    &exec_stmts,
+                    &env,
+                    &meta.ret_ty,
+                    &inline_asserts,
+                    0,
+                )
+            }
             .map(|body_expr| FunctionDecl {
                 name: meta.name.clone(),
                 params: params.clone(),
