@@ -712,6 +712,30 @@ impl Lowerer {
 
                 // 2. Otherwise lower the receiver expression.
                 let (base_expr, base_ty) = self.lower_expr(module, &attr.value, env, None)?;
+                // Only bound reads that retain their receiver can unwrap a
+                // raising helper. Class variables can erase the receiver.
+                let (base_expr, base_ty) = if self.python_mode
+                    && env.bound_arguments == Some(attr.range())
+                    && matches!(attr.value.as_ref(), py::Expr::Call(_))
+                    && let Type::Result(ok, _) = &base_ty
+                    && match ok.as_ref() {
+                        Type::Dataclass(name) => self.dataclass_meta.get(name).is_some_and(|m| {
+                            !m.methods.contains_key(field_py)
+                                && m.fields.iter().any(|f| f.py_name == field_py)
+                        }),
+                        Type::Enum(name) if field_py == "value" => self
+                            .enum_meta
+                            .get(name)
+                            .is_some_and(|m| m.boolean.is_some()),
+                        _ => false,
+                    } {
+                    (
+                        self.checked_result_value(module, &attr.value, base_expr),
+                        ok.as_ref().clone(),
+                    )
+                } else {
+                    (base_expr, base_ty)
+                };
                 let (res_expr, res_ty) = match &base_ty {
                     Type::Uuid if self.python_mode && field_py == "int" => (
                         Expr::Call {
@@ -2829,23 +2853,31 @@ impl Lowerer {
             }
         }
 
+        let branch = |this: &mut Self, arm: &py::Expr, local: &LocalEnv| {
+            if this.python_mode && env.bound_arguments == Some(if_exp.range()) {
+                // A failed call must not become Some(Err(...)) when the
+                // other arm is None. Check it inside the selected arm.
+                if matches!(expected_ty, Some(Type::Option(_))) {
+                    this.lower_bound_value(module, arm, local, expected_ty, None)
+                } else {
+                    this.lower_bound_expression(module, arm, local, expected_ty)
+                }
+            } else {
+                this.lower_expr(module, arm, local, expected_ty)
+            }
+        };
         let cond = self.lower_as_bool(module, &if_exp.test, env)?;
         if self.python_mode
             && let Some(value) = specialize::known_bool(&cond)
         {
-            return self.lower_expr(
-                module,
-                if value { &if_exp.body } else { &if_exp.orelse },
-                env,
-                expected_ty,
-            );
+            return branch(self, if value { &if_exp.body } else { &if_exp.orelse }, env);
         }
         let mut then_env = env.with_narrowed(&extract_positive_some(&if_exp.test));
         self.apply_isinstance_narrowing(module, &if_exp.test, env, &mut then_env)?;
         let mut else_env = env.with_narrowed(&extract_negative_some(&if_exp.test));
         self.apply_negative_isinstance_narrowing(module, &if_exp.test, env, &mut else_env)?;
-        let (then_e, then_ty) = self.lower_expr(module, &if_exp.body, &then_env, expected_ty)?;
-        let (else_e, else_ty) = self.lower_expr(module, &if_exp.orelse, &else_env, expected_ty)?;
+        let (then_e, then_ty) = branch(self, &if_exp.body, &then_env)?;
+        let (else_e, else_ty) = branch(self, &if_exp.orelse, &else_env)?;
 
         let is_empty_seq_or_set =
             |e: &Expr| matches!(e, Expr::SeqLit(v) | Expr::SetLit(v) if v.is_empty());

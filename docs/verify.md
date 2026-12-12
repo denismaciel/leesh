@@ -283,20 +283,45 @@ invariants for seeded lists grown by an unconditional append and for rolling
 rows in nested loops. Integer addition, subtraction and multiplication accept
 Boolean costs, such as `previous[j - 1] + (a != b)`.
 
-A named workspace function can fill a positional `Callable` parameter or a
-slot in a literal callback table. Dafny checks the function body and the
-conversion to a total function. Invoking a callback supplied only by an
-annotation stays blocked.
+A positional `Callable` argument can be a named workspace function, a
+supported frozen dataclass constructor or a lambda with no captured locals.
+Leesh infers a single unconstrained type parameter from callback results
+and sequence elements. These types must agree. Dafny checks that the
+callback works across its entire declared input domain, including any
+constructor guards. A named function can also fill a slot in a literal
+callback table. Invoking a callback supplied only by an annotation stays
+blocked.
+
+For an optional parser, Leesh can read the helper's implementation and
+check only the branch where Python calls the callback. For example, this
+function needs no verification annotations.
+
+```python
+from collections.abc import Callable
+
+def optional[T](raw: object, parse: Callable[[object], T]) -> T | None:
+    return None if raw is None else parse(raw)
+
+def reciprocal(n: int | None) -> int | None:
+    if n is not None and n == 0:
+        return 0
+    return optional(n, lambda x: 10 // x)
+```
+
+Removing the zero guard leaves an unproved division. The optional helper
+must have the exact skip-or-call behavior shown above, with no decorators,
+defaults or explicit contracts. For a loop that returns the first matching
+string and raises `ValueError` on a miss, Leesh checks membership in the
+choices. A dynamic input must also be proved to be text.
 
 For a pure helper that can raise, a caller can propagate a compatible error.
 Otherwise Leesh checks success before accessing the returned value in direct
-assignments, returns and their bound arguments. Bind the call before testing
-its result in a condition. Arbitrarily nested raising expressions remain
-unsupported.
+assignments, returns and their bound arguments. This includes selected
+conditional branches, enum constructor inputs, dataclass fields, Boolean
+enum payloads and date calls to `isoformat()` and `weekday()`. Bind the
+call before testing its result in a condition. Arbitrarily nested raising
+expressions remain unsupported.
 
-The verifier can specialize a helper with one unconstrained type parameter
-when a positional callback is a supported frozen dataclass constructor.
-The generated function checks constructor guards for all callback inputs.
 Supported `ValueError` subclasses preserve their concrete class and message
 through propagation. Selected structured constructors also preserve error
 pairs or a string enum field. For supported exception constructors that

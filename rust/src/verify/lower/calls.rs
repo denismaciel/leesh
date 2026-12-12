@@ -1144,6 +1144,22 @@ impl Lowerer {
 
             // Lower receiver for Date/DateTime/Map/Dataclass methods.
             let (recv_expr, recv_ty) = self.lower_expr(module, &attr.value, env, None)?;
+            // Only unwrap at a binding that will actually evaluate this method.
+            // These date operations always retain the receiver in the emitted IR.
+            let (recv_expr, recv_ty) = if self.python_mode
+                && env.bound_arguments == Some(call.arguments.range())
+                && matches!(method, "isoformat" | "weekday")
+                && call.arguments.args.is_empty()
+                && call.arguments.keywords.is_empty()
+                && matches!(&recv_ty, Type::Result(ok, _) if **ok == Type::Date)
+            {
+                (
+                    self.checked_result_value(module, &attr.value, recv_expr),
+                    Type::Date,
+                )
+            } else {
+                (recv_expr, recv_ty)
+            };
             if self.python_mode
                 && matches!(recv_ty, Type::Seq(_) | Type::Tuple(_) | Type::Str)
                 && matches!(method, "find" | "rfind" | "index" | "rindex" | "count")
@@ -4325,7 +4341,13 @@ impl Lowerer {
                 "line {line}: enum constructor `{enum_name}` expects 1 argument"
             )));
         }
-        let (arg_e, arg_ty) = self.lower_expr(module, &call.arguments.args[0], env, None)?;
+        let arg = &call.arguments.args[0];
+        let (arg_e, arg_ty) =
+            if self.python_mode && env.bound_arguments == Some(call.arguments.range()) {
+                self.lower_bound_value(module, arg, env, None, None)?
+            } else {
+                self.lower_expr(module, arg, env, None)?
+            };
         // Idempotent cast `Enum(enum_val)` returns `enum_val` directly.
         if arg_ty == Type::Enum(enum_name.to_string()) {
             return Ok((arg_e, Type::Enum(enum_name.to_string())));

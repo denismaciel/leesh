@@ -181,3 +181,34 @@ def test_match_checks_helper_success(project: Project, argument: str) -> None:
         assert status == 1 and "assertion might not hold" in output, output
     else:
         assert status == 0 and "PASS" in output, output
+
+
+@pytest.mark.parametrize("cutoff, valid", [(1, True), (0, False), (-1, False)])
+def test_conditional_enum_parser(project: Project, cutoff: int, valid: bool) -> None:
+    status, output = verify(
+        project,
+        f"""\
+        from dataclasses import dataclass
+        from enum import StrEnum
+
+        class Reason(StrEnum):
+            MISSING = "missing"
+            DENIED = "denied"
+
+        @dataclass(frozen=True)
+        class Decision:
+            reason: Reason | None
+
+        def parse(n: int) -> str:
+            if n < 0:
+                raise ValueError()
+            return "missing" if n > 0 else "invalid"
+
+        def outer(n: int) -> Decision:
+            return Decision(Reason(parse(n)) if n >= {cutoff} else None)
+        """,
+    )
+    if valid:
+        assert status == 0 and "PASS" in output, output
+    else:
+        assert status == 1 and "assertion might not hold" in output, output

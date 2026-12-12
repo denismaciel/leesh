@@ -5,6 +5,26 @@ use super::*;
 mod errors;
 
 impl Lowerer {
+    // Mark only the bound call, field read or conditional. The latter forwards
+    // this marker to its selected arm, never to its test or other subexpressions.
+    pub(super) fn lower_bound_expression(
+        &mut self,
+        module: &str,
+        expr: &py::Expr,
+        env: &LocalEnv,
+        expected: Option<&Type>,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let binding = match expr {
+            py::Expr::Call(call) => call.arguments.range(),
+            py::Expr::If(branch) => branch.range(),
+            py::Expr::Attribute(field) => field.range(),
+            _ => return self.lower_expr(module, expr, env, expected),
+        };
+        let mut scoped = env.clone();
+        scoped.bound_arguments = Some(binding);
+        self.lower_expr(module, expr, &scoped, expected)
+    }
+
     /// Only direct bindings, returns and their bound arguments use this path.
     /// In particular, do not introduce obligations inside arbitrary expressions
     /// that might be folded away before Dafny checks them.
@@ -19,15 +39,7 @@ impl Lowerer {
         if !self.python_mode {
             return self.lower_expr(module, expr, env, expected);
         }
-        let mut call_env;
-        let scoped = if let py::Expr::Call(call) = expr {
-            call_env = env.clone();
-            call_env.bound_arguments = Some(call.arguments.range());
-            &call_env
-        } else {
-            env
-        };
-        let (value, ty) = self.lower_expr(module, expr, scoped, expected)?;
+        let (value, ty) = self.lower_bound_expression(module, expr, env, expected)?;
         let Type::Result(ok, err) = &ty else {
             return Ok((value, ty));
         };
@@ -39,6 +51,13 @@ impl Lowerer {
             // return can pass through the entire Result unchanged.
             return Ok((value, ty));
         }
+        Ok((
+            self.checked_result_value(module, expr, value),
+            ok.as_ref().clone(),
+        ))
+    }
+
+    pub(super) fn checked_result_value(&self, module: &str, expr: &py::Expr, value: Expr) -> Expr {
         let range = expr.range();
         let line = self
             .loader
@@ -46,7 +65,7 @@ impl Lowerer {
             .line_index
             .line_of(range.start().to_usize());
         let var = format!("checked'{}", range.start().to_usize());
-        let checked = Expr::Let {
+        Expr::Let {
             var: var.clone(),
             val: Box::new(value),
             body: Box::new(Expr::Assert {
@@ -57,7 +76,6 @@ impl Lowerer {
                     field: "value".into(),
                 }),
             }),
-        };
-        Ok((checked, ok.as_ref().clone()))
+        }
     }
 }
