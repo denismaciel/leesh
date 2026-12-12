@@ -126,7 +126,12 @@ comparison or zero tested inputs fails the command. Sampling can expose a
 translation bug but cannot prove equivalence. The model assumes accurate type
 annotations, pure values and ordinary imports. Mathematical reals can differ
 from floating-point Python. ASCII case transformations require a proven ASCII
-input, for example a branch guarded by `s.isascii()`.
+input, for example a branch guarded by `s.isascii()`. String iteration
+yields one-character strings. Strict zip comprehensions require equal input
+lengths. The UUID model uses canonical lowercase strings for formatting and
+hexadecimal digits for integer conversion and ordering. These rules apply
+to the Python proof modes. Existing hand-written contract sidecars retain
+their original prelude and trust assumptions.
 
 For retries, ordering, idempotency and deadlocks, use the Python CLI's
 [bounded TLA+ workflow](verify-state.md). Both `diff` and `state` require
@@ -199,6 +204,11 @@ With no path arguments, `leesh verify check` auto-discovers every `.py` file und
 | `leesh verify stub <paths...>` | Print exact lowered Dafny datatypes, constants, and callable signatures for authoring `<stem>.verify.dfy` | No |
 | `leesh verify gen [paths...] [--out DIR] [--changed [BASE]]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
 | `leesh verify check [paths...] [--changed [BASE]] [--summary] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--forbid-all-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify check --auto [paths...] [--function NAME] [--report FILE]` | Check typed functions and write an optional JSON proof audit | Yes |
+| `leesh verify check --python-tests [paths...] [--function NAME] [--report FILE]` | Prove assertions over [supported test domains](python-test-domains.md) | Yes |
+| `leesh verify mutate --python-tests [paths...] [--function NAME] [--fail-on-survivor]` | Keep assertions fixed and mutate the implementation under test | Yes |
+| `leesh verify diff MODULE --allow-exec [--function NAME] [--samples N]` | Compare trusted Python with its compiled model using the Python CLI | Yes |
+| `leesh verify state MODEL --allow-exec [--retries N] [--check-idempotency]` | Check [bounded schedules](verify-state.md) with the Python CLI | No, uses TLC |
 | `leesh verify mutate [paths...] [--max-mutants N] [--fail-on-survivor]` | Run IR-level spec mutation testing to catch weak or under-constrained contracts | Yes |
 | `leesh verify setup [--force]` | Download, SHA-256 verify, and cache pinned self-contained Dafny `4.11.0` | No |
 
