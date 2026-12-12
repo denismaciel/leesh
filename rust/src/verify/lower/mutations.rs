@@ -123,18 +123,52 @@ fn bucket_append(stmt: &py::Stmt) -> Option<(&py::Expr, &py::Expr, &py::Expr)> {
 // A fresh map begins empty. After each complete append every bucket is
 // nonempty. Prove this at loop entry and every backedge, including nested
 // loops and branches that skip the append.
-pub(super) fn bucket_invariants(
+pub(super) fn map_invariants(
     stmt: &py::Stmt,
     env: &LocalEnv,
 ) -> std::collections::BTreeSet<String> {
     struct Groups<'a> {
         env: &'a LocalEnv,
+        counters: HashMap<&'a str, &'a str>,
         checks: std::collections::BTreeSet<String>,
     }
-    impl<'a> Visitor<'a> for Groups<'_> {
+    impl<'a> Visitor<'a> for Groups<'a> {
         fn visit_expr(&mut self, _: &'a py::Expr) {}
 
         fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+            // A read with a zero default followed by an increment suggests
+            // a counter. Dafny still checks every write and the initial map.
+            if let py::Stmt::Assign(a) = stmt
+                && let [target] = a.targets.as_slice()
+            {
+                if let Some(local) = name(target)
+                    && let py::Expr::Call(call) = a.value.as_ref()
+                    && let py::Expr::Attribute(attr) = call.func.as_ref()
+                    && attr.attr.as_str() == "get"
+                    && let Some(map) = name(&attr.value)
+                    && let [_, py::Expr::NumberLiteral(n)] = call.arguments.args.as_ref()
+                    && let py::Number::Int(i) = &n.value
+                    && i.as_i64() == Some(0)
+                {
+                    self.counters.insert(local, map);
+                }
+                if let py::Expr::Subscript(slot) = target
+                    && let Some(map) = name(&slot.value)
+                    && let py::Expr::BinOp(sum) = a.value.as_ref()
+                    && sum.op == py::Operator::Add
+                    && let Some(local) = name(&sum.left)
+                    && self.counters.get(local) == Some(&map)
+                    && let py::Expr::NumberLiteral(n) = sum.right.as_ref()
+                    && let py::Number::Int(i) = &n.value
+                    && i.as_i64() == Some(1)
+                    && let Some((var, Type::Map(_, value))) = self.env.vars.get(map)
+                    && matches!(value.as_ref(), Type::Int)
+                {
+                    self.checks.insert(format!(
+                        "forall counter'key :: counter'key in {var} ==> 0 <= {var}[counter'key]"
+                    ));
+                }
+            }
             if let Some((map, _, _)) = bucket_append(stmt)
                 && let Some(id) = name(map)
                 && let Some((var, Type::Map(..))) = self.env.vars.get(id)
@@ -149,6 +183,7 @@ pub(super) fn bucket_invariants(
     }
     let mut groups = Groups {
         env,
+        counters: Default::default(),
         checks: Default::default(),
     };
     groups.visit_stmt(stmt);

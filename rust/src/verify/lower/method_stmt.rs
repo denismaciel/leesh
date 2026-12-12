@@ -1443,7 +1443,7 @@ impl Lowerer {
                 let inferred = inferred_invariants(before, cond, body).unwrap_or_default();
                 let row = row_length(before, body);
                 let buckets = if self.python_mode {
-                    mutations::bucket_invariants(stmt, env)
+                    mutations::map_invariants(stmt, env)
                 } else {
                     Default::default()
                 };

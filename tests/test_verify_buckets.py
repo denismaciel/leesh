@@ -138,3 +138,19 @@ if key in groups:
     assert len(groups[key]) > 0""",
     )
     assert status == 0 and "PASS" in output, output
+
+
+@pytest.mark.parametrize("initial", ["{}", "{key: -1}"])
+def test_counter_invariant_must_hold_at_entry(project: Project, initial: str) -> None:
+    status, output = verify(
+        project,
+        f"""counts: dict[int, int] = {initial}
+for value in values:
+    count = counts.get(value, 0)
+    assert count >= 0
+    counts[value] = count + 1""",
+    )
+    if initial == "{}":
+        assert status == 0 and "PASS" in output, output
+    else:
+        assert status == 1 and "invariant" in output, output
