@@ -118,7 +118,9 @@ impl Lowerer {
         else {
             return Err(self.err_node(module, range, "unresolved callback scope"));
         };
-        scope.visit_stmt(owner);
+        // The enclosing top-level name is a module binding. Walk its
+        // contents to collect only the bindings introduced inside it.
+        visitor::walk_stmt(&mut scope, owner);
         Ok(scope)
     }
 

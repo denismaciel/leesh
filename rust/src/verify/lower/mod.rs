@@ -59,12 +59,13 @@ mod method_stmt;
 mod mutations;
 mod nested;
 mod object_returns;
-mod optional;
 mod order;
+mod parser;
 mod patterns;
 mod results;
 mod selection;
 mod sequence_class;
+mod sequence_parser;
 mod sort;
 mod specialize;
 pub use selection::Selection;
@@ -257,6 +258,7 @@ struct Lowerer {
     const_types: HashMap<String, Type>,
     const_registered: HashSet<(String, String)>,
     total_enum_maps: HashMap<String, (String, Type)>,
+    tuple_parser_calls: HashSet<(String, ruff_text_size::TextRange)>,
     fn_meta: HashMap<(String, String), FnMeta>,
     fn_is_method_cache: HashMap<(String, String), bool>,
     class_method_is_method_cache: HashMap<(String, usize, String), bool>,
@@ -307,6 +309,7 @@ impl Lowerer {
             const_types: HashMap::new(),
             const_registered: HashSet::new(),
             total_enum_maps: HashMap::new(),
+            tuple_parser_calls: HashSet::new(),
             fn_meta: HashMap::new(),
             fn_is_method_cache: HashMap::new(),
             class_method_is_method_cache: HashMap::new(),
@@ -1660,6 +1663,10 @@ impl Lowerer {
                 module: def_mod,
                 stmt_idx: def_idx,
             }) = self.loader.resolve_symbol(module, &callee)?
+                // A checked choice call compiles to an expression. Its internal
+                // search loop need not force a recursive parser into a method.
+                && !(self.python_mode && self_class.is_some()
+                    && matches!(&self.loader.get(&def_mod).stmts[def_idx], py::Stmt::FunctionDef(f) if choice::search(f)))
                 && self.compute_is_method(&def_mod, &callee, def_idx, visiting)?
             {
                 return Ok(true);

@@ -48,6 +48,13 @@ impl Lowerer {
         value: &Expr,
     ) -> Option<SequenceClass> {
         use SequenceClass::*;
+        if let Some(path) = expr_path(source)
+            && let Some(v) = env.narrowed_variant.get(&path)
+            && v.union_name == "PyObject"
+            && v.ctor_name == "PyList"
+        {
+            return Some(List);
+        }
         match source {
             py::Expr::List(_) | py::Expr::ListComp(_) => Some(List),
             py::Expr::Tuple(_) => Some(Tuple),
@@ -82,6 +89,15 @@ impl Lowerer {
                 self.sequence_class(module, env, &s.value, value)
             }
             py::Expr::Call(c) => {
+                // Inlined sequence parsers return tuple(generator), so the
+                // expression no longer has a call signature to consult.
+                if !self.tuple_parser_calls.is_empty()
+                    && self
+                        .tuple_parser_calls
+                        .contains(&(module.to_owned(), c.range()))
+                {
+                    return Some(Tuple);
+                }
                 if self.python_mode
                     && matches!(value, Expr::SeqLit(_))
                     && self

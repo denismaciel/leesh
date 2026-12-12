@@ -34,7 +34,7 @@ impl Lowerer {
             return self.finilei_enum(module, call, env, line);
         }
         if self.python_mode
-            && let Some(result) = self.optional_call(module, call, env, line)?
+            && let Some(result) = self.parser_call(module, call, env, line)?
         {
             return Ok(result);
         }

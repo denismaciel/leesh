@@ -7,7 +7,7 @@ fn identifier(expr: &py::Expr) -> Option<&str> {
     expr.as_name_expr().map(|n| n.id.as_str())
 }
 
-fn search(f: &py::StmtFunctionDef) -> bool {
+pub(super) fn search(f: &py::StmtFunctionDef) -> bool {
     let params = &f.parameters;
     let [raw, options] = params.args.as_slice() else {
         return false;
