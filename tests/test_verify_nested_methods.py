@@ -103,3 +103,34 @@ def test_selected_branch_and_iteration_still_need_proofs(project: Project, body:
 def test_unsupported_paths_stay_blocked(project: Project, body: str) -> None:
     output = verify(project, body)
     assert "BLOCKED " in output, output
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return render(len(\n    threatening(0)\n))",
+        'if threatening(0):\n    return "yes"\nreturn "no"',
+        'unused = len(threatening(0))\nreturn ""',
+    ],
+)
+def test_eager_result_is_checked_before_projection(project: Project, body: str) -> None:
+    output = verify(project, body)
+    assert "FAIL " in output and "assertion might not hold" in output, output
+    code = next((project.root / "out").rglob("outer.dfy.gen")).read_text()
+    line = HELPERS.count("\n") + 2 + body[: body.index("threatening(")].count("\n")
+    assert f"core.py:{line}" in output, output
+    call = code.index(":= threatening(0)")
+    check = code.index(".Ok?", call)
+    value = code.index(".value", check)
+    assert call < check < value
+    assert code.count(":= threatening(0)") == 1
+    assert "assert " in code[call:check]
+    assert "assume " not in code
+
+
+def test_nested_result_stays_inside_guarded_statement(project: Project) -> None:
+    output = verify(
+        project,
+        'if len(xs) < 0:\n    return render(len(threatening(0)))\nreturn ""',
+    )
+    assert "PASS " in output, output

@@ -10,6 +10,7 @@ struct Lift<'a> {
     module: &'a str,
     env: &'a mut LocalEnv,
     out: &'a mut Vec<Stmt>,
+    eager: bool,
 }
 
 impl Lowerer {
@@ -62,6 +63,7 @@ impl Lowerer {
                 module,
                 env,
                 out,
+                eager: true,
             }
             .visit(expr, lift_root)?;
         }
@@ -211,7 +213,9 @@ impl Lift<'_> {
                     return Ok(false);
                 };
                 self.lower.loader.get(self.module).require_unique(&name)?;
-                if matches!(ty, Type::Result(..) | Type::Unit) {
+                if ty == Type::Unit
+                    || matches!(&ty, Type::Result(ok, _) if !self.eager || matches!(**ok, Type::Unit | Type::NoneOnly | Type::Result(..)))
+                {
                     return Err(self.lower.err_node(
                         self.module,
                         range,
@@ -223,17 +227,44 @@ impl Lift<'_> {
                 let var = self
                     .lower
                     .fresh_local_name(self.env, &format!("nested'{}", range.start().to_usize()));
-                self.env.insert_method_var(var.clone(), var.clone(), ty);
+                let result = if matches!(ty, Type::Result(..)) {
+                    format!("result'{var}")
+                } else {
+                    var.clone()
+                };
                 self.out.push(Stmt::Located(
                     self.lower.loc_at(self.module, line),
                     Box::new(Stmt::MethodCallAssign {
-                        var: var.clone(),
+                        var: result.clone(),
                         declare: true,
                         receiver: receiver.map(Box::new),
                         callee,
                         args,
                     }),
                 ));
+                // Keep success as a separate proof obligation, even when
+                // the enclosing expression discards or folds away the value.
+                let ty = if let Type::Result(ok, _) = ty {
+                    self.out.push(Stmt::Located(
+                        self.lower.loc_at(self.module, line),
+                        Box::new(Stmt::Assert(format!("{result}.Ok?"))),
+                    ));
+                    self.out.push(Stmt::Located(
+                        self.lower.loc_at(self.module, line),
+                        Box::new(Stmt::VarDecl {
+                            var: var.clone(),
+                            ty: Some((*ok).clone()),
+                            val: Expr::FieldAccess {
+                                target: Box::new(Expr::Var(result)),
+                                field: "value".into(),
+                            },
+                        }),
+                    ));
+                    *ok
+                } else {
+                    ty
+                };
+                self.env.insert_method_var(var.clone(), var.clone(), ty);
                 *expr = py::Expr::Name(py::ExprName {
                     node_index: Default::default(),
                     range,
@@ -280,6 +311,7 @@ impl Lift<'_> {
             module: self.module,
             env: &mut env,
             out: &mut body,
+            eager: false,
         }
         .visit(expr, true)?;
         let (value, ty) = self.lower.lower_expr(self.module, expr, &env, None)?;
