@@ -310,3 +310,24 @@ def test_present_mapping_entry_can_still_be_none(project: Project) -> None:
         """),
         valid=False,
     )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_boxed_scalars_keep_tags_and_nullable_payloads(project: Project, valid: bool) -> None:
+    verify(
+        project,
+        textwrap.dedent(f"""\
+        def row(n: int | None, text: str, ok: bool) -> dict[str, object]:
+            return {{"a": n, "b": text, "c": ok, "d": None}}
+
+        def check(n: int | None, text: str, ok: bool) -> None:
+            data = row(n, text, ok)
+            assert (data["a"] is None) == (n is None)
+            assert isinstance(data["b"], str)
+            assert isinstance(data["c"], bool)
+            assert data["d"] is None
+            if n is not None:
+                assert {"not " if valid else ""}isinstance(data["a"], bool)
+        """),
+        valid=valid,
+    )

@@ -1525,6 +1525,45 @@ impl Lowerer {
         if actual == expected {
             return Ok(expr);
         }
+        // Preserve the runtime tag at object-valued returns and in
+        // heterogeneous records. An optional scalar has two possible tags.
+        if self.python_mode && matches!(expected, Type::Opaque(n) if n == "PyObject") {
+            let wrap = |tag: &str, args| Expr::UnionWrap {
+                union_name: "PyObject".into(),
+                ctor_name: tag.into(),
+                qualified: true,
+                args,
+            };
+            let null = || wrap("PyNull", vec![]);
+            if matches!(expr, Expr::NoneLit) {
+                return Ok(null());
+            }
+            if let Type::Option(inner) = actual {
+                let name = "boxed'value";
+                let v = Expr::Var(name.into());
+                let present = self.coerce_expr(
+                    Expr::OptionValue(Box::new(v.clone())),
+                    inner,
+                    expected,
+                    line,
+                )?;
+                return Ok(Expr::Let {
+                    var: name.into(),
+                    val: Box::new(expr),
+                    body: Box::new(Expr::If {
+                        cond: Box::new(Expr::OptionIsSome(Box::new(v))),
+                        then_br: Box::new(present),
+                        else_br: Box::new(null()),
+                    }),
+                });
+            }
+            match actual {
+                Type::Str => return Ok(wrap("PyText", vec![expr])),
+                Type::Bool => return Ok(wrap("PyBool", vec![expr])),
+                Type::Int => return Ok(wrap("PyInteger", vec![expr])),
+                _ => {}
+            }
+        }
         // Int -> Real promotion
         if *actual == Type::Int && *expected == Type::Real {
             return Ok(Expr::IntToReal(Box::new(expr)));

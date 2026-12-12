@@ -2397,6 +2397,9 @@ pub fn scan_stmts_prelude(stmts: &[Stmt], p: &mut PreludeNeeds) {
 }
 
 pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
+    if matches!(expr, Expr::UnionWrap {union_name,..} if union_name=="PyObject") {
+        p.record_opaque("PyObject");
+    }
     if let Expr::Call { callee, .. } = expr {
         match callee.as_str() {
             "PyAscii" => p.ascii = true,

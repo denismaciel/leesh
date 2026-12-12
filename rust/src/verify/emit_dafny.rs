@@ -676,7 +676,7 @@ impl Emitter {
             if p.python_proof && opaque == "PyObject" {
                 // Keep the domain open: arbitrary other values have no modeled
                 // operations, and are never projected onto a scalar payload.
-                self.emit_line("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyList(py_list: seq<PyObject>) | PyNull | PyOther(py_identity: int)");
+                self.emit_line("  datatype PyObject = PyText(py_text: string) | PyBool(py_bool: bool) | PyInteger(py_int: int) | PyList(py_list: seq<PyObject>) | PyNull | PyOther(py_identity: int)");
             } else {
                 self.emit_line(format!("  type {opaque}(==, !new)"));
             }
