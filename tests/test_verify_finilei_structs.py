@@ -179,7 +179,7 @@ def test_complete_option_input_for_unsupported_body(
 ) -> None:
     source, errors = translate(
         adapter,
-        RULES + f"\npub def unsupported({parameter}) -> Int:\n    5 % 3\n",
+        RULES + f"\npub def unsupported({parameter}, divisor: Int) -> Int:\n    5 % divisor\n",
     )
     assert "unsupported:" in errors and "def unsupported(" not in source
     assert ("class FiniSomeFiniRecord" in source) == available

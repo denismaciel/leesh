@@ -37,6 +37,39 @@ impl Model {
         name
     }
 
+    // Finilei parses arbitrary-precision integers. Fold a strict prefix
+    // and reserve -1 for an invalid *unsigned* magnitude. Reject a lone
+    // minus before applying the sign, so a valid -1 remains distinguishable.
+    pub fn parse_int(&mut self, text: &str) -> String {
+        let some = self.wrapper("Some", "value", "int");
+        let none = self.wrapper("Nothing", "", "");
+        self.declarations
+            .entry("FiniFoldParseInt".into())
+            .or_insert_with(|| {
+                format!(
+                    "def FiniFoldDigits(digits: str, /) -> int:
+    if len(digits) == 0:
+        return -1
+    digit = ord(digits[len(digits) - 1]) - 48
+    if digit < 0 or digit > 9:
+        return -1
+    if len(digits) == 1:
+        return digit
+    prefix = FiniFoldDigits(digits[:len(digits) - 1])
+    return -1 if prefix < 0 else prefix * 10 + digit
+def FiniFoldParseInt(text: str, /) -> {some} | {none}:
+    negative = len(text) > 0 and text[0] == '-'
+    digits = text[1:] if negative else text
+    value = FiniFoldDigits(digits)
+    if value < 0:
+        return {none}()
+    return {some}(-value if negative else value)
+"
+                )
+            });
+        format!("FiniFoldParseInt({text})")
+    }
+
     pub fn render(&self) -> String {
         let mut text = String::from(
             "from __future__ import annotations\nfrom dataclasses import dataclass\nfrom enum import Enum\n",

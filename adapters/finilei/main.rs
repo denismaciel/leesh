@@ -115,6 +115,7 @@ impl Translator<'_> {
             (NativeId::TextStartsWith, [Code(text), Code(prefix)]) => {
                 format!("({text}).startswith({prefix})")
             }
+            (NativeId::TextParseInt, [Code(text)]) => self.model.parse_int(text),
             (NativeId::TextLength, [Code(s)]) => format!("len({s})"),
             (NativeId::TextChars, [Code(s)]) => return Ok(Chars(s.clone())),
             (NativeId::TextJoin, [xs, Code(sep)]) => {
@@ -402,6 +403,18 @@ impl Translator<'_> {
                         "({} {a})",
                         if matches!(op, Op::Not) { "not" } else { "-" }
                     ))
+                }
+                Op::ModInt => {
+                    let divisor = frame.pop()?.code()?;
+                    let dividend = frame.pop()?.code()?;
+                    // Positive literal moduli are total, even if an enclosing
+                    // Finilei expression discards the result.
+                    if !divisor.bytes().all(|b| b.is_ascii_digit())
+                        || !divisor.bytes().any(|b| b != b'0')
+                    {
+                        return Err("unsupported non-positive or dynamic modulus".into());
+                    }
+                    Code(format!("({dividend} % {divisor})"))
                 }
                 Op::Eq
                 | Op::Ne
