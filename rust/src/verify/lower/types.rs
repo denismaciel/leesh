@@ -796,6 +796,16 @@ impl Lowerer {
             && non_none
                 .iter()
                 .any(|ty| matches!(ty, Type::Seq(_) | Type::Map(_, _)));
+        self.intern_union(non_none, preferred_name, concrete_containers, has_none)
+    }
+
+    pub(super) fn intern_union(
+        &mut self,
+        non_none: Vec<Type>,
+        preferred_name: Option<String>,
+        concrete_containers: bool,
+        has_none: bool,
+    ) -> Result<Type, VerifyError> {
         let base = match non_none.len() {
             0 => return Ok(Type::NoneOnly),
             1 => non_none.into_iter().next().unwrap(),

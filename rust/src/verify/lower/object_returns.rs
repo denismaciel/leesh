@@ -142,6 +142,21 @@ impl Lowerer {
         function: &py::StmtFunctionDef,
         params: &[FnParamMeta],
     ) -> Result<Option<Type>, VerifyError> {
+        self.infer_returns(module, function, params, &mut 32)
+    }
+
+    fn infer_returns(
+        &mut self,
+        module: &str,
+        function: &py::StmtFunctionDef,
+        params: &[FnParamMeta],
+        budget: &mut usize,
+    ) -> Result<Option<Type>, VerifyError> {
+        // Count every helper descent, including repeated calls and cycles.
+        if *budget == 0 {
+            return Ok(None);
+        }
+        *budget -= 1;
         let mut returns = Returns::default();
         returns.visit_body(&function.body);
         returns.locals.extend(
@@ -152,25 +167,52 @@ impl Lowerer {
         );
         let mut inferred = None;
         let mut nullable = false;
-        for ret in &returns.values {
-            let Some(expr) = ret.value.as_deref() else {
-                return Ok(None);
+        let Some(mut pending) = returns
+            .values
+            .iter()
+            .map(|r| r.value.as_deref())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        while let Some(expr) = pending.pop() {
+            let expr = if let py::Expr::Name(n) = expr {
+                returns
+                    .aliases
+                    .get(n.id.as_str())
+                    .copied()
+                    .flatten()
+                    .unwrap_or(expr)
+            } else {
+                expr
             };
+            if let py::Expr::If(i) = expr {
+                pending.extend([i.body.as_ref(), i.orelse.as_ref()]);
+                continue;
+            }
             if matches!(expr, py::Expr::NoneLiteral(_)) {
                 nullable = true;
                 continue;
             }
             let ty = if let Some(value) = self.projected_return(expr, params, &returns) {
                 value
-            } else if let Some(ty) = self.return_candidate(module, expr, &returns.locals)? {
+            } else if let Some(ty) =
+                self.return_candidate(module, expr, &returns.locals, params, budget)?
+            {
                 ty
             } else {
                 return Ok(None);
             };
-            if inferred.as_ref().is_some_and(|prev| prev != &ty) {
-                return Ok(None);
+            if let Some(prev) = &inferred
+                && prev != &ty
+            {
+                let Some(pair) = self.paired_finilei_options(prev, &ty)? else {
+                    return Ok(None);
+                };
+                inferred = Some(pair);
+            } else {
+                inferred = Some(ty);
             }
-            inferred = Some(ty);
         }
         Ok(inferred.map(|ty| {
             if nullable && !matches!(ty, Type::Option(_) | Type::NoneOnly) {
@@ -186,15 +228,10 @@ impl Lowerer {
         module: &str,
         expr: &py::Expr,
         locals: &HashSet<&str>,
+        params: &[FnParamMeta],
+        budget: &mut usize,
     ) -> Result<Option<Type>, VerifyError> {
         let target = match expr {
-            py::Expr::If(i) => {
-                let left = self.return_candidate(module, &i.body, locals)?;
-                if left.is_some() && left == self.return_candidate(module, &i.orelse, locals)? {
-                    return Ok(left);
-                }
-                return Ok(None);
-            }
             py::Expr::Call(c) => c.func.as_ref(),
             py::Expr::Attribute(a) => a.value.as_ref(),
             _ => return Ok(None),
@@ -205,6 +242,53 @@ impl Lowerer {
         let root = path.split('.').next().unwrap_or_default();
         if locals.contains(root) {
             return Ok(None);
+        }
+        if let (py::Expr::Call(call), py::Expr::Attribute(attr)) = (expr, target)
+            && matches!(attr.attr.as_str(), "Some" | "Nothing")
+            && matches!(attr.value.as_ref(), py::Expr::Name(_))
+        {
+            self.resolve_finilei(module, root)?;
+            if let Some(path) = self
+                .loader
+                .get(module)
+                .module_imports
+                .get(root)
+                .filter(|p| p.starts_with("fini'"))
+                .cloned()
+            {
+                let class = match (attr.attr.as_str(), call.arguments.args.as_ref()) {
+                    ("Nothing", []) => "FiniNothing".to_string(),
+                    ("Some", [arg]) => {
+                        let ty = match arg {
+                            py::Expr::Name(n) => params
+                                .iter()
+                                .find(|p| p.py_name == n.id.as_str())
+                                .map(|p| p.ty.clone()),
+                            py::Expr::Call(c) if matches!(c.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="str") => {
+                                Some(Type::Str)
+                            }
+                            py::Expr::Call(c) if matches!(c.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="int") => {
+                                Some(Type::Int)
+                            }
+                            _ => self.return_candidate(module, arg, locals, params, budget)?,
+                        };
+                        let Some(ty) = ty else { return Ok(None) };
+                        let payload = match &ty {
+                            Type::Option(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        let Some(name) = self.finilei_some_class(&path, payload) else {
+                            return Ok(None);
+                        };
+                        name
+                    }
+                    _ => return Ok(None),
+                };
+                let Some(&idx) = self.loader.get(&path).classes.get(&class) else {
+                    return Ok(None);
+                };
+                return self.register_class_type(&path, idx).map(Some);
+            }
         }
         let symbol = match target {
             py::Expr::Name(n) => {
@@ -236,6 +320,10 @@ impl Lowerer {
                 let Some(py::Expr::Name(n)) = f.returns.as_deref() else {
                     return Ok(None);
                 };
+                if n.id.as_str() == "object" {
+                    let f = f.clone();
+                    return self.infer_returns(&source, &f, &[], budget);
+                }
                 let name = n.id.to_string();
                 self.loader.get(&source).require_unique(&name)?;
                 self.loader.resolve_symbol(&source, &name)?

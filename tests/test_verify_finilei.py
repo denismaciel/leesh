@@ -400,3 +400,66 @@ def test_closed_callback_on_fixed_list(project: Project, wrong: bool) -> None:
     """
     output = check(project, source.replace("a or b", "a and b") if wrong else source)
     assert ("1 failed" if wrong else "1 passed") in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("wrong", [False, True])
+def test_optional_helper_returns(project: Project, wrong: bool) -> None:
+    source = """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def option(value: object) -> object:
+            return rules.Nothing() if value is None else rules.Some(value)
+
+        def label(flag: bool) -> object:
+            if flag:
+                result: object = rules.TooShort()
+                return result
+            return rules.Unused()
+
+        def optional_label(flag: bool, missing: bool) -> object:
+            if missing:
+                return rules.Nothing()
+            return rules.Some(label(flag))
+
+        def present(flag: bool, missing: bool) -> bool:
+            value = optional_label(flag, missing)
+            if isinstance(value, rules.Some):
+                return value.value == rules.TooShort()
+            return False
+
+        def test_option(a: str | None, b: str) -> None:
+            assert rules.matches(option(a), b) == (a == b)
+
+        def test_label(flag: bool, missing: bool) -> None:
+            assert present(flag, missing) == (flag and not missing)
+    """
+    if wrong:
+        source = source.replace("a == b", "a != b").replace("and not missing", "and missing")
+    output = check(project, source)
+    assert ("2 failed" if wrong else "2 passed") in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("reachable", [True, False])
+def test_option_keeps_payload_exception_check(project: Project, reachable: bool) -> None:
+    source = """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def label(flag: bool) -> object:
+            if flag:
+                raise ValueError("unavailable")
+            return rules.Unused()
+
+        def wrapped(flag: bool) -> object:
+            if flag:
+                return rules.Nothing()
+            return rules.Some(label(flag))
+
+        def test_wrapped(flag: bool) -> None:
+            assert isinstance(wrapped(flag), rules.Nothing) == flag
+    """
+    output = check(project, source.replace("label(flag)", "label(True)") if reachable else source)
+    assert ("1 failed" if reachable else "1 passed") in output, output

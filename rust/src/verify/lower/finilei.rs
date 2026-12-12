@@ -180,6 +180,60 @@ impl Lowerer {
         Ok(())
     }
 
+    pub(in super::super) fn finilei_some_class(&self, path: &str, ty: &Type) -> Option<String> {
+        let tag = match ty {
+            Type::Str => "str",
+            Type::Int => "int",
+            Type::Bool => "bool",
+            Type::Enum(name) | Type::Dataclass(name) => {
+                let (module, idx) = if matches!(ty, Type::Enum(_)) {
+                    let m = self.enum_meta.get(name)?;
+                    (&m.module, m.class_stmt_idx)
+                } else {
+                    let m = self.dataclass_meta.get(name)?;
+                    (&m.module, m.class_stmt_idx)
+                };
+                if module != path {
+                    return None;
+                }
+                let py::Stmt::ClassDef(c) = &self.loader.get(path).stmts[idx] else {
+                    return None;
+                };
+                c.name.as_str()
+            }
+            _ => return None,
+        };
+        Some(format!("FiniSome{tag}"))
+    }
+
+    pub(in super::super) fn paired_finilei_options(
+        &mut self,
+        left: &Type,
+        right: &Type,
+    ) -> Result<Option<Type>, VerifyError> {
+        let (Type::Dataclass(a), Type::Dataclass(b)) = (left, right) else {
+            return Ok(None);
+        };
+        let (Some(a), Some(b)) = (self.dataclass_meta.get(a), self.dataclass_meta.get(b)) else {
+            return Ok(None);
+        };
+        if a.module != b.module || !a.module.starts_with("fini'") {
+            return Ok(None);
+        }
+        let pm = self.loader.get(&a.module);
+        let (py::Stmt::ClassDef(x), py::Stmt::ClassDef(y)) =
+            (&pm.stmts[a.class_stmt_idx], &pm.stmts[b.class_stmt_idx])
+        else {
+            return Ok(None);
+        };
+        let variants = match (x.name.as_str(), y.name.as_str()) {
+            ("FiniNothing", n) if n.starts_with("FiniSome") => vec![right.clone(), left.clone()],
+            (n, "FiniNothing") if n.starts_with("FiniSome") => vec![left.clone(), right.clone()],
+            _ => return Ok(None),
+        };
+        self.intern_union(variants, None, false, false).map(Some)
+    }
+
     pub(in super::super) fn finilei_option(
         &mut self,
         module: &str,
@@ -219,22 +273,11 @@ impl Lowerer {
         let (class, values, types) = match (ctor, args.args.as_ref()) {
             ("Nothing", []) => ("FiniNothing".to_string(), vec![], vec![]),
             ("Some", [arg]) => {
-                let (expr, ty) = self.lower_expr(module, arg, env, None)?;
-                let tag = match &ty {
-                    Type::Str => "str",
-                    Type::Bool => "bool",
-                    Type::Int => "int",
-                    Type::Enum(name) if self.enum_meta[name].module == path => {
-                        let py::Stmt::ClassDef(c) =
-                            &self.loader.get(&path).stmts[self.enum_meta[name].class_stmt_idx]
-                        else {
-                            return Ok(None);
-                        };
-                        c.name.as_str()
-                    }
-                    _ => return Ok(None),
+                let (expr, ty) = self.lower_bound_value(module, arg, env, None, None)?;
+                let Some(class) = self.finilei_some_class(&path, &ty) else {
+                    return Ok(None);
                 };
-                (format!("FiniSome{tag}"), vec![expr], vec![ty])
+                (class, vec![expr], vec![ty])
             }
             _ => return Ok(None),
         };
