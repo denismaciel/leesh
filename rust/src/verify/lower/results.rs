@@ -2,6 +2,8 @@
 //! binding must either propagate its failure or prove the call succeeded.
 use super::*;
 
+mod errors;
+
 impl Lowerer {
     /// Only direct bindings, returns and their bound arguments use this path.
     /// In particular, do not introduce obligations inside arbitrary expressions

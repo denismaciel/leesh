@@ -229,6 +229,11 @@ impl Lowerer {
             Type::Dataclass(n) => n.clone(),
             other => other.dafny_name(),
         };
+        if self.python_mode
+            && let Some(error) = self.python_value_error(module, raise_stmt, env, &err_dc_name)?
+        {
+            return Ok(error);
+        }
         let msg_expr = match raise_stmt.exc.as_deref() {
             Some(py::Expr::Call(c)) if !c.arguments.args.is_empty() => {
                 let (e, ty) =

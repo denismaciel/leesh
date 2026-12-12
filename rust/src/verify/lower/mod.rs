@@ -1171,12 +1171,7 @@ impl Lowerer {
             let idx = self.dataclasses.len();
             self.dataclasses.push(DataclassDecl {
                 name: dafny_name.clone(),
-                fields: vec![DataclassField {
-                    name: "message".into(),
-                    py_name: "message".into(),
-                    ty: Type::Str,
-                    default: None,
-                }],
+                fields: self.error_fields(name),
                 methods: Vec::new(),
                 loc: None,
             });
@@ -1256,6 +1251,7 @@ impl Lowerer {
                             py::Expr::Name(n) => n.id.as_str().to_string(),
                             _ => "Exception".to_string(),
                         };
+                        let name = self.error_family(module, name)?;
                         if !out.contains(&name) {
                             out.push(name);
                         }

@@ -4077,11 +4077,11 @@ impl Lowerer {
                 ),
                 (
                     MatchPattern::Ctor("None".into()),
-                    Expr::Err(Box::new(Expr::DataclassCtor {
-                        type_name: "ValueError".into(),
-                        qualified: false,
-                        args: vec![Expr::StrLit(format!("invalid {enum_name}"))],
-                    })),
+                    self.value_error(
+                        "builtins.ValueError".into(),
+                        Some(Expr::StrLit(format!("invalid {enum_name}"))),
+                        Vec::new(),
+                    ),
                 ),
             ],
         };

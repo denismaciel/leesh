@@ -1,0 +1,479 @@
+//! Preserve the concrete ValueError class and constructor arguments while
+//! propagating subclasses through a caller with a ValueError result.
+use super::*;
+use py::comparable::ComparableStmt;
+
+struct Exception {
+    class: String,
+    payload: Payload,
+}
+
+enum Payload {
+    Message,
+    Pairs,
+    Enum(Box<EnumPayload>),
+}
+
+// Only evaluate a closed constructor over a statically known string enum.
+// Preserve both enum identity and value, including when two members select
+// the same message.
+struct EnumPayload {
+    module: String,
+    index: usize,
+    class: String,
+    field: String,
+    members: HashMap<String, String>,
+    expected: String,
+    yes: String,
+    no: String,
+}
+
+fn enum_members(module: &ParsedModule, index: usize) -> Option<HashMap<String, String>> {
+    let py::Stmt::ClassDef(c) = &module.stmts[index] else {
+        return None;
+    };
+    let [py::Expr::Name(base)] = c.bases() else {
+        return None;
+    };
+    let base = base.id.as_str();
+    module.require_unique(base).ok()?;
+    let import = module.imports.get(base)?;
+    if import.module != "enum"
+        || !matches!(import.name.as_str(), "StrEnum" | "Enum")
+        || !c.keywords().is_empty()
+        || !c.decorator_list.is_empty()
+        || c.type_params.is_some()
+    {
+        return None;
+    }
+    let mut members = HashMap::new();
+    let mut values = HashSet::new();
+    for stmt in &c.body {
+        if is_docstring_stmt(stmt) {
+            continue;
+        }
+        let py::Stmt::Assign(a) = stmt else {
+            return None;
+        };
+        let ([py::Expr::Name(name)], py::Expr::StringLiteral(value)) =
+            (a.targets.as_slice(), a.value.as_ref())
+        else {
+            return None;
+        };
+        let name = name.id.as_str();
+        let value = value.value.to_str();
+        if name.starts_with('_')
+            || name == "mro"
+            || !values.insert(value)
+            || members.insert(name.into(), value.into()).is_some()
+        {
+            return None;
+        }
+    }
+    Some(members)
+}
+
+fn enum_constructor(module: &ParsedModule, stmt: &py::Stmt) -> Option<EnumPayload> {
+    let py::Stmt::FunctionDef(f) = stmt else {
+        return None;
+    };
+    let params = &f.parameters;
+    let [this, param] = params.args.as_slice() else {
+        return None;
+    };
+    let py::Expr::Name(annotation) = param.parameter.annotation.as_deref()? else {
+        return None;
+    };
+    let class = annotation.id.as_str();
+    let arg = param.parameter.name.as_str();
+    if f.name.as_str() != "__init__"
+        || f.is_async
+        || f.type_params.is_some()
+        || !f.decorator_list.is_empty()
+        || !matches!(f.returns.as_deref(), None | Some(py::Expr::NoneLiteral(_)))
+        || !params.posonlyargs.is_empty()
+        || !params.kwonlyargs.is_empty()
+        || params.vararg.is_some()
+        || params.kwarg.is_some()
+        || this.parameter.name.as_str() != "self"
+        || this.parameter.annotation.is_some()
+        || this.default.is_some()
+        || param.default.is_some()
+        || matches!(arg, "self" | "super" | "__class__")
+        || matches!(class, "self" | "super")
+        || class.starts_with("__")
+        || class == arg
+    {
+        return None;
+    }
+    let [py::Stmt::Assign(store), py::Stmt::Expr(init)] = f.body.as_slice() else {
+        return None;
+    };
+    let [py::Expr::Attribute(field)] = store.targets.as_slice() else {
+        return None;
+    };
+    let attr = field.attr.as_str();
+    if attr.starts_with('_')
+        || matches!(attr, "args" | "add_note" | "with_traceback")
+        || expr_path(&field.value).as_deref() != Some("self")
+        || expr_path(&store.value).as_deref() != Some(arg)
+    {
+        return None;
+    }
+    let py::Expr::Call(call) = init.value.as_ref() else {
+        return None;
+    };
+    let py::Expr::Attribute(method) = call.func.as_ref() else {
+        return None;
+    };
+    let py::Expr::Call(parent) = method.value.as_ref() else {
+        return None;
+    };
+    if method.attr.as_str() != "__init__"
+        || expr_path(&parent.func).as_deref() != Some("super")
+        || !parent.arguments.is_empty()
+        || !call.arguments.keywords.is_empty()
+    {
+        return None;
+    }
+    let [py::Expr::If(choice)] = call.arguments.args.as_ref() else {
+        return None;
+    };
+    let (py::Expr::Compare(test), py::Expr::StringLiteral(yes), py::Expr::StringLiteral(no)) = (
+        choice.test.as_ref(),
+        choice.body.as_ref(),
+        choice.orelse.as_ref(),
+    ) else {
+        return None;
+    };
+    let [left, py::Expr::Attribute(member)] = test.operands.as_ref() else {
+        return None;
+    };
+    if !matches!(test.ops.as_ref(), [py::CmpOp::Eq | py::CmpOp::Is])
+        || expr_path(left).as_deref() != Some(arg)
+        || expr_path(&member.value).as_deref() != Some(class)
+    {
+        return None;
+    }
+    module.require_unique(class).ok()?;
+    let index = *module.classes.get(class)?;
+    let members = enum_members(module, index)?;
+    members.get(member.attr.as_str())?;
+    Some(EnumPayload {
+        module: module.module_name.clone(),
+        index,
+        class: format!("{}.{class}", module.module_name),
+        field: attr.into(),
+        members,
+        expected: member.attr.to_string(),
+        yes: yes.value.to_str().into(),
+        no: no.value.to_str().into(),
+    })
+}
+
+fn builtin(module: &ParsedModule, name: &str) -> bool {
+    module.require_unique(name).is_ok()
+        && !module.functions.contains_key(name)
+        && !module.classes.contains_key(name)
+        && !module.constants.contains_key(name)
+        && !module.imports.contains_key(name)
+        && !module.module_imports.contains_key(name)
+        && !module.type_aliases.contains_key(name)
+}
+
+// Compare syntax trees, including the complete constructor body, not
+// textual snippets. Any extra calls, assignments or decorators are rejected.
+fn pair_constructor(stmt: &py::Stmt) -> bool {
+    let source = r#"def __init__(self, errors: tuple[tuple[str, str], ...]) -> None:
+    super().__init__("; ".join(f"{path}: {message}" if path else message for path, message in errors))
+    self.errors = errors
+"#;
+    let Ok(parsed) = ruff_python_parser::parse_module(source) else {
+        return false;
+    };
+    ComparableStmt::from(stmt) == ComparableStmt::from(&parsed.syntax().body[0])
+}
+
+fn literal_errors(expr: &py::Expr) -> Option<(Expr, Vec<Expr>)> {
+    let py::Expr::Tuple(items) = expr else {
+        return None;
+    };
+    let mut messages = Vec::new();
+    let mut details = Vec::new();
+    for item in &items.elts {
+        let py::Expr::Tuple(pair) = item else {
+            return None;
+        };
+        let [
+            py::Expr::StringLiteral(path),
+            py::Expr::StringLiteral(message),
+        ] = pair.elts.as_slice()
+        else {
+            return None;
+        };
+        let path = path.value.to_str();
+        let message = message.value.to_str();
+        messages.push(if path.is_empty() {
+            message.to_string()
+        } else {
+            format!("{path}: {message}")
+        });
+        details.push(Expr::TupleLit(vec![
+            Expr::StrLit(path.into()),
+            Expr::StrLit(message.into()),
+        ]));
+    }
+    Some((Expr::StrLit(messages.join("; ")), details))
+}
+
+impl Lowerer {
+    fn value_error_class(
+        &mut self,
+        module: &str,
+        name: &str,
+    ) -> Result<Option<Exception>, VerifyError> {
+        self.value_error_base(module, name, &mut HashSet::new())
+    }
+
+    fn value_error_base(
+        &mut self,
+        module: &str,
+        name: &str,
+        seen: &mut HashSet<(String, usize)>,
+    ) -> Result<Option<Exception>, VerifyError> {
+        let pm = self.loader.get(module);
+        if name == "ValueError" {
+            if !builtin(pm, name) {
+                return Err(VerifyError::new(format!("{module}: shadowed ValueError")));
+            }
+            return Ok(Some(Exception {
+                class: "builtins.ValueError".into(),
+                payload: Payload::Message,
+            }));
+        }
+        let Some(ResolvedSymbol::Class {
+            module: def,
+            stmt_idx,
+        }) = self.loader.resolve_symbol(module, name)?
+        else {
+            return Ok(None);
+        };
+        if !seen.insert((def.clone(), stmt_idx)) {
+            return Err(VerifyError::new(format!(
+                "{module}: cyclic exception hierarchy"
+            )));
+        }
+        let py::Stmt::ClassDef(c) = &self.loader.get(&def).stmts[stmt_idx] else {
+            unreachable!()
+        };
+        let [py::Expr::Name(base)] = c.bases() else {
+            return Err(self.err_node(
+                &def,
+                c.name.range(),
+                "unsupported exception hierarchy: expected a single named base such as ValueError",
+            ));
+        };
+        let base = base.id.to_string();
+        let Some(parent) = self.value_error_base(&def, &base, seen)? else {
+            return Ok(None);
+        };
+        let origin = self.loader.get(&def);
+        let py::Stmt::ClassDef(c) = &origin.stmts[stmt_idx] else {
+            unreachable!()
+        };
+        self.loader.get(module).require_unique(name)?;
+        origin.require_unique(c.name.as_str())?;
+        let unsupported = || {
+            self.err_node(
+                &def,
+                c.name.range(),
+                "unsupported ValueError subclass constructor",
+            )
+        };
+        if !c.keywords().is_empty() || !c.decorator_list.is_empty() || c.type_params.is_some() {
+            return Err(unsupported());
+        }
+        let mut payload = parent.payload;
+        for stmt in &c.body {
+            if matches!(stmt, py::Stmt::Pass(_)) || is_docstring_stmt(stmt) {
+                continue;
+            }
+            if !matches!(payload, Payload::Message) || !builtin(origin, "super") {
+                return Err(unsupported());
+            }
+            payload = if pair_constructor(stmt) {
+                Payload::Pairs
+            } else {
+                Payload::Enum(Box::new(
+                    enum_constructor(origin, stmt).ok_or_else(unsupported)?,
+                ))
+            };
+        }
+        Ok(Some(Exception {
+            class: format!("{def}.{}", c.name),
+            payload,
+        }))
+    }
+
+    pub(in crate::verify::lower) fn error_family(
+        &mut self,
+        module: &str,
+        name: String,
+    ) -> Result<String, VerifyError> {
+        if self.python_mode && self.value_error_class(module, &name)?.is_some() {
+            Ok("ValueError".into())
+        } else {
+            Ok(name)
+        }
+    }
+
+    pub(in crate::verify::lower) fn error_fields(&self, name: &str) -> Vec<DataclassField> {
+        let field = |name: &str, ty: Type| DataclassField {
+            name: name.into(),
+            py_name: name.into(),
+            ty,
+            default: None,
+        };
+        let mut fields = vec![field("message", Type::Str)];
+        if self.python_mode && name == "ValueError" {
+            fields.extend([
+                field("exception_class", Type::Str),
+                field("has_argument", Type::Bool),
+                field(
+                    "errors",
+                    Type::Seq(Box::new(Type::Tuple(vec![Type::Str, Type::Str]))),
+                ),
+                field(
+                    "enum_payload",
+                    Type::Option(Box::new(Type::Tuple(vec![Type::Str; 4]))),
+                ),
+            ]);
+        }
+        fields
+    }
+
+    pub(in crate::verify::lower) fn value_error(
+        &self,
+        class: String,
+        message: Option<Expr>,
+        details: Vec<Expr>,
+    ) -> Expr {
+        self.build_value_error(class, message, details, Expr::NoneLit)
+    }
+
+    fn build_value_error(
+        &self,
+        class: String,
+        message: Option<Expr>,
+        details: Vec<Expr>,
+        payload: Expr,
+    ) -> Expr {
+        let supplied = message.is_some();
+        let mut args = vec![message.unwrap_or_else(|| Expr::StrLit(String::new()))];
+        if self.python_mode {
+            args.extend([
+                Expr::StrLit(class),
+                Expr::BoolLit(supplied),
+                Expr::SeqLit(details),
+                payload,
+            ]);
+        }
+        Expr::Err(Box::new(Expr::DataclassCtor {
+            type_name: "ValueError".into(),
+            qualified: false,
+            args,
+        }))
+    }
+
+    pub(in crate::verify::lower) fn python_value_error(
+        &mut self,
+        module: &str,
+        raise: &py::StmtRaise,
+        env: &LocalEnv,
+        err_type: &str,
+    ) -> Result<Option<Expr>, VerifyError> {
+        let location = self.err_node(
+            module,
+            raise.range(),
+            "unsupported ValueError constructor or payload",
+        );
+        let bad = || location.clone();
+        let (target, args) = match raise.exc.as_deref() {
+            Some(py::Expr::Call(c)) => (c.func.as_ref(), Some(&c.arguments)),
+            Some(expr) => (expr, None),
+            None if err_type == "ValueError" => return Err(bad()),
+            None => return Ok(None),
+        };
+        let py::Expr::Name(n) = target else {
+            return Err(self.err_node(
+                module,
+                raise.range(),
+                "expected a named exception constructor",
+            ));
+        };
+        let name = n.id.as_str();
+        let Some(kind) = self.value_error_class(module, name)? else {
+            if err_type == "ValueError" {
+                return Err(bad());
+            }
+            return Ok(None);
+        };
+        if err_type != "ValueError"
+            || env.vars.contains_key(name)
+            || env.local_fns.contains_key(name)
+            || raise.cause.is_some()
+            || args.is_some_and(|a| !a.keywords.is_empty())
+        {
+            return Err(bad());
+        }
+        let args = args.map_or(&[][..], |a| a.args.as_ref());
+        let (message, details) = match (kind.payload, args) {
+            (Payload::Enum(spec), [py::Expr::Attribute(member)]) => {
+                let py::Expr::Name(base) = member.value.as_ref() else {
+                    return Err(bad());
+                };
+                let alias = base.id.as_str();
+                self.loader.get(module).require_unique(alias)?;
+                if env.vars.contains_key(alias)
+                    || env.local_fns.contains_key(alias)
+                    || !matches!(self.loader.resolve_symbol(module,alias)?,Some(ResolvedSymbol::Class{module:owner,stmt_idx}) if owner==spec.module && stmt_idx==spec.index)
+                {
+                    return Err(bad());
+                }
+                let name = member.attr.as_str();
+                let value = spec.members.get(name).ok_or_else(bad)?;
+                let message = if name == spec.expected {
+                    spec.yes
+                } else {
+                    spec.no
+                };
+                let payload = Expr::Some(Box::new(Expr::TupleLit(vec![
+                    Expr::StrLit(spec.field),
+                    Expr::StrLit(spec.class),
+                    Expr::StrLit(name.into()),
+                    Expr::StrLit(value.clone()),
+                ])));
+                return Ok(Some(self.build_value_error(
+                    kind.class,
+                    Some(Expr::StrLit(message)),
+                    Vec::new(),
+                    payload,
+                )));
+            }
+            (Payload::Pairs, [arg]) => {
+                let (message, details) = literal_errors(arg).ok_or_else(bad)?;
+                (Some(message), details)
+            }
+            (Payload::Message, []) => (None, Vec::new()),
+            (Payload::Message, [arg]) => {
+                let (message, ty) = self.lower_expr(module, arg, env, Some(&Type::Str))?;
+                if ty != Type::Str {
+                    return Err(bad());
+                }
+                (Some(message), Vec::new())
+            }
+            _ => return Err(bad()),
+        };
+        Ok(Some(self.value_error(kind.class, message, details)))
+    }
+}
