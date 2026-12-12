@@ -855,15 +855,45 @@ impl Lowerer {
     /// individual parameters. Every caller must establish the same domain.
     pub(super) fn record_literal_domains(
         &mut self,
-        name: &str,
+        ty: &Type,
         param: &str,
+        visiting: &mut HashSet<String>,
     ) -> Result<Vec<String>, VerifyError> {
+        let name = match ty {
+            Type::Option(inner) => {
+                let domains =
+                    self.record_literal_domains(inner, &format!("{param}.value"), visiting)?;
+                return Ok(domains
+                    .into_iter()
+                    .map(|d| format!("{param}.None? || ({d})"))
+                    .collect());
+            }
+            Type::Seq(inner) => {
+                let index = format!("literal'{}", param.len());
+                let domains =
+                    self.record_literal_domains(inner, &format!("{param}[{index}]"), visiting)?;
+                return Ok(domains
+                    .into_iter()
+                    .map(|d| format!("forall {index} :: 0 <= {index} < |{param}| ==> ({d})"))
+                    .collect());
+            }
+            Type::Dataclass(name) => name,
+            _ => return Ok(Vec::new()),
+        };
         let Some(meta) = self.dataclass_meta.get(name) else {
             return Ok(Vec::new());
         };
-        if !meta.type_args.is_empty() {
+        // Recursive records stop at the back edge. No assumptions about
+        // deeper elements are needed to type the outer record.
+        if !meta.type_args.is_empty() || !visiting.insert(name.clone()) {
             return Ok(Vec::new());
         }
+        let children: Vec<_> = meta
+            .fields
+            .iter()
+            .filter(|f| matches!(f.ty, Type::Dataclass(_) | Type::Option(_) | Type::Seq(_)))
+            .map(|f| (f.name.clone(), f.ty.clone()))
+            .collect();
         let pm = self.loader.get(&meta.module);
         let py::Stmt::ClassDef(class) = &pm.stmts[meta.class_stmt_idx] else {
             return Ok(Vec::new());
@@ -898,6 +928,14 @@ impl Lowerer {
                 domains.push(domain);
             }
         }
+        for (field, ty) in children {
+            domains.extend(self.record_literal_domains(
+                &ty,
+                &format!("{param}.{field}"),
+                visiting,
+            )?);
+        }
+        visiting.remove(name);
         Ok(domains)
     }
 

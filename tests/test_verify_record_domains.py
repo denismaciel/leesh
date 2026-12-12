@@ -69,3 +69,34 @@ def test_literal_keys_preserve_duplicate_writes(project: Project) -> None:
     )
     assert "PASS logic::check" in output, output
     assert "FAIL logic::overwritten" in output and "index out of range" in output, output
+
+
+def test_nested_record_domains_cross_calls(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import Literal
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Item:
+            key: Literal["a", "b"]
+
+        @dataclass(frozen=True)
+        class Batch:
+            items: tuple[Item, ...]
+
+        def read(item: Item) -> int:
+            return {"a": 1, "b": 2}[item.key]
+
+        def first(batch: Batch | None) -> int:
+            if batch is None or not batch.items:
+                return 0
+            return read(batch.items[0])
+
+        def bad() -> int:
+            return first(Batch((Item("unknown"),)))
+    """,
+    )
+    assert "PASS logic::first " in output, output
+    assert "FAIL logic::bad " in output and "precondition" in output, output

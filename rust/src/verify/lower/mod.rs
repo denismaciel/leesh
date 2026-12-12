@@ -2345,9 +2345,11 @@ impl Lowerer {
         }
         if self.python_mode {
             for param in &meta.params {
-                if let Type::Dataclass(name) = &param.ty {
-                    lit_reqs.extend(self.record_literal_domains(name, &param.name)?);
-                }
+                lit_reqs.extend(self.record_literal_domains(
+                    &param.ty,
+                    &param.name,
+                    &mut HashSet::new(),
+                )?);
             }
         }
         if !lit_reqs.is_empty() {
