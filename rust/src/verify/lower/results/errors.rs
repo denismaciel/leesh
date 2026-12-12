@@ -412,9 +412,26 @@ impl Lowerer {
             ));
         };
         let name = n.id.as_str();
-        let Some(kind) = self.value_error_class(module, name)? else {
-            if err_type == "ValueError" {
-                return Err(bad());
+        let kind = self.value_error_class(module, name)?;
+        let family = if kind.is_some() { "ValueError" } else { name };
+        if sanitize_ident(family) != err_type {
+            return Err(self.err_node(module, raise.range(), format!(
+                "cannot represent mixed exception families `{err_type}` and `{family}` in one result"
+            )));
+        }
+        let Some(kind) = kind else {
+            // The legacy exception model has a single message field. Never
+            // discard the remaining arguments or a chained cause.
+            if args.is_some_and(|a| a.args.len() > 1 || !a.keywords.is_empty())
+                || raise.cause.is_some()
+                || env.vars.contains_key(name)
+                || env.local_fns.contains_key(name)
+            {
+                return Err(self.err_node(
+                    module,
+                    raise.range(),
+                    "unsupported exception payload or cause",
+                ));
             }
             return Ok(None);
         };

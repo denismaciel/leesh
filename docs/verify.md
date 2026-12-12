@@ -195,7 +195,9 @@ when a positional callback is a supported frozen dataclass constructor.
 The generated function checks constructor guards for all callback inputs.
 Supported `ValueError` subclasses preserve their concrete class and message
 through propagation. Selected structured constructors also preserve error
-pairs or a string enum field. Unmodeled custom constructors remain blocked.
+pairs or a string enum field. Leesh blocks incompatible exception families
+in a single result and refuses to discard additional arguments or an
+explicit cause. Other exception types use a simpler message model.
 
 Fresh collections can be tested for truth, copied with an unshadowed builtin
 or consumed by a supported immediate generator. Capturing a collection for

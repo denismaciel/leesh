@@ -14,7 +14,10 @@ generated files when that run finishes.
 The unit of comparison is the verifier's target identifier, a relative file path
 and top-level function name. Record the consumer revisions, Leesh binary revision
 and Dafny version alongside benchmark results. Pin consumer revisions when
-measuring translator changes.
+measuring translator changes. For Python callers of Finilei rules, configure
+the [Finilei adapter](../adapters/finilei/README.md) before running and record
+the compiler revision. Keep that setting consistent between runs. The audit
+report names each rule module translated by the adapter.
 
 ## Establish a local baseline
 

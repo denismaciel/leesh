@@ -201,3 +201,47 @@ def test_unmodeled_enum_payload_is_blocked(
 ) -> None:
     status, output = verify(project, dafny, ENUM_ERROR.replace(*change))
     assert status == 1 and "BLOCKED" in output, output
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("TypeError", "ValueError"),
+        ("ValueError", "TypeError"),
+        ("TypeError", "LookupError"),
+    ],
+)
+def test_incompatible_errors_keep_their_own_type(
+    project: Project, dafny: str, first: str, second: str
+) -> None:
+    project.write(
+        {
+            CORE: f"""
+                def choose(n: int) -> int:
+                    if n < 0:
+                        raise {first}("negative")
+                    if n == 0:
+                        raise {second}("zero")
+                    return n
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    assert "BLOCKED" in output and "mixed exception families" in output, output
+
+
+def test_exception_arguments_cannot_disappear(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            CORE: """
+                def validate(n: int) -> int:
+                    if n <= 0:
+                        raise TypeError("negative", 1 // n)
+                    return n
+            """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, CORE)
+    output = result.stdout + result.stderr
+    assert "BLOCKED" in output and "unsupported exception payload" in output, output
