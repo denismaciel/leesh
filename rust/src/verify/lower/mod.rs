@@ -48,13 +48,16 @@ mod class;
 mod comprehensions;
 mod domains;
 mod expr;
+mod generics;
 mod helpers;
 mod imports;
 mod inspect;
 mod method_stmt;
 mod mutations;
 mod selection;
+mod specialize;
 pub use selection::Selection;
+use specialize::Binding;
 mod stmt;
 mod types;
 
@@ -866,6 +869,9 @@ impl Lowerer {
         let _ = &self.fn_order;
 
         // 2. Finalize unions (merge pure all-dataclass unions; wrap mixed unions; resolve ctor ambiguity).
+        if self.python_mode {
+            self.check_erased_unions()?;
+        }
         let unions = self.finalize_unions();
 
         // 3. Recompute exact prelude needs across finalized IR.

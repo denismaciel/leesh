@@ -71,10 +71,38 @@ reflect an incomplete model or missing invariant. Confirm suspected defects
 in Python before changing production code.
 
 Ordinary `assert` and `typing.assert_never` now generate proof obligations.
-Leesh infers bounds for simple counting loops, checks field comparisons, boolean
-conditions, collection lengths and simple arithmetic in `__post_init__` at constructor and `dataclasses.replace` calls, and
-tracks narrowed types in supported unions. Incoming records still need their
-own checks. Dynamic imports and arbitrary constructor hooks can block a proof.
+Leesh infers bounds for simple counting loops and tracks narrowed types in
+supported unions. It checks field comparisons, boolean conditions, collection
+lengths and simple arithmetic in `__post_init__` at constructor and
+`dataclasses.replace` calls. Incoming records still need their own checks.
+
+### Type information from callers
+
+When a helper takes `object` or `Any`, a call with a concrete typed argument
+can supply enough information to verify the helper. For example, Leesh checks
+`display(name)` and `display(count)` separately here.
+
+```python
+def display(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def test_display(name: str, count: int) -> None:
+    assert display(name) == name.strip()
+    assert display(count) == ""
+```
+
+Checking `display` directly still blocks on an unknown runtime class.
+The caller's proof only covers its own inputs. Dynamic imports and arbitrary
+constructor hooks can also block translation.
+
+A frozen generic dataclass can have multiple concrete field specializations
+in one proof. Leesh uses the type arguments when checking supported properties
+and class methods. It rejects ambiguous constructors and unions whose variants
+would have the same runtime class after type erasure. Simple `typing.NewType`
+wrappers over `str`, `int` and `bool` keep their runtime base type.
 
 ### Example using an existing property test
 

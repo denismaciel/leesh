@@ -2533,6 +2533,16 @@ impl Lowerer {
         }
 
         let cond = self.lower_as_bool(module, &if_exp.test, env)?;
+        if self.python_mode
+            && let Some(value) = specialize::known_bool(&cond)
+        {
+            return self.lower_expr(
+                module,
+                if value { &if_exp.body } else { &if_exp.orelse },
+                env,
+                expected_ty,
+            );
+        }
         let mut then_env = env.with_narrowed(&extract_positive_some(&if_exp.test));
         self.apply_isinstance_narrowing(module, &if_exp.test, env, &mut then_env)?;
         let mut else_env = env.with_narrowed(&extract_negative_some(&if_exp.test));

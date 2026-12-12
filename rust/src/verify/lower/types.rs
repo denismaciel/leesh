@@ -251,6 +251,12 @@ impl Lowerer {
                         module: def_mod,
                         stmt_idx,
                     }) => {
+                        if self.python_mode
+                            && let Some(base) = self.primitive_newtype(&def_mod, stmt_idx)?
+                        {
+                            self.loader.get(module).require_unique(id)?;
+                            return Ok(base);
+                        }
                         // Legacy type alias like `DecisionChoiceKey = str`
                         if let py::Stmt::Assign(a) = &self.loader.get(&def_mod).stmts[stmt_idx] {
                             let rhs = a.value.as_ref().clone();
@@ -1247,6 +1253,48 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<Vec<Expr>, VerifyError> {
+        self.bind_slots(
+            call_module,
+            def_module,
+            callee_label,
+            &mut params.to_vec(),
+            arguments,
+            env,
+            line,
+            Binding::Declared,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_slots(
+        &mut self,
+        call_module: &str,
+        def_module: &str,
+        callee_label: &str,
+        params: &mut [(String, Type, Option<py::Expr>, bool)],
+        arguments: &py::Arguments,
+        env: &LocalEnv,
+        line: usize,
+        binding: Binding,
+    ) -> Result<Vec<Expr>, VerifyError> {
+        let lower_argument = |this: &mut Self, arg: &py::Expr, ty: &mut Type| {
+            if matches!(binding, Binding::Specialize)
+                && matches!(ty, Type::Opaque(n) if n == "PyObject")
+            {
+                let (expr, actual) = this.lower_expr(call_module, arg, env, None)?;
+                if matches!(actual, Type::Unit | Type::NoneOnly | Type::Real) {
+                    return Err(this.err_at(
+                        call_module,
+                        line,
+                        "cannot specialize object with an ambiguous runtime type",
+                    ));
+                }
+                *ty = actual;
+                return Ok(expr);
+            }
+            let (expr, actual) = this.lower_expr(call_module, arg, env, Some(ty))?;
+            this.coerce_expr_with_env(expr, &actual, ty, Some(arg), env, line)
+        };
         let mut bound: Vec<Option<Expr>> = vec![None; params.len()];
 
         // Map positional args only to `init == true` slots.
@@ -1267,10 +1315,7 @@ impl Lowerer {
                     "line {line}: too many positional arguments to `{callee_label}`"
                 )));
             };
-            let (_, ref param_ty, _, _) = params[slot];
-            let (e, ety) = self.lower_expr(call_module, arg, env, Some(param_ty))?;
-            bound[slot] =
-                Some(self.coerce_expr_with_env(e, &ety, param_ty, Some(arg), env, line)?);
+            bound[slot] = Some(lower_argument(self, arg, &mut params[slot].1)?);
         }
 
         // Keyword arguments
@@ -1289,10 +1334,14 @@ impl Lowerer {
                         "line {line}: unknown keyword argument `{kw_str}` to `{callee_label}`"
                     ))
                 })?;
-            let (_, ref param_ty, _, _) = params[pos];
-            let (e, ety) = self.lower_expr(call_module, &kw.value, env, Some(param_ty))?;
-            bound[pos] =
-                Some(self.coerce_expr_with_env(e, &ety, param_ty, Some(&kw.value), env, line)?);
+            if self.python_mode && bound[pos].is_some() {
+                return Err(self.err_at(
+                    call_module,
+                    line,
+                    format!("duplicate argument `{kw_str}`"),
+                ));
+            }
+            bound[pos] = Some(lower_argument(self, &kw.value, &mut params[pos].1)?);
         }
 
         // Fill defaults for any omitted arguments (including `init=False` dataclass fields).

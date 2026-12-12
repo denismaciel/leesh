@@ -637,14 +637,7 @@ impl super::Lowerer {
                 format!("qualified call `{module}.{name}` requires a pure function"),
             ));
         }
-        self.enqueue_fn((module.to_owned(), name.clone()));
-        let params = meta
-            .params
-            .into_iter()
-            .map(|p| (p.py_name, p.ty, p.default_expr, true))
-            .collect::<Vec<_>>();
-        let args =
-            self.lower_bound_call_args(caller, module, &name, &params, &call.arguments, env, line)?;
+        let (meta, args) = self.bind_helper(caller, &name, meta, call, env, line)?;
         Ok((
             super::Expr::Call {
                 callee: meta.name,

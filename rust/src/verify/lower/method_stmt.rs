@@ -3409,27 +3409,7 @@ impl Lowerer {
         if !meta.is_method {
             return Ok(None);
         }
-        self.enqueue_fn((def_mod.clone(), callee_name.to_string()));
-        let args = self.lower_bound_call_args(
-            module,
-            &meta.module,
-            callee_name,
-            &meta
-                .params
-                .iter()
-                .map(|p| {
-                    (
-                        p.py_name.clone(),
-                        p.ty.clone(),
-                        p.default_expr.clone(),
-                        true,
-                    )
-                })
-                .collect::<Vec<_>>(),
-            &call.arguments,
-            env,
-            line,
-        )?;
+        let (meta, args) = self.bind_helper(module, callee_name, meta, call, env, line)?;
         Ok(Some((None, meta.name, args, meta.ret_ty)))
     }
 

@@ -69,7 +69,12 @@ impl Lowerer {
             (c, line)
         };
         let class_loc = Some(self.loc_at(module, class_line));
-        let mut name = sanitize_ident(class_def.name.as_str());
+        let mut name =
+            if self.python_mode && is_dataclass(&class_def) && class_def.type_params.is_some() {
+                self.specialization_name(module, stmt_idx, &class_def, args.as_deref())?
+            } else {
+                sanitize_ident(class_def.name.as_str())
+            };
         // A short name is not a class identity. Preserve the familiar name for
         // the first class and qualify subsequent definitions from other modules.
         if self.python_mode
@@ -313,7 +318,9 @@ impl Lowerer {
                         ),
                     ));
                 }
-                if !is_dc
+                if self.python_mode && is_dc && class_def.arguments.is_none() {
+                    self.validate_generic_record(module, &class_def)?;
+                } else if !is_dc
                     || class_def.arguments.is_some()
                     || class_def.body.iter().any(|stmt| {
                         !matches!(stmt, py::Stmt::AnnAssign(_) | py::Stmt::Pass(_))
@@ -613,7 +620,13 @@ impl Lowerer {
                 VerifyError::new(format!("dataclass `{dc_name}` has no method `{method_py}`"))
             })?
             .clone();
-        let (sig, decl) = self.lower_class_member_method(
+        let saved = if self.python_mode && !dc_meta.type_args.is_empty() {
+            let bindings = self.method_bindings(&dc_meta);
+            Some(std::mem::replace(&mut self.type_param_bounds, bindings))
+        } else {
+            None
+        };
+        let lowered = self.lower_class_member_method(
             dc_name,
             Type::Dataclass(dc_name.to_string()),
             &dc_meta.module,
@@ -621,7 +634,11 @@ impl Lowerer {
             method_py,
             &method_meta,
             false,
-        )?;
+        );
+        if let Some(saved) = saved {
+            self.type_param_bounds = saved;
+        }
+        let (sig, decl) = lowered?;
         let dc_idx = self.dataclass_indices[dc_name];
         self.dataclasses[dc_idx].methods.push(decl);
         Ok(sig)

@@ -1266,6 +1266,21 @@ impl Lowerer {
             !then_returns,
         );
 
+        let known = self
+            .python_mode
+            .then(|| specialize::known_bool(&cond_expr))
+            .flatten();
+        if known == Some(false) {
+            return self.lower_elif_else(
+                module,
+                &if_stmt.elif_else_clauses,
+                rest,
+                &else_env,
+                ret_ty,
+                inline_asserts,
+                if_end_line,
+            );
+        }
         let then_br = if then_returns {
             self.lower_stmts(
                 module,
@@ -1288,6 +1303,9 @@ impl Lowerer {
             )?
         };
 
+        if known == Some(true) {
+            return Ok(then_br);
+        }
         let else_br = self.lower_elif_else(
             module,
             &if_stmt.elif_else_clauses,
@@ -1354,6 +1372,21 @@ impl Lowerer {
             let mut next_env = env.with_narrowed(&neg_some);
             self.apply_negative_isinstance_narrowing(module, test, env, &mut next_env)?;
 
+            let known = self
+                .python_mode
+                .then(|| specialize::known_bool(&cond_expr))
+                .flatten();
+            if known == Some(false) {
+                return self.lower_elif_else(
+                    module,
+                    tail,
+                    rest,
+                    &next_env,
+                    ret_ty,
+                    inline_asserts,
+                    if_end_line,
+                );
+            }
             let then_br = if clause_returns {
                 self.lower_stmts(
                     module,
@@ -1375,6 +1408,9 @@ impl Lowerer {
                     clause_line,
                 )?
             };
+            if known == Some(true) {
+                return Ok(then_br);
+            }
             let else_br = self.lower_elif_else(
                 module,
                 tail,

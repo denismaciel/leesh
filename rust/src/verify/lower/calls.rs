@@ -1886,18 +1886,7 @@ impl Lowerer {
                     && call.arguments.args.len() == 1
                     && call.arguments.keywords.is_empty() =>
             {
-                let pm = self.loader.get(module);
-                pm.require_unique("ord")?;
-                if env.vars.contains_key("ord")
-                    || env.local_fns.contains_key("ord")
-                    || pm.functions.contains_key("ord")
-                    || pm.imports.contains_key("ord")
-                    || pm.classes.contains_key("ord")
-                    || pm.constants.contains_key("ord")
-                    || pm.module_imports.contains_key("ord")
-                {
-                    return Err(self.err_at(module, line, "shadowed builtin ord"));
-                }
+                self.check_builtin(module, "ord", env, line)?;
                 let (s, ty) =
                     self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
                 let s = self.coerce_expr(s, &ty, &Type::Str, line)?;
@@ -2195,6 +2184,9 @@ impl Lowerer {
             "isinstance"
                 if call.arguments.args.len() == 2 && call.arguments.keywords.is_empty() =>
             {
+                if self.python_mode {
+                    self.check_builtin(module, "isinstance", env, line)?;
+                }
                 return self.lower_isinstance(
                     module,
                     &call.arguments.args[0],
@@ -2270,27 +2262,7 @@ impl Lowerer {
                         "line {line}: method `{callee_name}` cannot be called inside a nested expression; bind its result to a local variable"
                     )));
                 }
-                self.enqueue_fn((def_mod.clone(), callee_name.to_string()));
-                let args = self.lower_bound_call_args(
-                    module,
-                    &meta.module,
-                    callee_name,
-                    &meta
-                        .params
-                        .iter()
-                        .map(|p| {
-                            (
-                                p.py_name.clone(),
-                                p.ty.clone(),
-                                p.default_expr.clone(),
-                                true,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    &call.arguments,
-                    env,
-                    line,
-                )?;
+                let (meta, args) = self.bind_helper(module, callee_name, meta, call, env, line)?;
                 Ok((
                     Expr::Call {
                         callee: meta.name,
@@ -2299,10 +2271,49 @@ impl Lowerer {
                     meta.ret_ty,
                 ))
             }
+            Some(ResolvedSymbol::Constant {
+                module: def_mod,
+                stmt_idx,
+            }) if self.python_mode && !env.vars.contains_key(callee_name) => {
+                self.loader.get(module).require_unique(callee_name)?;
+                if let Some(base) = self.primitive_newtype(&def_mod, stmt_idx)?
+                    && let [arg] = call.arguments.args.as_ref()
+                    && call.arguments.keywords.is_empty()
+                {
+                    let (value, actual) = self.lower_expr(module, arg, env, None)?;
+                    if actual == base {
+                        return Ok((value, actual));
+                    }
+                }
+                Err(self.err_node(module, call.range(), "unsupported constant or NewType call"))
+            }
             _ => Err(VerifyError::new(format!(
                 "line {line}: unresolved callable `{callee_name}` in `{module}`"
             ))),
         }
+    }
+
+    fn check_builtin(
+        &self,
+        module: &str,
+        name: &str,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(), VerifyError> {
+        let pm = self.loader.get(module);
+        pm.require_unique(name)?;
+        if env.vars.contains_key(name)
+            || env.local_fns.contains_key(name)
+            || pm.functions.contains_key(name)
+            || pm.imports.contains_key(name)
+            || pm.classes.contains_key(name)
+            || pm.constants.contains_key(name)
+            || pm.type_aliases.contains_key(name)
+            || pm.module_imports.contains_key(name)
+        {
+            return Err(self.err_at(module, line, format!("shadowed builtin {name}")));
+        }
+        Ok(())
     }
 
     /// Python accepts tuples and PEP 604 unions as classinfo. Keep those
@@ -2363,9 +2374,25 @@ impl Lowerer {
                     );
                 }
                 _ => {
+                    if self.python_mode
+                        && let py::Expr::Name(n) = node
+                        && matches!(n.id.as_str(), "int" | "str" | "bool" | "float")
+                    {
+                        self.check_builtin(
+                            module,
+                            n.id.as_str(),
+                            env,
+                            self.loader
+                                .get(module)
+                                .line_index
+                                .line_of(n.range().start().to_usize()),
+                        )?;
+                    }
                     let target = self.lower_type(module, node)?;
                     if self.python_mode
                         && (!matches!(node, py::Expr::Name(_) | py::Expr::Attribute(_))
+                            || (matches!(target, Type::Int | Type::Str | Type::Bool)
+                                && !matches!(node, py::Expr::Name(n) if matches!(n.id.as_str(), "int" | "str" | "bool")))
                             || matches!(target, Type::Union(_) | Type::Option(_) | Type::Opaque(_)))
                     {
                         return Err(self.err_node(
