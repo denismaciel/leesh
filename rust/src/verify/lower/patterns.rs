@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "regex_sequence.rs"]
 mod sequence;
+#[path = "regex_values.rs"]
+mod values;
 use sequence::Flags;
 use std::iter::Peekable;
 use std::str::Chars;
@@ -298,8 +300,7 @@ fn compiled<'a>(
 }
 
 impl Lowerer {
-    // Match objects are only modeled in truth tests and comparisons to None.
-    // In value position, silently replacing a Match with bool would be unsound.
+    // Preserve the smaller predicate model in truth tests when possible.
     pub(super) fn regex_test(
         &mut self,
         module: &str,
@@ -327,6 +328,28 @@ impl Lowerer {
         call: &py::ExprCall,
         env: &LocalEnv,
     ) -> Result<Option<(Expr, Type)>, VerifyError> {
+        if imported(self.loader.get(module), &call.func, env, "escape")? {
+            let [arg] = call.arguments.args.as_ref() else {
+                return Err(VerifyError::new("re.escape requires one string"));
+            };
+            let (value, ty) = self.lower_expr(module, arg, env, None)?;
+            if ty != Type::Str || !call.arguments.keywords.is_empty() {
+                return Err(VerifyError::new("re.escape requires one string"));
+            }
+            return Ok(Some((
+                Expr::Call {
+                    callee: "Py'ReEscape".into(),
+                    args: vec![value],
+                },
+                Type::Str,
+            )));
+        }
+        if let Some(result) = self.regex_projection(module, call, env)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.regex_matches(module, call, env, false)? {
+            return Ok(Some(result));
+        }
         self.regex_call(
             module,
             call,
@@ -367,6 +390,13 @@ impl Lowerer {
             };
             if !call.arguments.keywords.is_empty() {
                 return Err(unsupported());
+            }
+            if args.len() > 1
+                && matches!(op, Operation::Full | Operation::Start | Operation::Search)
+            {
+                return Ok(self
+                    .regex_matches(module, call, env, false)?
+                    .map(|(hit, _)| (Expr::OptionIsSome(Box::new(hit)), Type::Bool)));
             }
             let (subject, extra, ty) = match (op, args) {
                 (Operation::Sub, [replacement, text]) => {

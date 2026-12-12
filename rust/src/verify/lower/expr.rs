@@ -63,6 +63,7 @@ impl Lowerer {
     /// NEVER lower `bool(Option<T>)` to `.Some?` if `T` can hold a falsy value!
     pub(super) fn type_may_be_falsy(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
         match ty {
+            Type::Opaque(name) if name == "Py'ReHit" => false,
             Type::Bool
             | Type::Str
             | Type::Int
@@ -188,6 +189,13 @@ impl Lowerer {
             return check;
         }
         match ty {
+            // Match objects are always truthy. Keep a checked projection
+            // (e.g. hits[0]) even when its boolean result is constant.
+            Type::Opaque(name) if name == "Py'ReHit" => Expr::Let {
+                var: "match'value".into(),
+                val: Box::new(expr),
+                body: Box::new(Expr::BoolLit(true)),
+            },
             Type::Bool => expr,
             Type::NoneOnly => Expr::BoolLit(false),
             Type::Option(inner) => match inner.as_ref() {
@@ -914,6 +922,21 @@ impl Lowerer {
                             other.dafny_name()
                         ))),
                     };
+                }
+                if self.python_mode
+                    && let Some(hit) = Self::regex_hit(&target_ty, &target_expr)
+                {
+                    let (key, ty) = self.lower_expr(module, &sub.slice, env, None)?;
+                    if ty != Type::Int {
+                        return Err(self.err_at(module, line, "expected a numbered match group"));
+                    }
+                    return Ok((
+                        Expr::Call {
+                            callee: "Py'ReGroup".into(),
+                            args: vec![hit, key],
+                        },
+                        Type::Str,
+                    ));
                 }
                 if let Type::Map(k_ty, v_ty) = target_ty {
                     let (key_expr, key_actual) =
@@ -1652,7 +1675,7 @@ impl Lowerer {
         let mut visited = HashSet::new();
         while let Some(t) = pending.pop() {
             match t {
-                Type::Opaque(name) if name == "PyObject" => return true,
+                Type::Opaque(name) if name == "PyObject" || name == "Py'ReHit" => return true,
                 Type::Callable { .. } => return true,
                 Type::Option(t) | Type::Seq(t) | Type::Set(t) => pending.push(t),
                 Type::Map(k, v) | Type::Result(k, v) => {

@@ -15,6 +15,12 @@ impl Lowerer {
         env: &LocalEnv,
         expected: Option<&Type>,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode
+            && let py::Expr::Call(call) = expr
+            && let Some(matches) = self.regex_matches(module, call, env, true)?
+        {
+            return Ok(matches);
+        }
         if !self.python_mode || !is_range(expr) {
             return self.lower_expr(module, expr, env, expected);
         }

@@ -82,13 +82,13 @@ def test_fullmatch_assertions(project: Project, dafny: str) -> None:
 @pytest.mark.parametrize(
     "expr",
     [
-        'bool(re.search("a", s, re.I))',
-        'bool(re.compile("a", re.MULTILINE).match(s))',
+        'bool(re.search("a", s, re.ASCII))',
+        'bool(re.compile("a", re.VERBOSE).match(s))',
         "bool(re.search(s, s))",
         're.search("a", s)',
-        're.findall("(a)", s)',
+        're.findall("(a)(b)", s)',
         're.findall("a*", s)',
-        're.findall("a+?b", s)',
+        're.findall("a++b", s)',
         r're.findall(r"[a-\d]", s)',
         're.sub("a", r"\\1", s)',
         're.sub("[a-z]", s, s)',

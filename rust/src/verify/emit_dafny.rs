@@ -585,6 +585,14 @@ impl Emitter {
                 p.patterns.contains("sequence"),
                 include_str!("strings/regex_sequence.dfy"),
             ),
+            (
+                p.patterns.contains("escape"),
+                include_str!("strings/regex_escape.dfy"),
+            ),
+            (
+                p.patterns.contains("values"),
+                include_str!("strings/regex_values.dfy"),
+            ),
             (p.patterns.contains("sub"), include_str!("strings/sub.dfy")),
             (
                 p.patterns.contains("findall"),
@@ -719,6 +727,9 @@ impl Emitter {
             self.emit_line("  type TimeDelta = int");
         }
         for opaque in &p.opaque_types {
+            if opaque == "Py'ReHit" && p.patterns.contains("values") {
+                continue;
+            }
             sep(self);
             if p.python_proof && opaque == "PyObject" {
                 // Keep the domain open: arbitrary other values have no modeled

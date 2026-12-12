@@ -2,6 +2,7 @@
 // advance, including those for optional groups and ordered alternatives.
 datatype Py'ReStep =
   Py'ReAtom(pat: PyPattern, lazy: bool)
+  | Py'ReMark(open: bool)
   | Py'RePeek(pat: PyPattern, positive: bool)
   | Py'ReLiteral(text: string, ignoreCase: bool)
   | Py'ReFork(skip: nat)
@@ -32,49 +33,65 @@ predicate Py'ReAnchorAt(kind: int, s: string, i: nat)
   if kind == 0 then i == 0
   else if kind == 1 then i == |s| || (i+1 == |s| && s[i] == '\n')
   else if kind == 2 then i == |s|
+  else if kind == 5 then i == 0 || s[i-1] == '\n'
+  else if kind == 6 then i == |s| || s[i] == '\n'
   else
     var left := i > 0 && (s[i-1] == '_' || IsAlnum([s[i-1]]));
     var right := i < |s| && (s[i] == '_' || IsAlnum([s[i]]));
     (left != right) == (kind == 3)
 }
 
+// Mandatory, non-nested captures are pairs of offsets on the successful
+// path only. Backtracking discards the offsets of unsuccessful alternatives.
+datatype Py'RePath = Py'RePath(end: int, marks: seq<nat>)
+
 // Try the remaining pattern after each allowed prefix, in Python's order.
 // -1 means failure. A successful result is the exclusive end position.
 opaque function Py'ReTry(code: seq<Py'ReStep>, s: string, low: nat, high: int,
-                         lazy: bool, full: bool): (end: int)
+                         lazy: bool, full: bool): (path: Py'RePath)
   requires high <= |s|
-  ensures end == -1 || low <= end <= |s|
+  ensures path.end == -1 || low <= path.end <= |s|
   decreases |code|, 1, high - low
 {
-  if high < low then -1 else
-  var end := Py'ReMatch(code, s, if lazy then low else high, full);
-  if end != -1 then end
+  if high < low then Py'RePath(-1, []) else
+  var candidate := Py'RePathAt(code, s, if lazy then low else high, full);
+  if candidate.end != -1 then candidate
   else if lazy then Py'ReTry(code, s, low+1, high, lazy, full)
   else Py'ReTry(code, s, low, high-1, lazy, full)
 }
 
-opaque function Py'ReMatch(code: seq<Py'ReStep>, s: string, i: nat, full: bool): (end: int)
+opaque function Py'RePathAt(code: seq<Py'ReStep>, s: string, i: nat, full: bool): (path: Py'RePath)
   requires i <= |s|
-  ensures end == -1 || i <= end <= |s|
+  ensures path.end == -1 || i <= path.end <= |s|
   decreases |code|, 0
 {
-  if |code| == 0 then (if !full || i == |s| then i else -1) else
+  if |code| == 0 then Py'RePath(if !full || i == |s| then i else -1, []) else
   var rest := code[1..];
   match code[0]
   case Py'ReAtom(p, lazy) =>
     Py'ReTry(rest, s, i + p.least, i + PyRun(p, s[i..], p.most), lazy, full)
+  case Py'ReMark(open) =>
+    var tail := Py'RePathAt(rest, s, i, full);
+    Py'RePath(tail.end, [i] + tail.marks)
   case Py'RePeek(p, positive) =>
-    if (i < |s| && PyReChar(p, s[i])) == positive then Py'ReMatch(rest, s, i, full) else -1
+    if (i < |s| && PyReChar(p, s[i])) == positive then Py'RePathAt(rest, s, i, full) else Py'RePath(-1, [])
   case Py'ReLiteral(text, ic) =>
     if i + |text| <= |s| && Py'ReLiteralAt(text, ic, s, i)
-    then Py'ReMatch(rest, s, i + |text|, full) else -1
+    then Py'RePathAt(rest, s, i + |text|, full) else Py'RePath(-1, [])
   case Py'ReAnchor(k) =>
-    if Py'ReAnchorAt(k, s, i) then Py'ReMatch(rest, s, i, full) else -1
+    if Py'ReAnchorAt(k, s, i) then Py'RePathAt(rest, s, i, full) else Py'RePath(-1, [])
   case Py'ReJump(n) =>
-    if n <= |rest| then Py'ReMatch(rest[n..], s, i, full) else -1
+    if n <= |rest| then Py'RePathAt(rest[n..], s, i, full) else Py'RePath(-1, [])
   case Py'ReFork(n) =>
-    var first := Py'ReMatch(rest, s, i, full);
-    if first != -1 || n > |rest| then first else Py'ReMatch(rest[n..], s, i, full)
+    var first := Py'RePathAt(rest, s, i, full);
+    if first.end != -1 || n > |rest| then first else Py'RePathAt(rest[n..], s, i, full)
+}
+
+function Py'ReMatch(code: seq<Py'ReStep>, s: string, i: nat, full: bool): (end: int)
+  requires i <= |s|
+  ensures end == -1 || i <= end <= |s|
+{
+  Py'RePathAt(code, s, i, full).end
 }
 
 predicate Py'ReTest(code: seq<Py'ReStep>, s: string, full: bool, search: bool)

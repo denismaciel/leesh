@@ -1,11 +1,12 @@
 //! Compile ordered alternatives to a forward-only instruction stream. Repeated
-//! atoms can backtrack. Repeated groups and captures stay blocked.
+//! atoms can backtrack. Captures must occur exactly once on every successful path.
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Flags {
     ignore_case: bool,
     dot_all: bool,
+    multiline: bool,
 }
 
 impl Flags {
@@ -22,16 +23,19 @@ impl Flags {
             return Ok(Self {
                 ignore_case: a.ignore_case || b.ignore_case,
                 dot_all: a.dot_all || b.dot_all,
+                multiline: a.multiline || b.multiline,
             });
         }
         let ignore_case = imported(pm, node, env, "IGNORECASE")? || imported(pm, node, env, "I")?;
         let dot_all = imported(pm, node, env, "DOTALL")? || imported(pm, node, env, "S")?;
-        if !ignore_case && !dot_all {
+        let multiline = imported(pm, node, env, "MULTILINE")? || imported(pm, node, env, "M")?;
+        if !ignore_case && !dot_all && !multiline {
             return Err(VerifyError::new("unsupported re.compile flag"));
         }
         Ok(Self {
             ignore_case,
             dot_all,
+            multiline,
         })
     }
 }
@@ -75,6 +79,8 @@ struct Compiler<'a> {
     input: Input<'a>,
     flags: Flags,
     code: Vec<Expr>,
+    captures: i64,
+    root_alternatives: bool,
 }
 
 impl Compiler<'_> {
@@ -96,6 +102,7 @@ impl Compiler<'_> {
             if !eat(&mut self.input, '|') {
                 break;
             }
+            self.root_alternatives |= depth == 0;
             self.code
                 .insert(start, skip("Py'ReFork", self.code.len() - start + 1));
             exits.push(self.code.len());
@@ -111,7 +118,18 @@ impl Compiler<'_> {
         let input = &mut self.input;
         if eat(input, '(') {
             if !eat(input, '?') {
-                return None;
+                if depth != 0 {
+                    return None;
+                }
+                self.code.push(call("Py'ReMark", vec![Expr::BoolLit(true)]));
+                let required = self.alternatives(depth + 1)?;
+                if !eat(&mut self.input, ')') {
+                    return None;
+                }
+                self.code
+                    .push(call("Py'ReMark", vec![Expr::BoolLit(false)]));
+                self.captures += 1;
+                return Some(required);
             }
             if matches!(input.peek(), Some('=' | '!')) {
                 let positive = input.next()? == '=';
@@ -178,8 +196,8 @@ impl Compiler<'_> {
             return Some(true);
         }
         let anchor = match input.peek()? {
-            '^' => Some(0),
-            '$' => Some(1),
+            '^' => Some(if self.flags.multiline { 5 } else { 0 }),
+            '$' => Some(if self.flags.multiline { 6 } else { 1 }),
             '\\' => match input.clone().nth(1)? {
                 'A' => Some(0),
                 'Z' | 'z' => Some(2),
@@ -233,6 +251,21 @@ impl Compiler<'_> {
     }
 }
 
+pub(super) fn program(source: &str, flags: Flags) -> Option<(Expr, i64, bool)> {
+    let mut compiler = Compiler {
+        input: source.chars().peekable(),
+        flags,
+        code: Vec::new(),
+        captures: 0,
+        root_alternatives: false,
+    };
+    let consumes = compiler.alternatives(0)?;
+    if compiler.input.next().is_some() || (compiler.root_alternatives && compiler.captures > 0) {
+        return None;
+    }
+    Some((Expr::SeqLit(compiler.code), compiler.captures, consumes))
+}
+
 pub(super) fn lower(
     source: &str,
     flags: Flags,
@@ -240,18 +273,16 @@ pub(super) fn lower(
     text: Expr,
     replacement: Option<String>,
 ) -> Option<Expr> {
-    let mut compiler = Compiler {
-        input: source.chars().peekable(),
-        flags,
-        code: Vec::new(),
-    };
-    let consumes = compiler.alternatives(0)?;
-    if compiler.input.next().is_some()
-        || !consumes && matches!(op, Operation::Sub | Operation::Find | Operation::Split)
+    let (code, captures, consumes) = program(source, flags)?;
+    if !consumes && matches!(op, Operation::Sub | Operation::Find | Operation::Split)
+        || captures > 0 && op == Operation::Split
+        || captures > 1 && op == Operation::Find
     {
         return None;
     }
-    let code = Expr::SeqLit(compiler.code);
+    if captures == 1 && op == Operation::Find {
+        return Some(call("Py'ReCaptured", vec![code, text]));
+    }
     Some(match op {
         Operation::Sub => call(
             "Py'ReReplace",

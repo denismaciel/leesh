@@ -2420,7 +2420,18 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             "PyAscii" => p.ascii = true,
             "Py'CharAt" => p.char_at = true,
             "PyOrd" => p.ord = true,
-            "Py'ReTest" | "Py'ReCollect" | "Py'ReReplace" => {
+            "Py'ReEscape" => {
+                p.patterns.insert("escape");
+            }
+            "Py'ReTest" | "Py'ReCollect" | "Py'ReReplace" | "Py'ReLookup" | "Py'ReGroup"
+            | "Py'ReIter" | "Py'ReCaptured" => {
+                if matches!(
+                    callee.as_str(),
+                    "Py'ReLookup" | "Py'ReGroup" | "Py'ReIter" | "Py'ReCaptured"
+                ) {
+                    p.option = true;
+                    p.patterns.insert("values");
+                }
                 p.isalnum = true;
                 p.unicode_predicates.insert("Decimal");
                 p.patterns.insert("class");

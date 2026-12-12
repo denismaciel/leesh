@@ -333,10 +333,17 @@ def check_state(code: str) -> None:
         assert len(code) == 2
 ```
 
-Use `match`, `search` and `fullmatch` in truth tests or comparisons with
-`None`. Leesh blocks use of the match object itself. It models `findall`,
-`split` and `sub` for patterns that always consume at least one character.
-Replacements must be literal strings without backslashes.
+Use `match`, `search` and `fullmatch` in truth tests or bind the result to
+a local variable. After checking that a match exists, read its `start()`,
+`end()`, `group()` or numbered groups (`m.group(1)` or `m[1]`). Dafny checks
+that each group number exists. Compiled patterns accept positional start
+and end bounds. Matching uses the original string's offsets.
+
+`findall`, `finditer`, `split` and `sub` require a pattern that always consumes
+at least one character. Use `finditer` in iterable positions. Numbered
+captures must be mandatory top-level groups on every path. `findall` accepts
+at most one capture and `split` accepts none. Replacements must be literal
+strings without backslashes. `re.escape` accepts strings.
 
 Patterns may use literals, ranges, negated classes, Unicode `\d`, `\w`,
 `\s` and their inverses, dots, anchors and word boundaries. The matcher
@@ -345,11 +352,11 @@ of individual characters or classes. It accepts noncapturing groups, optional
 noncapturing groups and lookahead over a single bracketed class. For example,
 `re.split(r"\s+|[,;]", text)` retains empty fields around adjacent separators.
 
-Pass `re.IGNORECASE` or `re.DOTALL` (or both) as the second positional
-argument of `re.compile`. With `IGNORECASE`, use ASCII literals and ranges.
-Unicode input still matches Python's additional case equivalents
-`İ`, `ı`, `ſ` and `K`. Leesh blocks other flags, captures, repeated groups,
-lookbehind and dynamic patterns.
+Pass `re.IGNORECASE`, `re.DOTALL` and `re.MULTILINE` as positional flags
+to `re.compile`, `match`, `search`, `fullmatch` or `finditer`. With
+`IGNORECASE`, use ASCII literals and ranges. Unicode input still matches
+Python's additional case equivalents `İ`, `ı`, `ſ` and `K`. Leesh blocks
+other flags, named captures, repeated groups, lookbehind and dynamic patterns.
 
 ### Date formatting
 
