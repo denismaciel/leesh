@@ -190,3 +190,22 @@ def test_imported_rule_dependency_and_specific_refusal(project: Project) -> None
     )
     assert "PASS test_rules::test_ok" in output, output
     assert "unsupported Finilei export `quotient`: unsupported instruction DivInt" in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+def test_unsupported_constructors_are_identified(project: Project) -> None:
+    output = check(
+        project,
+        """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def test_variant() -> None:
+            assert rules.TooShort() is not None
+
+        def test_empty() -> None:
+            assert rules.Nothing() is not None
+        """,
+    )
+    assert "unsupported variant constructor" in output, output
+    assert "unsupported wrapper constructor" in output, output

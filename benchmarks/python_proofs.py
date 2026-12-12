@@ -31,6 +31,13 @@ type Outcomes = dict[str, Outcome]
 # values or counterexamples, none of which belong in a reusable summary.
 _BLOCKERS = (
     ("dynamic import in", "dynamic imports"),
+    ("unsupported scalar Option(", "Finilei options"),
+    ("unsupported scalar Named(", "Finilei named types"),
+    ("unsupported scalar List(", "Finilei lists"),
+    ("unsupported variant constructor", "Finilei constructors"),
+    ("unsupported named type constructor", "Finilei constructors"),
+    ("unsupported wrapper constructor", "Finilei constructors"),
+    ("unsupported instruction MakeRecord", "Finilei records"),
     ("unsupported Finilei export", "Finilei exports"),
     ("Finilei translation failed", "Finilei compilation"),
     ("expected a Finilei variant", "Finilei interop"),

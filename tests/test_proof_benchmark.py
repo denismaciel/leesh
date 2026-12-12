@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import Project, binary_path
 
-from benchmarks.python_proofs import main
+from benchmarks.python_proofs import blocker_category, main
 
 
 def report(path: Path, **statuses: str) -> Path:
@@ -175,3 +175,17 @@ def test_unknown_callback_diagnostics_share_a_category(
     assert "2  unknown callbacks" in output
     assert "1  object identity" in output
     assert "private source snippet" not in output
+
+
+@pytest.mark.parametrize(
+    ("reason", "category"),
+    [
+        ("unsupported scalar Option(Str)", "Finilei options"),
+        ("unsupported scalar Named(12, [])", "Finilei named types"),
+        ("unsupported named type constructor", "Finilei constructors"),
+        ("unsupported instruction MakeRecord { fields: 2 }", "Finilei records"),
+        ("not an exported function", "Finilei exports"),
+    ],
+)
+def test_finilei_reasons_precede_generic_export(reason: str, category: str) -> None:
+    assert blocker_category(f"unsupported Finilei export `private`: {reason}") == category

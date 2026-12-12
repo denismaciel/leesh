@@ -359,7 +359,19 @@ fn main() -> Check<()> {
     };
     let mut signature = None;
     let mut exports = String::new();
-    for (name, &id) in &p.modules[&p.entry].functions {
+    let public = &p.modules[&p.entry];
+    // Distinguish an exported type or constructor from a misspelled function
+    // when a Python caller consumes a richer interface than this model covers.
+    for name in public.variants.keys() {
+        eprintln!("{name}: unsupported variant constructor");
+    }
+    for name in public.declarations.keys() {
+        eprintln!("{name}: unsupported named type constructor");
+    }
+    for name in ["Some", "Nothing", "Ok", "Err"] {
+        eprintln!("{name}: unsupported wrapper constructor");
+    }
+    for (name, &id) in &public.functions {
         match export(&p, id, &mut signature) {
             Ok(def) => exports.push_str(&def),
             Err(error) => eprintln!("{name}: {error}"),
