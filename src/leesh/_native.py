@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from leesh.complexity_cli import main as complexity_main
 from leesh.verify_diff import checked_main
 from leesh.verify_state import main as state_main
 
@@ -24,6 +25,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return state_main(args[2:], _binary_path())
     if args[:2] == ["verify", "diff"]:
         return checked_main(args[2:], _binary_path())
+    if args[:1] == ["complexity"] and "--prove" in args:
+        return complexity_main(args[1:], _binary_path())
     binary = _binary_path()
     if not binary.is_file():
         print(

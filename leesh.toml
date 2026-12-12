@@ -12,6 +12,8 @@ layers = [
   { glob = "src/leesh/_native.py", layer = "boundary" },
   { glob = "docs/examples/**/*.py", layer = "test" },
   { glob = "src/leesh/verify_state.py", layer = "boundary" },
+  { glob = "src/leesh/complexity_cli.py", layer = "boundary" },
+  { glob = "src/leesh/complexity_proof.py", layer = "boundary" },
   { glob = "src/leesh/verify_infer.py", layer = "boundary" },
   { glob = "src/leesh/verify_induction.py", layer = "boundary" },
   { glob = "src/leesh/verify_services.py", layer = "boundary" },
