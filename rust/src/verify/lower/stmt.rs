@@ -2502,15 +2502,15 @@ impl Lowerer {
             }
             py::Pattern::MatchSingleton(ms) => match ms.value {
                 py::Singleton::None => {
-                    if matches!(subj_ty, Type::Option(_)) {
-                        Ok((
-                            Some(Expr::OptionIsNone(Box::new(scrut_expr.clone()))),
-                            env.clone(),
-                            Vec::new(),
-                        ))
-                    } else {
-                        Ok((Some(Expr::BoolLit(false)), env.clone(), Vec::new()))
-                    }
+                    let test = match subj_ty {
+                        Type::Option(_) => Expr::OptionIsNone(Box::new(scrut_expr.clone())),
+                        Type::NoneOnly | Type::Unit => Expr::BoolLit(true),
+                        ty if self.python_mode && Self::dynamic_object(ty) => {
+                            self.build_isinstance_check(scrut_expr, ty, &Type::NoneOnly, line)?
+                        }
+                        _ => Expr::BoolLit(false),
+                    };
+                    Ok((Some(test), env.clone(), Vec::new()))
                 }
                 py::Singleton::True | py::Singleton::False => {
                     let b = matches!(ms.value, py::Singleton::True);

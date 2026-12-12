@@ -80,3 +80,19 @@ def test_unsupported_patterns_stay_blocked(project: Project, pattern: str) -> No
     """,
     )
     assert "1 blocked" in output, output
+
+
+def test_none_slot_reaches_singleton_pattern(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        def check(pair: tuple[None, int]) -> int:
+            match pair:
+                case None, _:
+                    assert False
+                    return 1
+                case _:
+                    return 0
+        """,
+    )
+    assert "1 failed" in output and "assertion might not hold" in output, output
