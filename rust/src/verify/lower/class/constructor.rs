@@ -2,6 +2,8 @@
 //! Each supported statement must be total or emit a checked assertion.
 use super::*;
 
+mod specialize;
+
 enum Step {
     Check(String),
     Bind(String, Expr),
@@ -301,25 +303,28 @@ impl GuardContext<'_> {
     }
 }
 
+fn plain_method(hook: &py::StmtFunctionDef) -> bool {
+    let params = &hook.parameters;
+    let [param] = params.args.as_slice() else {
+        return false;
+    };
+    !hook.is_async
+        && hook.type_params.is_none()
+        && param.default.is_none()
+        && hook.decorator_list.is_empty()
+        && param.parameter.name.as_str() == "self"
+        && params.posonlyargs.is_empty()
+        && params.kwonlyargs.is_empty()
+        && params.vararg.is_none()
+        && params.kwarg.is_none()
+}
+
 fn constructor_steps(hook: &py::StmtFunctionDef, ctx: &mut GuardContext<'_>) -> Option<Vec<Step>> {
     ctx.hook_line = ctx
         .module
         .line_index
         .line_of(hook.name.range().start().to_usize());
-    let params = &hook.parameters;
-    let [param] = params.args.as_slice() else {
-        return None;
-    };
-    if hook.is_async
-        || hook.type_params.is_some()
-        || param.default.is_some()
-        || !hook.decorator_list.is_empty()
-        || param.parameter.name.as_str() != "self"
-        || !params.posonlyargs.is_empty()
-        || !params.kwonlyargs.is_empty()
-        || params.vararg.is_some()
-        || params.kwarg.is_some()
-    {
+    if !plain_method(hook) {
         return None;
     }
     let mut steps = Vec::new();
@@ -365,6 +370,22 @@ fn constructor_steps(hook: &py::StmtFunctionDef, ctx: &mut GuardContext<'_>) -> 
         }
     }
     (normalized || !steps.is_empty()).then_some(steps)
+}
+
+fn checked_steps(
+    lowerer: &Lowerer,
+    hook: &py::StmtFunctionDef,
+    ctx: &mut GuardContext<'_>,
+    value: &Expr,
+) -> Option<Vec<Step>> {
+    let original = ctx.record.clone();
+    if let Some(steps) = constructor_steps(hook, ctx) {
+        return Some(steps);
+    }
+    // Retry from the original argument list. A partially lowered update must
+    // never be visible to the concrete path checker.
+    ctx.record = original;
+    specialize::steps(lowerer, ctx, hook, value)
 }
 
 impl Lowerer {
@@ -423,7 +444,7 @@ impl Lowerer {
         for stmt in &class.body {
             match stmt {
                 py::Stmt::FunctionDef(f) if f.name.as_str() == "__post_init__" && steps.is_none() => {
-                    steps = Some(constructor_steps(f, &mut ctx).ok_or_else(|| {
+                    steps = Some(checked_steps(self, f, &mut ctx, &value).ok_or_else(|| {
                         unsupported(&format!(
                             "unrecognized __post_init__ guard or normalization in `{}.__post_init__` at {}:{}",
                             class.name, ctx.module.display_path, ctx.hook_line

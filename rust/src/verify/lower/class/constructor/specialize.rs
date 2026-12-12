@@ -1,0 +1,434 @@
+//! Follow the concrete path through a frozen record's validators. Every branch
+//! choice is also checked against the constructed value in Dafny. Unknown
+//! conditions, reachable custom code, and changes of representation are refused.
+use super::*;
+use ruff_python_ast::visitor::{self, Visitor};
+
+#[derive(Default)]
+struct Scope {
+    locals: HashSet<String>,
+    unsupported: bool,
+}
+
+impl<'a> Visitor<'a> for Scope {
+    fn visit_stmt(&mut self, stmt: &'a py::Stmt) {
+        // A dead local binding still affects scope. Restrict statements with
+        // implicit bindings even on paths excluded by constructor arguments.
+        match stmt {
+            py::Stmt::If(_)
+            | py::Stmt::For(_)
+            | py::Stmt::Assign(_)
+            | py::Stmt::AnnAssign(_)
+            | py::Stmt::Return(_)
+            | py::Stmt::Raise(_)
+            | py::Stmt::Assert(_)
+            | py::Stmt::Expr(_)
+            | py::Stmt::Pass(_) => visitor::walk_stmt(self, stmt),
+            _ => self.unsupported = true,
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a py::Expr) {
+        match expr {
+            py::Expr::Yield(_) | py::Expr::YieldFrom(_) | py::Expr::Await(_) => {
+                self.unsupported = true
+            }
+            py::Expr::Name(n) if n.ctx != py::ExprContext::Load => {
+                self.locals.insert(n.id.to_string());
+            }
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+struct Path<'a, 'b> {
+    lowerer: &'a Lowerer,
+    ctx: &'a mut GuardContext<'b>,
+    args: &'a [Expr],
+    steps: Vec<Step>,
+    active: HashSet<String>,
+    budget: usize,
+}
+
+impl Path<'_, '_> {
+    fn value(&self, expr: &py::Expr) -> Option<&Expr> {
+        let field = self.ctx.data_field(expr)?;
+        let index = self
+            .ctx
+            .meta
+            .fields
+            .iter()
+            .position(|f| f.py_name == field.py_name)?;
+        self.args.get(index)
+    }
+
+    // Follow only unambiguous imports of the actual enum in the input type.
+    fn enum_test(
+        &self,
+        scope: &Scope,
+        left: &py::Expr,
+        right: &py::Expr,
+    ) -> Option<(bool, String)> {
+        let Expr::EnumLit { enum_name, member } = self.value(left)? else {
+            return None;
+        };
+        let (field, Type::Enum(ty)) = self.ctx.field(left)? else {
+            return None;
+        };
+        let py::Expr::Attribute(a) = right else {
+            return None;
+        };
+        let py::Expr::Name(base) = a.value.as_ref() else {
+            return None;
+        };
+        let mut alias = base.id.as_str();
+        if alias == "self" || scope.locals.contains(alias) || ty != enum_name {
+            return None;
+        }
+        let meta = self.lowerer.enum_meta.get(ty)?;
+        let mut module = self.ctx.module;
+        let mut seen = HashSet::new();
+        loop {
+            module.require_unique(alias).ok()?;
+            if !seen.insert((&module.module_name, alias)) {
+                return None;
+            }
+            if let Some(idx) = module.classes.get(alias) {
+                if module.module_name != meta.module || *idx != meta.class_stmt_idx {
+                    return None;
+                }
+                break;
+            }
+            let import = module.imports.get(alias)?;
+            module = self.lowerer.loader.modules.get(&import.module)?;
+            alias = &import.name;
+        }
+        let py::Stmt::ClassDef(c) = &module.stmts[meta.class_stmt_idx] else {
+            return None;
+        };
+        let [py::Expr::Name(base)] = c.bases() else {
+            return None;
+        };
+        module.require_unique(base.id.as_str()).ok()?;
+        let import = module.imports.get(base.id.as_str())?;
+        if import.module != "enum"
+            || !matches!(import.name.as_str(), "Enum" | "StrEnum")
+            || !c.keywords().is_empty()
+            || !c.decorator_list.is_empty()
+            || c.type_params.is_some()
+        {
+            return None;
+        }
+        let mut names = HashSet::new();
+        let mut values = HashSet::new();
+        for stmt in &c.body {
+            if is_docstring_stmt(stmt) {
+                continue;
+            }
+            let py::Stmt::Assign(assign) = stmt else {
+                return None;
+            };
+            let ([py::Expr::Name(name)], py::Expr::StringLiteral(raw)) =
+                (assign.targets.as_slice(), assign.value.as_ref())
+            else {
+                return None;
+            };
+            let name = name.id.as_str();
+            if name.starts_with('_')
+                || name == "mro"
+                || sanitize_ident(name) != name
+                || !names.insert(name)
+                || !values.insert(raw.value.to_str())
+            {
+                return None;
+            }
+        }
+        let expected = a.attr.as_str();
+        if !names.contains(expected) || !names.contains(member.as_str()) {
+            return None;
+        }
+        Some((member == expected, format!("{field} == {ty}.{expected}")))
+    }
+
+    fn choose(&mut self, scope: &Scope, empty: &HashSet<String>, expr: &py::Expr) -> Option<bool> {
+        let (outcome, predicate) = match expr {
+            py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
+                return Some(!self.choose(scope, empty, &u.operand)?);
+            }
+            py::Expr::BoolOp(b) => {
+                let stop = b.op == py::BoolOp::Or;
+                for child in &b.values {
+                    if self.choose(scope, empty, child)? == stop {
+                        return Some(stop);
+                    }
+                }
+                return Some(!stop);
+            }
+            py::Expr::Name(n) if empty.contains(n.id.as_str()) => return Some(false),
+            py::Expr::Attribute(_) => {
+                let truth = match self.value(expr)? {
+                    Expr::BoolLit(b) => *b,
+                    Expr::StrLit(s) => !s.is_empty(),
+                    Expr::SeqLit(v) => !v.is_empty(),
+                    _ => return None,
+                };
+                (truth, self.ctx.test(expr)?)
+            }
+            py::Expr::Compare(c) => {
+                let [left, right] = c.operands.as_ref() else {
+                    return None;
+                };
+                let [op] = c.ops.as_ref() else { return None };
+                match (op, self.value(left)?, right) {
+                    (
+                        py::CmpOp::Is | py::CmpOp::IsNot,
+                        Expr::NoneLit | Expr::Some(_),
+                        py::Expr::NoneLiteral(_),
+                    ) => {
+                        let absent = matches!(self.value(left)?, Expr::NoneLit);
+                        (absent == (*op == py::CmpOp::Is), self.ctx.test(expr)?)
+                    }
+                    (
+                        py::CmpOp::Eq | py::CmpOp::NotEq,
+                        Expr::StrLit(s),
+                        py::Expr::StringLiteral(lit),
+                    ) => (
+                        (s == lit.value.to_str()) == (*op == py::CmpOp::Eq),
+                        self.ctx.test(expr)?,
+                    ),
+                    (py::CmpOp::Is, Expr::EnumLit { .. }, _) => {
+                        self.enum_test(scope, left, right)?
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.steps.push(Step::Check(if outcome {
+            predicate
+        } else {
+            format!("!({predicate})")
+        }));
+        Some(outcome)
+    }
+
+    fn call(&mut self, scope: &Scope, empty: &HashSet<String>, call: &py::ExprCall) -> Option<()> {
+        let py::Expr::Attribute(method) = call.func.as_ref() else {
+            return None;
+        };
+        let py::Expr::Name(receiver) = method.value.as_ref() else {
+            return None;
+        };
+        if !call.arguments.keywords.is_empty() {
+            return None;
+        }
+        if receiver.id.as_str() == "self" && call.arguments.args.is_empty() {
+            let name = method.attr.as_str();
+            if name.starts_with("__") {
+                return None;
+            }
+            let py::Stmt::ClassDef(class) = &self.ctx.module.stmts[self.ctx.meta.class_stmt_idx]
+            else {
+                return None;
+            };
+            let mut matching = class.body.iter().filter_map(|s| match s {
+                py::Stmt::FunctionDef(f) if f.name.as_str() == name => Some(f),
+                _ => None,
+            });
+            let helper = matching.next()?;
+            if matching.next().is_some()
+                || self.ctx.meta.fields.iter().any(|f| f.py_name == name)
+                || class.body.iter().any(|s| match s {
+                    py::Stmt::Assign(a) => a
+                        .targets
+                        .iter()
+                        .any(|t| matches!(t,py::Expr::Name(n) if n.id.as_str()==name)),
+                    py::Stmt::AnnAssign(a) => {
+                        matches!(a.target.as_ref(),py::Expr::Name(n) if n.id.as_str()==name)
+                    }
+                    _ => false,
+                })
+            {
+                return None;
+            }
+            return self.method(helper);
+        }
+        let [py::Expr::Name(this), py::Expr::StringLiteral(key), rhs] =
+            call.arguments.args.as_ref()
+        else {
+            return None;
+        };
+        if receiver.id.as_str() != "object"
+            || method.attr.as_str() != "__setattr__"
+            || this.id.as_str() != "self"
+            || !self.ctx.unshadowed("object")
+            || scope.locals.contains("object")
+        {
+            return None;
+        }
+        let key = key.value.to_str();
+        if let py::Expr::If(choice) = rhs {
+            let py::Expr::Compare(test) = choice.test.as_ref() else {
+                return None;
+            };
+            let [field, py::Expr::NoneLiteral(_)] = test.operands.as_ref() else {
+                return None;
+            };
+            if !matches!(test.ops.as_ref(), [py::CmpOp::IsNot])
+                || self.ctx.data_field(field)?.py_name != key
+                || !matches!(choice.orelse.as_ref(), py::Expr::NoneLiteral(_))
+                || self.choose(scope, empty, &choice.test)?
+            {
+                return None;
+            }
+            return Some(());
+        }
+        let py::Expr::Call(freeze) = rhs else {
+            return None;
+        };
+        let py::Expr::Name(factory) = freeze.func.as_ref() else {
+            return None;
+        };
+        (!scope.locals.contains(factory.id.as_str()) && self.ctx.freezes_same_value(key, rhs))
+            .then_some(())
+    }
+
+    // A comprehension filtering absent optional fields is empty if all its
+    // inputs are absent. No element expression is evaluated on this path.
+    fn empty_filter(&mut self, assign: &py::StmtAssign) -> Option<String> {
+        let [py::Expr::Name(target)] = assign.targets.as_slice() else {
+            return None;
+        };
+        let py::Expr::ListComp(comp) = assign.value.as_ref() else {
+            return None;
+        };
+        let [genr] = comp.generators.as_slice() else {
+            return None;
+        };
+        let py::Expr::Name(bound) = &genr.target else {
+            return None;
+        };
+        let py::Expr::Tuple(fields) = &genr.iter else {
+            return None;
+        };
+        let [py::Expr::Compare(filter)] = genr.ifs.as_slice() else {
+            return None;
+        };
+        if genr.is_async
+            || !matches!(filter.ops.as_ref(), [py::CmpOp::IsNot])
+            || !matches!(filter.operands.as_ref(),[py::Expr::Name(n),py::Expr::NoneLiteral(_)] if n.id==bound.id)
+            || !matches!(comp.elt.as_ref(),py::Expr::Name(n) if n.id==bound.id)
+        {
+            return None;
+        }
+        for expr in &fields.elts {
+            let (field, Type::Option(_)) = self.ctx.field(expr)? else {
+                return None;
+            };
+            if !matches!(self.value(expr)?, Expr::NoneLit) {
+                return None;
+            }
+            self.steps.push(Step::Check(format!("{field}.None?")));
+        }
+        Some(target.id.to_string())
+    }
+
+    fn statements(
+        &mut self,
+        scope: &Scope,
+        empty: &mut HashSet<String>,
+        body: &[py::Stmt],
+    ) -> Option<bool> {
+        for stmt in body {
+            self.ctx.hook_line = self
+                .ctx
+                .module
+                .line_index
+                .line_of(stmt.range().start().to_usize());
+            match stmt {
+                py::Stmt::Expr(e) if !is_docstring_stmt(stmt) => {
+                    let py::Expr::Call(call) = e.value.as_ref() else {
+                        return None;
+                    };
+                    self.call(scope, empty, call)?;
+                }
+                py::Stmt::Assign(a) => {
+                    empty.insert(self.empty_filter(a)?);
+                }
+                py::Stmt::If(branch) => {
+                    let selected = if self.choose(scope, empty, &branch.test)? {
+                        Some(&branch.body)
+                    } else {
+                        let mut selected = None;
+                        for clause in &branch.elif_else_clauses {
+                            if let Some(test) = &clause.test
+                                && !self.choose(scope, empty, test)?
+                            {
+                                continue;
+                            }
+                            selected = Some(&clause.body);
+                            break;
+                        }
+                        selected
+                    };
+                    if let Some(selected) = selected
+                        && self.statements(scope, empty, selected)?
+                    {
+                        return Some(true);
+                    }
+                }
+                py::Stmt::Return(r)
+                    if matches!(r.value.as_deref(), None | Some(py::Expr::NoneLiteral(_))) =>
+                {
+                    return Some(true);
+                }
+                py::Stmt::Assert(a) if a.msg.is_none() && scope.locals.is_empty() => {
+                    self.steps.push(Step::Check(self.ctx.test(&a.test)?))
+                }
+                _ if is_docstring_stmt(stmt) => (),
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+
+    fn method(&mut self, f: &py::StmtFunctionDef) -> Option<()> {
+        self.budget = self.budget.checked_sub(1)?;
+        if !plain_method(f) || !self.active.insert(f.name.to_string()) {
+            return None;
+        }
+        let mut scope = Scope::default();
+        scope.visit_body(&f.body);
+        if scope.unsupported || scope.locals.contains("self") {
+            return None;
+        }
+        self.statements(&scope, &mut HashSet::new(), &f.body)?;
+        self.active.remove(f.name.as_str());
+        Some(())
+    }
+}
+
+pub(super) fn steps(
+    lowerer: &Lowerer,
+    ctx: &mut GuardContext<'_>,
+    hook: &py::StmtFunctionDef,
+    value: &Expr,
+) -> Option<Vec<Step>> {
+    let Expr::DataclassCtor { args, .. } = value else {
+        return None;
+    };
+    if args.len() != ctx.meta.fields.len() {
+        return None;
+    }
+    let mut path = Path {
+        lowerer,
+        ctx,
+        args,
+        active: HashSet::new(),
+        // Bound expansion of nested or repeatedly invoked validators.
+        budget: 64,
+        steps: Vec::new(),
+    };
+    path.method(hook)?;
+    (!path.steps.is_empty()).then_some(path.steps)
+}
