@@ -144,7 +144,13 @@ starting past the end fails even for the empty string. For example,
 
 For lists and tuples of supported scalar values, `count(item)` can establish
 the membership required by `index(item)`. An unguarded index lookup must
-still prove the item is present.
+still prove the item is present. For a constant ranking table, Leesh checks
+each enum member separately, including members missing from the table.
+
+In a loop that repeatedly calls `find` or `rfind`, Leesh can infer a cursor
+bound and a termination measure. Dafny checks them on every iteration.
+For example, searching backward up to the previous match must make progress.
+An empty needle can match at that same position and fail the termination proof.
 
 ### Iterating over mappings and sets
 

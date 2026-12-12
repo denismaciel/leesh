@@ -2507,6 +2507,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             }
             "Py'StrCount" => {
                 p.str_count = true;
+                p.contains_str = true;
                 p.slice_seq = true;
             }
             "Py'Index" | "Py'Count" => p.sequence_search = true,

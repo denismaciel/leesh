@@ -1135,11 +1135,11 @@ impl Lowerer {
             // Lower receiver for Date/DateTime/Map/Dataclass methods.
             let (recv_expr, recv_ty) = self.lower_expr(module, &attr.value, env, None)?;
             if self.python_mode
-                && matches!(recv_ty, Type::Seq(_) | Type::Str)
+                && matches!(recv_ty, Type::Seq(_) | Type::Tuple(_) | Type::Str)
                 && matches!(method, "find" | "rfind" | "index" | "rindex" | "count")
             {
                 let result =
-                    self.search_call(module, call, env, (recv_expr, &recv_ty), method, line)?;
+                    self.search_call(module, call, env, (recv_expr, recv_ty), method, line)?;
                 return Ok((result, Type::Int));
             }
 

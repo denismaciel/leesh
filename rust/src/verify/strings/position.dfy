@@ -1,4 +1,5 @@
 function Py'Find(s: string, sub: string, start: int, stop: int, reverse: bool): (idx: int)
+  ensures idx >= 0 ==> ((start >= 0 ==> idx >= start) && (stop >= 0 ==> idx + |sub| <= stop))
   ensures idx == -1 || (0 <= idx <= |s| - |sub| && s[idx..idx + |sub|] == sub)
   ensures start == 0 && stop == |s| ==> (idx >= 0 <==> ContainsStr(s, sub))
 {

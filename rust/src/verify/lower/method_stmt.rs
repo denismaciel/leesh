@@ -392,6 +392,44 @@ fn remaining_input(body: &[Stmt], env: &LocalEnv) -> Option<String> {
     None
 }
 
+/// A repeated search either moves its cursor or returns -1. These are
+/// candidates only: Dafny checks entry, bounds and progress on every path.
+fn search_progress(body: &[Stmt], env: &LocalEnv) -> Option<(String, String)> {
+    let Stmt::Assign {
+        var,
+        val: Expr::Let { val, body, .. },
+    } = bare(body.last()?)
+    else {
+        return None;
+    };
+    let (Expr::Var(text), Expr::Call { callee, args }) = (val.as_ref(), body.as_ref()) else {
+        return None;
+    };
+    if callee != "Py'Find" || !env.has_dafny_name(text) || !env.has_dafny_name(var) {
+        return None;
+    }
+    let measure = match args.as_slice() {
+        [_, _, _, Expr::Var(stop), Expr::BoolLit(true)] if stop == var => var.clone(),
+        [
+            _,
+            _,
+            Expr::BinOp {
+                op: BinOp::Add,
+                left,
+                right,
+            },
+            _,
+            Expr::BoolLit(false),
+        ] if matches!(left.as_ref(), Expr::Var(start) if start == var)
+            && matches!(right.as_ref(), Expr::IntLit(n) if *n > 0) =>
+        {
+            format!("if {var} < 0 then -1 else |{text}| - {var}")
+        }
+        _ => return None,
+    };
+    Some((format!("-1 <= {var} <= |{text}|"), measure))
+}
+
 /// Derive candidate bounds from lowered unit steps. Dafny still checks every
 /// invariant on entry and every back edge, including the empty-loop case.
 fn inferred_invariants(before: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<Vec<String>> {
@@ -1456,7 +1494,15 @@ impl Lowerer {
             )) = out.split_last_mut()
                 && matches!(stmt, py::Stmt::For(_) | py::Stmt::While(_))
             {
-                let inferred = inferred_invariants(before, cond, body).unwrap_or_default();
+                let guard = match &*cond {
+                    Expr::BinOp {
+                        op: BinOp::And,
+                        left,
+                        ..
+                    } if self.python_mode => left.as_ref(),
+                    other => other,
+                };
+                let inferred = inferred_invariants(before, guard, body).unwrap_or_default();
                 let row = row_length(before, body);
                 let buckets = if self.python_mode {
                     mutations::map_invariants(stmt, env)
@@ -3280,6 +3326,15 @@ impl Lowerer {
             stmt_end_line,
             true,
         )?;
+        if self.python_mode
+            && decreases.is_empty()
+            && let Some((bound, measure)) = search_progress(&body, env)
+        {
+            invariants.push(bound);
+            invariant_locs.push(Some(self.loc_at(module, stmt_line)));
+            decreases.push(measure);
+            decreases_locs.push(Some(self.loc_at(module, stmt_line)));
+        }
         if self.python_mode
             && decreases.is_empty()
             && let Some(measure) =

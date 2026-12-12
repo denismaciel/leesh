@@ -38,7 +38,7 @@ impl Lowerer {
         module: &str,
         call: &py::ExprCall,
         env: &LocalEnv,
-        receiver: (Expr, &Type),
+        receiver: (Expr, Type),
         method: &str,
         line: usize,
     ) -> Result<Expr, VerifyError> {
@@ -49,8 +49,9 @@ impl Lowerer {
         if !call.arguments.keywords.is_empty() || bounds.len() > 2 {
             return Err(invalid());
         }
-        let (source, ty) = receiver;
-        if let Type::Seq(inner) = ty {
+        let fixed = matches!(receiver.1, Type::Tuple(_));
+        let (source, ty) = self.coerce_tuple_to_seq_if_unifiable(receiver.0, receiver.1, line)?;
+        if let Type::Seq(inner) = &ty {
             // Iterable and Collection also lower to seq, but need not
             // implement either operation. Require an actual sequence.
             let py::Expr::Attribute(attr) = call.func.as_ref() else {
@@ -58,7 +59,8 @@ impl Lowerer {
             };
             let literal = matches!(&source, Expr::Var(id) if !env.has_dafny_name(id)
                 && self.constants.iter().any(|c| c.name == *id && matches!(c.value, Expr::SeqLit(_))));
-            if (!literal
+            if (!fixed
+                && !literal
                 && self
                     .sequence_class(module, env, &attr.value, &source)
                     .is_none())
@@ -70,6 +72,36 @@ impl Lowerer {
             }
             let (item, actual) = self.lower_expr(module, needle, env, Some(inner))?;
             let item = self.coerce_expr(item, &actual, inner, line)?;
+            // Expose every case of a finite ranking table to the solver.
+            // Each arm still has to prove membership, so a missing entry fails.
+            if literal
+                && method == "index"
+                && let Type::Enum(name) = inner.as_ref()
+            {
+                let arms = self.enums[self.enum_indices[name]]
+                    .members
+                    .iter()
+                    .map(|(member, _)| {
+                        (
+                            MatchPattern::Ctor(member.clone()),
+                            Expr::Call {
+                                callee: "Py'Index".into(),
+                                args: vec![
+                                    source.clone(),
+                                    Expr::EnumLit {
+                                        enum_name: name.clone(),
+                                        member: member.clone(),
+                                    },
+                                ],
+                            },
+                        )
+                    })
+                    .collect();
+                return Ok(Expr::Match {
+                    scrutinee: Box::new(item),
+                    arms,
+                });
+            }
             let callee = if method == "index" {
                 "Py'Index"
             } else {
@@ -79,6 +111,9 @@ impl Lowerer {
                 callee: callee.into(),
                 args: vec![source, item],
             });
+        }
+        if ty != Type::Str {
+            return Err(invalid());
         }
         let (item, actual) = self.lower_expr(module, needle, env, Some(&Type::Str))?;
         if actual != Type::Str {
