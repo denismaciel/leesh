@@ -150,6 +150,86 @@ impl Path<'_, '_> {
         Some((member == expected, format!("{field} == {ty}.{expected}")))
     }
 
+    // A concrete sequence literal is a finite list or tuple. Its tuple
+    // snapshot preserves order and elements in the sequence representation.
+    // Refuse annotations promising a mutable list, and unknown iterables.
+    fn optional_tuple(&self, scope: &Scope, key: &str, rhs: &py::Expr) -> Option<()> {
+        let py::Expr::Call(call) = rhs else {
+            return None;
+        };
+        let [arg] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if !matches!(call.func.as_ref(), py::Expr::Name(n) if n.id.as_str() == "tuple")
+            || !self.ctx.unshadowed("tuple")
+            || scope.locals.contains("tuple")
+            || !call.arguments.keywords.is_empty()
+            || self.ctx.data_field(arg)?.py_name != key
+            || !matches!(self.ctx.field(arg)?.1, Type::Option(t) if matches!(t.as_ref(), Type::Seq(_)))
+            || !matches!(self.value(arg)?, Expr::Some(v) if matches!(v.as_ref(), Expr::SeqLit(_)))
+        {
+            return None;
+        }
+        let module = self.ctx.module;
+        let py::Stmt::ClassDef(class) = &module.stmts[self.ctx.meta.class_stmt_idx] else {
+            return None;
+        };
+        let mut declarations = class.body.iter().filter_map(|stmt| {
+            let py::Stmt::AnnAssign(a) = stmt else {
+                return None;
+            };
+            matches!(a.target.as_ref(), py::Expr::Name(n) if n.id.as_str() == key)
+                .then_some(a.annotation.as_ref())
+        });
+        let annotation = declarations.next()?;
+        if declarations.next().is_some() {
+            return None;
+        }
+        let py::Expr::BinOp(union) = annotation else {
+            return None;
+        };
+        if union.op != py::Operator::BitOr
+            || !matches!(union.right.as_ref(), py::Expr::NoneLiteral(_))
+        {
+            return None;
+        }
+        let py::Expr::Subscript(collection) = union.left.as_ref() else {
+            return None;
+        };
+        let py::Expr::Name(base) = collection.value.as_ref() else {
+            return None;
+        };
+        let name = base.id.as_str();
+        if name == "tuple" {
+            return Some(());
+        }
+        module.require_unique(name).ok()?;
+        let import = module.imports.get(name)?;
+        (matches!(import.module.as_str(), "collections.abc" | "typing")
+            && import.name == "Sequence")
+            .then_some(())
+    }
+
+    fn sequence_length(&mut self, expr: &py::Expr) -> Option<usize> {
+        let Expr::Some(inner) = self.value(expr)? else {
+            return None;
+        };
+        let Expr::SeqLit(items) = inner.as_ref() else {
+            return None;
+        };
+        let length = items.len();
+        let (name, Type::Option(ty)) = self.ctx.field(expr)? else {
+            return None;
+        };
+        if !matches!(ty.as_ref(), Type::Seq(_)) {
+            return None;
+        }
+        self.steps.push(Step::Check(format!(
+            "{name}.Some? && |{name}.value| == {length}"
+        )));
+        Some(length)
+    }
+
     fn choose(&mut self, scope: &Scope, empty: &HashSet<String>, expr: &py::Expr) -> Option<bool> {
         let (outcome, predicate) = match expr {
             py::Expr::UnaryOp(u) if u.op == py::UnaryOp::Not => {
@@ -167,6 +247,14 @@ impl Path<'_, '_> {
             py::Expr::Name(n) if empty.contains(n.id.as_str()) => return Some(false),
             py::Expr::Attribute(_) => {
                 let truth = match self.value(expr)? {
+                    Expr::Some(_) => return Some(self.sequence_length(expr)? != 0),
+                    Expr::NoneLit => {
+                        let (name, Type::Option(_)) = self.ctx.field(expr)? else {
+                            return None;
+                        };
+                        self.steps.push(Step::Check(format!("{name}.None?")));
+                        return Some(false);
+                    }
                     Expr::BoolLit(b) => *b,
                     Expr::StrLit(s) => !s.is_empty(),
                     Expr::SeqLit(v) => !v.is_empty(),
@@ -179,6 +267,26 @@ impl Path<'_, '_> {
                     return None;
                 };
                 let [op] = c.ops.as_ref() else { return None };
+                if let (py::Expr::Call(call), py::Expr::NumberLiteral(n)) = (left, right)
+                    && matches!(call.func.as_ref(),py::Expr::Name(n) if n.id.as_str()=="len")
+                    && self.ctx.unshadowed("len")
+                    && !scope.locals.contains("len")
+                    && call.arguments.keywords.is_empty()
+                    && let [arg] = call.arguments.args.as_ref()
+                    && let py::Number::Int(num) = &n.value
+                {
+                    let length = self.sequence_length(arg)?;
+                    let expected = num.to_string().parse::<usize>().ok()?;
+                    return Some(match op {
+                        py::CmpOp::Lt => length < expected,
+                        py::CmpOp::LtE => length <= expected,
+                        py::CmpOp::Gt => length > expected,
+                        py::CmpOp::GtE => length >= expected,
+                        py::CmpOp::Eq => length == expected,
+                        py::CmpOp::NotEq => length != expected,
+                        _ => return None,
+                    });
+                }
                 match (op, self.value(left)?, right) {
                     (
                         py::CmpOp::Is | py::CmpOp::IsNot,
@@ -196,6 +304,27 @@ impl Path<'_, '_> {
                         (s == lit.value.to_str()) == (*op == py::CmpOp::Eq),
                         self.ctx.test(expr)?,
                     ),
+                    (
+                        py::CmpOp::Eq | py::CmpOp::NotEq,
+                        Expr::Some(v),
+                        py::Expr::StringLiteral(lit),
+                    ) => {
+                        let Expr::StrLit(value) = v.as_ref() else {
+                            return None;
+                        };
+                        let (field, Type::Option(t)) = self.ctx.field(left)? else {
+                            return None;
+                        };
+                        if **t != Type::Str {
+                            return None;
+                        }
+                        let result = (value == lit.value.to_str()) == (*op == py::CmpOp::Eq);
+                        self.steps.push(Step::Check(format!(
+                            "{field}.Some? && {field}.value == {}",
+                            format_expr_for_spec(v)
+                        )));
+                        return Some(result);
+                    }
                     (py::CmpOp::Is, Expr::EnumLit { .. }, _) => {
                         self.enum_test(scope, left, right)?
                     }
@@ -277,9 +406,11 @@ impl Path<'_, '_> {
             if !matches!(test.ops.as_ref(), [py::CmpOp::IsNot])
                 || self.ctx.data_field(field)?.py_name != key
                 || !matches!(choice.orelse.as_ref(), py::Expr::NoneLiteral(_))
-                || self.choose(scope, empty, &choice.test)?
             {
                 return None;
+            }
+            if self.choose(scope, empty, &choice.test)? {
+                return self.optional_tuple(scope, key, &choice.body);
             }
             return Some(());
         }
