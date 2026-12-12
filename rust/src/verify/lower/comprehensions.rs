@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod filters;
+
 pub(super) type LoweredGeneratorClauses = (Expr, Type, String, Option<Expr>, Expr, Type);
 
 enum GeneratorBody<'a> {
@@ -104,21 +106,11 @@ impl Lowerer {
         let mut inner_env = env.clone();
         inner_env.insert(py_var, dafny_var.clone(), elem_ty);
 
-        let mut cond: Option<Expr> = None;
-        for if_clause in &comp.ifs {
-            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-            cond = Some(match cond {
-                Some(prev) => Expr::BinOp {
-                    op: BinOp::And,
-                    left: Box::new(prev),
-                    right: Box::new(c),
-                },
-                None => c,
-            });
-        }
+        let (cond, bindings) =
+            self.comprehension_filters(module, comp, &[&sc.elt], &mut inner_env)?;
 
         let (elt_expr, elt_ty) = self.lower_expr(module, &sc.elt, &inner_env, None)?;
+        let elt_expr = bindings.project(elt_expr);
         if is_cheap_scrutinee(&iter_expr) {
             Ok((
                 Expr::SetComp {
@@ -366,22 +358,10 @@ impl Lowerer {
             if v_py != "_" {
                 inner_env.insert(v_py.clone(), v_dafny.clone(), (*mv_ty).clone());
             }
-            let mut cond: Option<Expr> = None;
-            for if_clause in &comp.ifs {
-                let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-                let prev_env = inner_env.clone();
-                inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-                self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
-                cond = Some(match cond {
-                    Some(prev) => Expr::BinOp {
-                        op: BinOp::And,
-                        left: Box::new(prev),
-                        right: Box::new(c),
-                    },
-                    None => c,
-                });
-            }
+            let (cond, bindings) =
+                self.comprehension_filters(module, comp, &[dc_key, &dc.value], &mut inner_env)?;
             let (raw_val, raw_val_ty) = self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+            let raw_val = bindings.project(raw_val);
             let (val_expr, val_ty) = if let Some(ev) = v_exp {
                 (
                     self.coerce_expr(raw_val, &raw_val_ty, ev, line)?,
@@ -447,23 +427,11 @@ impl Lowerer {
                 let k_dafny = sanitize_ident(&k_py);
                 let mut inner_env = env.clone();
                 inner_env.insert(k_py, k_dafny.clone(), (*mk_ty).clone());
-                let mut cond: Option<Expr> = None;
-                for if_clause in &comp.ifs {
-                    let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-                    let prev_env = inner_env.clone();
-                    inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-                    self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
-                    cond = Some(match cond {
-                        Some(prev) => Expr::BinOp {
-                            op: BinOp::And,
-                            left: Box::new(prev),
-                            right: Box::new(c),
-                        },
-                        None => c,
-                    });
-                }
+                let (cond, bindings) =
+                    self.comprehension_filters(module, comp, &[dc_key, &dc.value], &mut inner_env)?;
                 let (raw_val, raw_val_ty) =
                     self.lower_expr(module, &dc.value, &inner_env, v_exp)?;
+                let raw_val = bindings.project(raw_val);
                 let (val_expr, val_ty) = if let Some(ev) = v_exp {
                     (
                         self.coerce_expr(raw_val, &raw_val_ty, ev, line)?,
@@ -605,21 +573,8 @@ impl Lowerer {
             }
         };
 
-        let mut cond: Option<Expr> = None;
-        for if_clause in &comp.ifs {
-            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-            let prev_env = inner_env.clone();
-            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-            self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
-            cond = Some(match cond {
-                Some(prev) => Expr::BinOp {
-                    op: BinOp::And,
-                    left: Box::new(prev),
-                    right: Box::new(c),
-                },
-                None => c,
-            });
-        }
+        let (mut cond, bindings) =
+            self.comprehension_filters(module, comp, &[dc_key, &dc.value], &mut inner_env)?;
 
         let (raw_k, raw_kt) = self.lower_expr(module, dc_key, &inner_env, k_exp)?;
         let (mut k_expr, k_ty) = if let Some(ek) = k_exp {
@@ -634,6 +589,8 @@ impl Lowerer {
             (raw_v, raw_vt)
         };
 
+        k_expr = bindings.project(k_expr);
+        v_expr = bindings.project(v_expr);
         for (dn, k) in &tuple_bindings {
             let proj = Expr::TupleIndex {
                 target: Box::new(Expr::Var(loop_var.clone())),
@@ -1287,21 +1244,8 @@ impl Lowerer {
             }
         };
 
-        let mut cond: Option<Expr> = None;
-        for if_clause in &comp.ifs {
-            let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-            let prev_env = inner_env.clone();
-            inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-            self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
-            cond = Some(match cond {
-                Some(prev) => Expr::BinOp {
-                    op: BinOp::And,
-                    left: Box::new(prev),
-                    right: Box::new(c),
-                },
-                None => c,
-            });
-        }
+        let (mut cond, bindings) =
+            self.comprehension_filters(module, comp, &[elt_ast], &mut inner_env)?;
 
         let (mut elt_expr, elt_ty) = match kind {
             GeneratorBody::Predicate => {
@@ -1320,6 +1264,7 @@ impl Lowerer {
             }
         };
 
+        elt_expr = bindings.project(elt_expr);
         for (dn, k) in &tuple_bindings {
             let proj = Expr::TupleIndex {
                 target: Box::new(Expr::Var(dafny_var.clone())),
@@ -2434,22 +2379,10 @@ impl Lowerer {
                     (kd, vd)
                 };
 
-                let mut cond: Option<Expr> = None;
-                for if_clause in &comp.ifs {
-                    let c = self.lower_as_bool(module, if_clause, &inner_env)?;
-                    let prev_env = inner_env.clone();
-                    inner_env = inner_env.with_narrowed(&extract_positive_some(if_clause));
-                    self.apply_isinstance_narrowing(module, if_clause, &prev_env, &mut inner_env)?;
-                    cond = Some(match cond {
-                        Some(prev) => Expr::BinOp {
-                            op: BinOp::And,
-                            left: Box::new(prev),
-                            right: Box::new(c),
-                        },
-                        None => c,
-                    });
-                }
+                let (cond, bindings) =
+                    self.comprehension_filters(module, comp, &[&gen_expr.elt], &mut inner_env)?;
                 let elt_expr = self.lower_as_bool(module, &gen_expr.elt, &inner_env)?;
+                let elt_expr = bindings.project(elt_expr);
                 let combined_body = match cond {
                     Some(g) => Expr::BinOp {
                         op: if is_any { BinOp::And } else { BinOp::Implies },
