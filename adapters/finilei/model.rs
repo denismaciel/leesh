@@ -1,5 +1,5 @@
 //! Generate typed declarations shared by a module's accepted exports.
-use super::{Check, DeclKindMeta, Program, Ty, Value};
+use super::{Check, DeclKindMeta, Program, Ty, Value, records};
 use finilei_ir::MatchTag;
 use std::collections::BTreeMap;
 
@@ -47,13 +47,7 @@ impl Model {
                     def += "    pass\n";
                 }
                 for (field, ty) in &v.fields {
-                    const RESERVED: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield";
-                    if !field.starts_with(|c: char| c.is_ascii_alphabetic())
-                        || !field
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                        || RESERVED.split_whitespace().any(|kw| kw == field)
-                    {
+                    if !records::identifier(field) {
                         return Err("unsupported field name".into());
                     }
                     def += &format!("    {field}: {}\n", self.ty(p, ty)?);
@@ -129,12 +123,83 @@ impl Model {
         name
     }
 
+    pub fn record(&mut self, p: &Program, id: usize) -> Check<String> {
+        let name = format!("FiniRecord{id}");
+        if self.declarations.contains_key(&name) {
+            return Ok(name);
+        }
+        let fields = records::fields(p, id)?;
+        if !self.visiting.insert(id) {
+            return Err("recursive struct".into());
+        }
+        let mut def = format!("@dataclass(frozen=True)\nclass {name}:\n");
+        if fields.is_empty() {
+            def += "    pass\n";
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (field, ty) in fields {
+            if !records::identifier(field) || !names.insert(field) {
+                return Err("unsupported or ambiguous struct field".into());
+            }
+            def += &format!("    {field}: {}\n", self.ty(p, ty)?);
+        }
+        self.visiting.remove(&id);
+        self.declarations.insert(name.clone(), def);
+        Ok(name)
+    }
+
+    pub fn struct_constructor(&mut self, p: &Program, id: usize, name: &str) -> Check<String> {
+        let public = &p.modules[&p.entry];
+        if !records::identifier(name)
+            || name.starts_with("Fini")
+            || matches!(
+                name,
+                "Some"
+                    | "Nothing"
+                    | "Ok"
+                    | "Err"
+                    | "Enum"
+                    | "dataclass"
+                    | "bool"
+                    | "str"
+                    | "int"
+                    | "len"
+                    | "all"
+                    | "isinstance"
+            )
+            || public.functions.contains_key(name)
+            || public.variants.contains_key(name)
+            || public.capabilities.contains_key(name)
+            || !p.declarations[id].public
+        {
+            return Err("unsupported struct constructor".into());
+        }
+        let record = self.record(p, id)?;
+        let mut params = vec![];
+        let mut args = vec![];
+        for (field, ty) in records::fields(p, id)? {
+            if field == &record {
+                return Err("shadowed struct constructor".into());
+            }
+            params.push(format!("{field}: {}", self.ty(p, ty)?));
+            args.push(field.as_str());
+        }
+        Ok(format!(
+            "def {name}({}) -> {record}:\n    return {record}({})\n",
+            params.join(", "),
+            args.join(", ")
+        ))
+    }
+
     pub fn ty(&mut self, p: &Program, t: &Ty) -> Check<String> {
         match t {
             Ty::Str => Ok("str".into()),
             Ty::Int => Ok("int".into()),
             Ty::Bool => Ok("bool".into()),
-            Ty::Named(id, args) if args.is_empty() => self.enumeration(p, *id),
+            Ty::Named(id, args) if args.is_empty() => match p.declarations[*id].kind {
+                DeclKindMeta::Struct { .. } => self.record(p, *id),
+                DeclKindMeta::Enum { .. } => self.enumeration(p, *id),
+            },
             Ty::Option(inner) if !matches!(**inner, Ty::Option(_) | Ty::Result(..)) => {
                 let ty = self.ty(p, inner)?;
                 let some = self.wrapper("Some", "value", &ty);

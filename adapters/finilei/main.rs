@@ -14,11 +14,14 @@ fn quote(s: &str) -> String {
 }
 
 mod model;
+mod records;
 use model::Model;
 
 #[derive(Clone)]
 enum Value {
     Code(String),
+    Record(usize, String),
+    OptionalRecord(usize, String),
     Chars(String),
     Closure(usize),
     List(Vec<Value>),
@@ -27,7 +30,7 @@ enum Value {
 impl Value {
     fn code(self) -> Check<String> {
         match self {
-            Self::Code(c) => Ok(c),
+            Self::Code(c) | Self::Record(_, c) | Self::OptionalRecord(_, c) => Ok(c),
             _ => Err("expected scalar expression".into()),
         }
     }
@@ -123,9 +126,13 @@ impl Translator<'_> {
             FuncBodyIr::Bytecode(chunk) => {
                 let mut locals = vec![None; chunk.local_count.into()];
                 for (i, arg) in args.into_iter().enumerate() {
-                    locals[i] = Some(arg);
+                    locals[i] = Some(records::typed(
+                        self.program,
+                        &func.meta.parameters[i].1,
+                        arg,
+                    )?);
                 }
-                self.run(
+                let value = self.run(
                     chunk,
                     Frame {
                         locals,
@@ -138,7 +145,8 @@ impl Translator<'_> {
                     },
                     0,
                     depth,
-                )
+                )?;
+                records::typed(self.program, &func.meta.return_type, value)
             }
             _ => Err("foreign call".into()),
         }
@@ -166,14 +174,15 @@ impl Translator<'_> {
                 Op::LocalSet(i) => {
                     let mut value = frame.pop()?;
                     if self.straight_line
-                        && let Code(s) = &value
+                        && let Code(s) | Value::Record(_, s) | Value::OptionalRecord(_, s) =
+                            &mut value
                     {
                         let name = format!("temp{}", self.bindings.len());
                         self.bindings.push(format!("    {name} = {s}\n"));
                         if let Some(wrapper) = frame.payloads.get(s).cloned() {
                             frame.payloads.insert(name.clone(), wrapper);
                         }
-                        value = Code(name);
+                        *s = name;
                     }
                     frame.locals[i as usize] = Some(value);
                     continue;
@@ -288,7 +297,7 @@ impl Translator<'_> {
                 Op::CallFunc { func, argc } => {
                     let result = self.call(func, frame.args(argc)?, depth + 1)?;
                     let ty = &self.program.functions[func].meta.return_type;
-                    if let Code(s) = &result
+                    if let Code(s) | Value::OptionalRecord(_, s) = &result
                         && matches!(ty, Ty::Option(t) if !matches!(**t, Ty::Param(_)))
                     {
                         frame
@@ -310,7 +319,30 @@ impl Translator<'_> {
                         .into_iter()
                         .map(Value::code)
                         .collect::<Check<Vec<_>>>()?;
-                    Code(self.model.variant(self.program, decl, variant, args)?)
+                    match self.program.declarations[decl].kind {
+                        DeclKindMeta::Struct { .. } => {
+                            if variant != 0
+                                || args.len() != records::fields(self.program, decl)?.len()
+                            {
+                                return Err("invalid struct constructor".into());
+                            }
+                            let name = self.model.record(self.program, decl)?;
+                            Value::Record(decl, format!("{name}({})", args.join(", ")))
+                        }
+                        DeclKindMeta::Enum { .. } => {
+                            Code(self.model.variant(self.program, decl, variant, args)?)
+                        }
+                    }
+                }
+                Op::GetField(i) => {
+                    let Value::Record(id, subject) = frame.pop()? else {
+                        return Err("unresolved struct field access".into());
+                    };
+                    self.model.record(self.program, id)?;
+                    let (field, ty) = records::fields(self.program, id)?
+                        .get(i as usize)
+                        .ok_or("invalid struct field")?;
+                    records::typed(self.program, ty, Code(format!("({subject}).{field}")))?
                 }
                 Op::PeekField(i) => {
                     let subject = frame.stack.last().ok_or("missing record")?.clone().code()?;
@@ -323,8 +355,8 @@ impl Translator<'_> {
                     else {
                         return Err("expected variant".into());
                     };
-                    let field = &variants[*variant as usize].fields[i as usize].0;
-                    Code(format!("({subject}).{field}"))
+                    let (field, ty) = &variants[*variant as usize].fields[i as usize];
+                    records::typed(self.program, ty, Code(format!("({subject}).{field}")))?
                 }
                 // Repacking an unchanged Some payload preserves its concrete
                 // type even when the helper itself is generic.
@@ -347,18 +379,18 @@ impl Translator<'_> {
                     Code(format!("{name}()"))
                 }
                 Op::UnpackWrapper => {
-                    let value = frame
-                        .stack
-                        .last()
-                        .ok_or("missing wrapper")?
-                        .clone()
-                        .code()?;
+                    let wrapped = frame.stack.last().ok_or("missing wrapper")?;
+                    let value = wrapped.clone().code()?;
                     if !matches!(frame.matched.get(&value), Some(finilei_ir::MatchTag::Some)) {
                         return Err("unconfirmed wrapper payload".into());
                     }
                     let payload = format!("({value}).value");
                     frame.payloads.insert(payload.clone(), value);
-                    Code(payload)
+                    if let Value::OptionalRecord(id, _) = wrapped {
+                        Value::Record(*id, payload)
+                    } else {
+                        Code(payload)
+                    }
                 }
                 Op::JumpIfNoMatch { tag, offset } if offset >= 0 => {
                     if let Some(Value::List(items)) = frame.stack.last() {
@@ -398,7 +430,8 @@ impl Translator<'_> {
                 Op::Return if frame.stack.len() == 1 => return frame.pop(),
                 _ => return Err(format!("unsupported instruction {op:?}")),
             };
-            if matches!(&value,Code(s)|Value::Chars(s) if s.len()>100_000) {
+            if matches!(&value,Code(s)|Value::Record(_, s)|Value::OptionalRecord(_, s)|Value::Chars(s) if s.len()>100_000)
+            {
                 return Err("expression budget".into());
             }
             frame.stack.push(value);
@@ -488,13 +521,33 @@ fn main() -> Check<()> {
             _ => eprintln!("{name}: unsupported variant constructor"),
         }
     }
-    for name in public.declarations.keys() {
-        eprintln!("{name}: unsupported named type constructor");
+    for (name, &id) in &public.declarations {
+        let mut candidate = model.clone();
+        match candidate.struct_constructor(&p, id, name) {
+            Ok(def) => {
+                model = candidate;
+                exports.push_str(&def);
+            }
+            Err(_) => eprintln!("{name}: unsupported named type constructor"),
+        }
     }
     for name in ["Some", "Nothing", "Ok", "Err"] {
         eprintln!("{name}: unsupported wrapper constructor");
     }
     for (name, &id) in &public.functions {
+        // Option wrappers are also constructed by Python callers. Retain the
+        // complete input model even when the body needs unsupported bytecode.
+        let f = &p.functions[id].meta;
+        if f.public
+            && f.effect == Effect::Pure
+            && f.type_parameters.is_empty()
+            && f.parameters.iter().any(|(_, t)| matches!(t, Ty::Option(_)))
+        {
+            let mut input = model.clone();
+            if f.parameters.iter().all(|(_, t)| input.ty(&p, t).is_ok()) {
+                model = input;
+            }
+        }
         let mut candidate = model.clone();
         match export(&p, id, &mut candidate) {
             Ok(def) => {
