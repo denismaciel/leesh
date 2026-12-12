@@ -143,3 +143,31 @@ def test_builtin_record_has_no_source_annotations(project: Project) -> None:
         """,
     )
     assert "PASS logic::first_domain " in output, output
+
+
+def test_domains_reach_filter_helpers_and_mapping_values(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import Literal
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Row:
+            color: Literal["red", "blue"]
+            unused: Literal[1, 2]
+
+        def selected(row: Row) -> bool:
+            return {"red": True, "blue": False}[row.color]
+
+        def keep(groups: dict[str, tuple[Row, ...]]) -> list[Row]:
+            if "a" not in groups:
+                return []
+            return [row for row in groups["a"] if selected(row)]
+
+        def bad() -> list[Row]:
+            return keep({"a": (Row("green", 1),)})
+        """,
+    )
+    assert "PASS logic::keep " in output, output
+    assert "FAIL logic::bad " in output and "precondition" in output, output

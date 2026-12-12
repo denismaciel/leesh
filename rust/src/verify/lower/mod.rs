@@ -266,6 +266,7 @@ struct Lowerer {
     type_param_bounds: HashMap<String, Type>,
     current_class_name: Option<String>,
     error_types: HashSet<String>,
+    read_fields: HashSet<(String, String)>,
     helper_functions: Vec<FunctionDecl>,
     filter_specs: HashMap<String, comprehensions::FilterSpec>,
     sum_field_helpers: HashMap<(Type, String), String>,
@@ -315,6 +316,7 @@ impl Lowerer {
             type_param_bounds: HashMap::new(),
             current_class_name: None,
             error_types: HashSet::new(),
+            read_fields: HashSet::new(),
             helper_functions: Vec::new(),
             filter_specs: HashMap::new(),
             sum_field_helpers: HashMap::new(),
@@ -909,6 +911,23 @@ impl Lowerer {
         let mut all_functions = std::mem::take(&mut self.helper_functions);
         all_functions.extend(self.functions);
         self.functions = all_functions;
+
+        // A callee can read a field of a record forwarded by its caller.
+        // Wait for the whole call graph before adding just those domains.
+        if self.python_mode && !self.read_fields.is_empty() {
+            let mut functions = std::mem::take(&mut self.functions);
+            for function in &mut functions {
+                for param in &function.params {
+                    for domain in
+                        self.record_literal_domains(&param.ty, &param.name, &mut HashSet::new())?
+                    {
+                        function.requires.push(domain);
+                        function.requires_locs.push(function.loc.clone());
+                    }
+                }
+            }
+            self.functions = functions;
+        }
 
         let _ = &self.fn_order;
 
@@ -2341,15 +2360,6 @@ impl Lowerer {
                 {
                     lit_reqs.push(req);
                 }
-            }
-        }
-        if self.python_mode {
-            for param in &meta.params {
-                lit_reqs.extend(self.record_literal_domains(
-                    &param.ty,
-                    &param.name,
-                    &mut HashSet::new(),
-                )?);
             }
         }
         if !lit_reqs.is_empty() {

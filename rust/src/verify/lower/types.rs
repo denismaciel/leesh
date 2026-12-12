@@ -868,6 +868,15 @@ impl Lowerer {
                     .map(|d| format!("{param}.None? || ({d})"))
                     .collect());
             }
+            Type::Map(_, value) => {
+                let key = format!("literal'{}", param.len());
+                let domains =
+                    self.record_literal_domains(value, &format!("{param}[{key}]"), visiting)?;
+                return Ok(domains
+                    .into_iter()
+                    .map(|d| format!("forall {key} :: {key} in {param} ==> ({d})"))
+                    .collect());
+            }
             Type::Seq(inner) => {
                 let index = format!("literal'{}", param.len());
                 let domains =
@@ -895,7 +904,12 @@ impl Lowerer {
         let children: Vec<_> = meta
             .fields
             .iter()
-            .filter(|f| matches!(f.ty, Type::Dataclass(_) | Type::Option(_) | Type::Seq(_)))
+            .filter(|f| {
+                matches!(
+                    f.ty,
+                    Type::Dataclass(_) | Type::Option(_) | Type::Seq(_) | Type::Map(..)
+                )
+            })
             .map(|f| (f.name.clone(), f.ty.clone()))
             .collect();
         let pm = self.loader.get(&meta.module);
@@ -913,6 +927,12 @@ impl Lowerer {
                     return None;
                 };
                 let f = meta.fields.iter().find(|f| f.py_name == n.id.as_str())?;
+                if !self
+                    .read_fields
+                    .contains(&(name.clone(), f.py_name.clone()))
+                {
+                    return None;
+                }
                 let ty = match &f.ty {
                     Type::Option(inner) => inner.as_ref(),
                     t => t,

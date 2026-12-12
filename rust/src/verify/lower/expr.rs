@@ -782,6 +782,8 @@ impl Lowerer {
                             })?
                             .clone();
                         if let Some(field) = meta.fields.iter().find(|f| f.py_name == field_py) {
+                            self.read_fields
+                                .insert((dc_name.clone(), field.py_name.clone()));
                             (
                                 Expr::FieldAccess {
                                     target: Box::new(base_expr),

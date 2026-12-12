@@ -158,9 +158,11 @@ each continuing step consumes a previously unvisited input key.
 ### Type information from callers
 
 A field annotated as `Literal["ready", "waiting"]` tells Leesh which keys
-can reach a lookup. It records that domain as a precondition on the input
+can reach a lookup. Leesh collects field reads across the call graph and
+records the relevant domains as preconditions on the input
 record. Callers must prove it, including when a record arrives inside an
-optional field or sequence. This rule stops at recursive record references.
+optional field, sequence or mapping value. Generated filter helpers must
+prove the same conditions. This rule stops at recursive record references.
 An attribute can be a stored field on one union variant and a checked
 property on another.
 
