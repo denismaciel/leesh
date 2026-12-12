@@ -1328,6 +1328,116 @@ impl Lowerer {
         Ok(())
     }
 
+    // A total arrow needs a checked body, including every __post_init__
+    // assertion. It is never enough to pass the bare Dafny record constructor.
+    fn constructor_callback(
+        &mut self,
+        module: &str,
+        line: usize,
+        env: &LocalEnv,
+        params: &[Type],
+        result: &Type,
+    ) -> Result<Expr, VerifyError> {
+        let Type::Dataclass(name) = result else {
+            return Err(self.err_at(module, line, "expected a dataclass callback"));
+        };
+        let meta = &self.dataclass_meta[name];
+        let pm = self.loader.get(&meta.module);
+        let py::Stmt::ClassDef(class) = &pm.stmts[meta.class_stmt_idx] else {
+            unreachable!()
+        };
+        pm.require_unique(class.name.as_str())?;
+        let invalid = || {
+            self.err_at(
+                module,
+                line,
+                "expected a frozen dataclass with matching positional signature",
+            )
+        };
+        let [decorator] = class.decorator_list.as_slice() else {
+            return Err(invalid());
+        };
+        let Some(dec) = decorator.expression.as_call_expr() else {
+            return Err(invalid());
+        };
+        let Some(factory) = dec.func.as_name_expr() else {
+            return Err(invalid());
+        };
+        pm.require_unique(factory.id.as_str())?;
+        if !pm
+            .imports
+            .get(factory.id.as_str())
+            .is_some_and(|imp| imp.module == "dataclasses" && imp.name == "dataclass")
+            || class.type_params.is_some()
+            || !dec.arguments.args.is_empty()
+            || !dec
+                .arguments
+                .keywords
+                .iter()
+                .any(|kw| kw.arg.as_deref() == Some("frozen"))
+            || !dec.arguments.keywords.iter().all(|kw| {
+                matches!(kw.arg.as_deref(), Some("frozen" | "slots"))
+                    && matches!(kw.value, py::Expr::BooleanLiteral(ref b) if b.value)
+            })
+            || !meta.fields.iter().map(|field| &field.ty).eq(params)
+            || meta
+                .fields
+                .iter()
+                .any(|field| !field.init || field.default_expr.is_some())
+            || class.body.iter().any(|stmt| match stmt {
+                py::Stmt::AnnAssign(field) => {
+                    field.value.is_some()
+                        || !field
+                            .target
+                            .as_name_expr()
+                            .is_some_and(|n| meta.fields.iter().any(|f| f.py_name == n.id.as_str()))
+                }
+                py::Stmt::FunctionDef(f) => f.name.as_str() != "__post_init__",
+                _ => !is_docstring_stmt(stmt),
+            })
+        {
+            return Err(invalid());
+        }
+        let formals = meta
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| Param {
+                name: format!("arg'{i}"),
+                py_name: field.py_name.clone(),
+                ty: field.ty.clone(),
+                default: None,
+            })
+            .collect::<Vec<_>>();
+        let value = Expr::DataclassCtor {
+            type_name: name.clone(),
+            qualified: false,
+            args: formals.iter().map(|p| Expr::Var(p.name.clone())).collect(),
+        };
+        let body = self.checked_construction(module, line, &LocalEnv::default(), meta, value)?;
+        let helper = self.alloc_helper_name("constructor");
+        if env.has_dafny_name(&helper) {
+            return Err(self.err_at(module, line, "shadowed constructor helper"));
+        }
+        self.helper_functions.push(FunctionDecl {
+            name: helper.clone(),
+            params: formals,
+            ret_ty: result.clone(),
+            requires: vec![],
+            requires_locs: vec![],
+            ensures: vec![],
+            ensures_locs: vec![],
+            decreases: vec![],
+            decreases_locs: vec![],
+            assume_pure: false,
+            is_method: false,
+            is_static: false,
+            body: Some(FnBody::Expr(body)),
+            loc: Some(self.loc_at(module, line)),
+        });
+        Ok(Expr::Var(helper))
+    }
+
     /// Preserve the callback signature during specialization. A bare
     /// annotation can describe a partial function, so only a named, checked
     /// workspace definition can supply a total callback.
@@ -1369,10 +1479,24 @@ impl Lowerer {
             return Err(self.err_at(module, line, "incompatible local callback"));
         }
         self.loader.get(module).require_unique(id)?;
+        let symbol = self.loader.resolve_symbol(module, id)?;
+        if self.python_mode
+            && let Some(ResolvedSymbol::Class {
+                module: source,
+                stmt_idx,
+            }) = &symbol
+        {
+            if self.register_class_with_args(source, *stmt_idx, Some(vec![]))? != **result {
+                return Err(self.err_at(module, line, "constructor callback result mismatch"));
+            }
+            let helper = self.constructor_callback(module, line, env, params, result)?;
+            *domain = CallbackDomain::Checked;
+            return Ok(helper);
+        }
         let Some(ResolvedSymbol::Function {
             module: source,
             stmt_idx,
-        }) = self.loader.resolve_symbol(module, id)?
+        }) = symbol
         else {
             return Err(self.err_at(module, line, "expected a workspace callback function"));
         };

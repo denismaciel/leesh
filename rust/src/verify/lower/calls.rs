@@ -2445,7 +2445,26 @@ impl Lowerer {
                 module: def_mod,
                 stmt_idx,
             }) => {
-                let ty = self.register_class_type(&def_mod, stmt_idx)?;
+                // Resolve erased generic constructors against the surrounding
+                // return annotation only when it selects exactly one variant.
+                let candidates = match expected_ty {
+                    Some(Type::Union(u)) => self
+                        .union_indices
+                        .get(u)
+                        .map_or(&[] as &[Type], |i| self.unions[*i].member_types.as_slice()),
+                    Some(ty) => std::slice::from_ref(ty),
+                    None => &[],
+                };
+                let mut records = candidates.iter().filter(|ty| matches!(ty, Type::Dataclass(name)
+                    if self.dataclass_meta.get(name).is_some_and(|dc| dc.module == def_mod && dc.class_stmt_idx == stmt_idx && !dc.type_args.is_empty())));
+                let ty = if self.python_mode
+                    && let Some(record) = records.next()
+                    && records.next().is_none()
+                {
+                    record.clone()
+                } else {
+                    self.register_class_type(&def_mod, stmt_idx)?
+                };
                 if let Type::Enum(enum_name) = ty {
                     return self.lower_enum_cast_call(module, &enum_name, call, env, line);
                 }

@@ -142,3 +142,82 @@ def test_callback_body_and_signature_must_verify(
     result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_apply.py")
     output = result.stdout + result.stderr
     assert result.returncode == 1 and reason in output, output
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_generic_constructor_callback(project: Project, dafny: str, valid: bool) -> None:
+    project.write(
+        {
+            "models.py": """\
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True, slots=True)
+                class Title:
+                    value: str
+            """,
+            "core.py": f"""\
+                from collections.abc import Callable
+                from dataclasses import dataclass
+                from models import Title
+
+                @dataclass(frozen=True)
+                class Parsed[T]:
+                    item: T
+
+                def parse[T](text: str, constructor: Callable[[str], T]) -> Parsed[T]:
+                    return Parsed(constructor(text))
+
+                def check(text: str) -> Parsed[Title]:
+                    parsed = parse(text, constructor=Title)
+                    assert len(parsed.item.value) == len(text) + {0 if valid else 1}
+                    return parsed
+            """,
+        }
+    )
+    result = project.run(
+        "verify", "check", "--auto", "--function", "check", "--dafny", dafny, "core.py"
+    )
+    output = result.stdout + result.stderr
+    if valid:
+        assert result.returncode == 0 and "PASS" in output, output
+    else:
+        assert result.returncode == 1 and "assertion might not hold" in output, output
+
+
+@pytest.mark.parametrize(
+    ("options", "body", "reason"),
+    [
+        ("", "if self.value < 0: raise ValueError()", "assertion might not hold"),
+        ("", "print(self.value)", "unrecognized __post_init__"),
+        (", kw_only=True", "pass", "matching positional signature"),
+    ],
+)
+def test_constructor_callback_requires_total_checked_body(
+    project: Project, dafny: str, options: str, body: str, reason: str
+) -> None:
+    project.write(
+        {
+            "core.py": f"""\
+                from typing import Callable
+                from dataclasses import dataclass
+
+                @dataclass(frozen=True{options})
+                class Number:
+                    value: int
+
+                    def __post_init__(self) -> None:
+                        {body}
+
+                def apply(n: int, constructor: Callable[[int], Number]) -> Number:
+                    return constructor(n)
+
+                def check(n: int) -> Number:
+                    return apply(n, Number)
+            """,
+        }
+    )
+    result = project.run(
+        "verify", "check", "--auto", "--function", "check", "--dafny", dafny, "core.py"
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and reason in output, output

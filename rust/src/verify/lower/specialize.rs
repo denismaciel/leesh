@@ -50,6 +50,61 @@ impl Lowerer {
                     format!("invalid argument binding for `{name}`"),
                 ));
             }
+            // Infer a single unconstrained T from a statically resolved
+            // constructor in Callable[[...], T]. Re-lower the annotated return
+            // with that binding before checking the specialized helper body.
+            if let Some([py::TypeParam::TypeVar(tv)]) = function
+                .type_params
+                .as_ref()
+                .map(|tp| tp.type_params.as_slice())
+                && tv.bound.is_none()
+                && tv.default.is_none()
+                && let Some(annotation) = function.returns.as_deref()
+                && !matches!(meta.ret_ty, Type::Result(..) | Type::Unit)
+            {
+                let key = tv.name.to_string();
+                let opaque = Type::Opaque(sanitize_ident(&key));
+                for (idx, (param, ty, _, _)) in params.iter_mut().enumerate() {
+                    let Type::Callable { result, .. } = ty else {
+                        continue;
+                    };
+                    if **result != opaque {
+                        continue;
+                    }
+                    let arg = call.arguments.args.get(idx).or_else(|| {
+                        call.arguments
+                            .keywords
+                            .iter()
+                            .find(|kw| kw.arg.as_deref() == Some(param.as_str()))
+                            .map(|kw| &kw.value)
+                    });
+                    let Some(py::Expr::Name(n)) = arg else {
+                        continue;
+                    };
+                    let id = n.id.as_str();
+                    if env.vars.contains_key(id) || env.local_fns.contains_key(id) {
+                        continue;
+                    }
+                    let annotation = annotation.clone();
+                    if let Some(ResolvedSymbol::Class {
+                        module: source,
+                        stmt_idx,
+                    }) = self.loader.resolve_symbol(caller, id)?
+                    {
+                        let actual =
+                            self.register_class_with_args(&source, stmt_idx, Some(vec![]))?;
+                        let previous = std::mem::replace(
+                            &mut self.type_param_bounds,
+                            HashMap::from([(key, actual.clone())]),
+                        );
+                        let ret = self.lower_type(&meta.module, &annotation);
+                        self.type_param_bounds = previous;
+                        meta.ret_ty = ret?;
+                        **result = actual;
+                    }
+                    break;
+                }
+            }
             Binding::Specialize
         } else {
             Binding::Declared
