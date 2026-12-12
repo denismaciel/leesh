@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod declarations;
 mod handlers;
 mod walrus;
 
@@ -1135,11 +1136,25 @@ impl Lowerer {
                         "line {stmt_line}: only simple annotated local bindings are supported"
                     )));
                 };
-                let val_ast = ann.value.as_deref().ok_or_else(|| {
-                    VerifyError::new(format!(
+                let Some(val_ast) = ann.value.as_deref() else {
+                    if let Some((next, tail)) = rest.split_first()
+                        && let Some(initialized) = self.initialize_local(module, ann, next, env)
+                    {
+                        let mut continuation = vec![&initialized];
+                        continuation.extend_from_slice(tail);
+                        return self.lower_stmts(
+                            module,
+                            &continuation,
+                            env,
+                            ret_ty,
+                            inline_asserts,
+                            stmt_line,
+                        );
+                    }
+                    return Err(VerifyError::new(format!(
                         "line {stmt_line}: uninitialized variable declaration is not supported"
-                    ))
-                })?;
+                    )));
+                };
                 let decl_ty = self.lower_type(module, &ann.annotation)?;
                 let (val_expr, val_ty) =
                     self.lower_bound_value(module, val_ast, env, Some(&decl_ty), None)?;
