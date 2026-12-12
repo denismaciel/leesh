@@ -2462,6 +2462,7 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             "Py'SortValues" => p.sort_by = true,
             "PySortInts" => p.sort_ints = true,
             "PyRange" => p.range = true,
+            "Py'FlattenSet" => p.flatten_set = true,
             "Py'Sha256Hex" => p.sha256_hex = true,
             "PySlice" => p.slice_seq = true,
             "PyUtcDay" => {

@@ -8,6 +8,7 @@ enum GeneratorBody<'a> {
     Value,
     Predicate,
     Nested(&'a py::ExprGenerator, bool),
+    NestedSet(&'a [py::Comprehension]),
 }
 
 pub(super) struct FilterSpec {
@@ -56,6 +57,9 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode && sc.generators.len() > 1 {
+            return self.nested_set(module, &sc.generators, &sc.elt, env, line);
+        }
         if sc.generators.len() != 1 {
             return Err(VerifyError::new(format!(
                 "line {line}: multi-generator set comprehensions are not supported"
@@ -123,6 +127,157 @@ impl Lowerer {
                 },
                 Type::Set(Box::new(elt_ty)),
             ))
+        }
+    }
+
+    fn nested_set(
+        &mut self,
+        module: &str,
+        generators: &[py::Comprehension],
+        element: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        // Only the first iterable runs outside the comprehension scope.
+        // Later targets already shadow names in the enclosing function.
+        let mut bound = HashSet::new();
+        for (i, comp) in generators.iter().enumerate() {
+            let targets = match &comp.target {
+                py::Expr::Tuple(t) => t.elts.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            for target in targets.iter().filter_map(py::Expr::as_name_expr) {
+                let name = target.id.as_str();
+                if bound.insert(name)
+                    && generators[..i]
+                        .iter()
+                        .flat_map(|g| &g.ifs)
+                        .chain(generators[1..i + 1].iter().map(|g| &g.iter))
+                        .any(|expr| references_name(expr, name))
+                {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        format!("unbound comprehension target {name}"),
+                    ));
+                }
+            }
+        }
+        self.nested_set_level(module, generators, element, env, line)
+    }
+
+    // Each generator builds a set in the scope of its enclosing filters.
+    // Taking the union loses only order and duplicates, and keeps inner
+    // well-definedness obligations guarded by the outer filters.
+    fn nested_set_level(
+        &mut self,
+        module: &str,
+        generators: &[py::Comprehension],
+        element: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let Some((comp, rest)) = generators.split_first() else {
+            return Err(self.err_at(module, line, "missing set generator"));
+        };
+        let (iter, _, var, cond, elt, ty) = self.generator_scope(
+            module,
+            comp,
+            element,
+            env,
+            line,
+            GeneratorBody::NestedSet(rest),
+        )?;
+        let source = format!("{var}'source");
+        let body = Expr::SetComp {
+            var,
+            iter: Box::new(Expr::Var(source.clone())),
+            cond: cond.map(Box::new),
+            elt: Box::new(elt),
+        };
+        let items = Expr::Let {
+            var: source,
+            val: Box::new(iter),
+            body: Box::new(body),
+        };
+        if rest.is_empty() {
+            fn collection_key(ty: &Type) -> bool {
+                match ty {
+                    Type::Seq(_) | Type::Set(_) | Type::Map(_, _) => true,
+                    Type::Tuple(fields) => fields.iter().any(collection_key),
+                    Type::Option(inner) => collection_key(inner),
+                    _ => false,
+                }
+            }
+            if collection_key(&ty) {
+                return Err(self.err_at(
+                    module,
+                    line,
+                    "cannot prove nested set element is hashable",
+                ));
+            }
+            return Ok((items, Type::Set(Box::new(ty))));
+        }
+        Ok((
+            Expr::Call {
+                callee: "Py'FlattenSet".into(),
+                args: vec![items],
+            },
+            ty,
+        ))
+    }
+
+    // An unordered comprehension can consume a mapping view directly,
+    // without choosing an iteration order for each enclosing element.
+    fn set_iterable(
+        &mut self,
+        module: &str,
+        iter: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        if let py::Expr::Call(call) = iter
+            && let py::Expr::Attribute(view) = call.func.as_ref()
+            && matches!(view.attr.as_str(), "values" | "items")
+            && call.arguments.args.is_empty()
+            && call.arguments.keywords.is_empty()
+        {
+            let (mapping, ty) = self.lower_expr(module, &view.value, env, None)?;
+            let Type::Map(key, value) = ty else {
+                return Err(self.err_at(module, line, "expected a mapping view"));
+            };
+            let name = format!("map'{}", iter.range().start().to_usize());
+            let k = format!("{name}'key");
+            let val = Expr::Index {
+                target: Box::new(Expr::Var(name.clone())),
+                index: Box::new(Expr::Var(k.clone())),
+            };
+            let (elt, item_ty) = if view.attr.as_str() == "items" {
+                (
+                    Expr::TupleLit(vec![Expr::Var(k.clone()), val]),
+                    Type::Tuple(vec![*key, *value]),
+                )
+            } else {
+                (val, *value)
+            };
+            return Ok((
+                Expr::Let {
+                    var: name.clone(),
+                    val: Box::new(mapping),
+                    body: Box::new(Expr::SetComp {
+                        var: k,
+                        iter: Box::new(Expr::MapKeys(Box::new(Expr::Var(name)))),
+                        cond: None,
+                        elt: Box::new(elt),
+                    }),
+                },
+                Type::Set(Box::new(item_ty)),
+            ));
+        }
+        let (expr, ty) = self.generator_iterable(module, iter, env, line)?;
+        match ty {
+            Type::Map(k, _) => Ok((Expr::MapKeys(Box::new(expr)), Type::Set(k))),
+            _ => Ok((expr, ty)),
         }
     }
 
@@ -624,6 +779,9 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode && gen_expr.generators.len() > 1 {
+            return self.nested_set(module, &gen_expr.generators, &gen_expr.elt, env, line);
+        }
         if gen_expr.generators.len() != 1 {
             return Err(VerifyError::new(format!(
                 "line {line}: multi-generator set comprehensions are not supported"
@@ -976,7 +1134,15 @@ impl Lowerer {
         if comp.is_async {
             return Err(self.err_at(module, line, "async iteration is unsupported"));
         }
-        let (iter_expr, iter_ty) = self.generator_iterable(module, &comp.iter, env, line)?;
+        let nested_set = matches!(kind, GeneratorBody::NestedSet(_));
+        let (iter_expr, iter_ty) = if nested_set {
+            self.set_iterable(module, &comp.iter, env, line)?
+        } else {
+            self.generator_iterable(module, &comp.iter, env, line)?
+        };
+        // Distinct Dafny-only identifiers prevent shadowing a previous target,
+        // including tuple components and Python's ordinary variable named "_".
+        let binder = || format!("item'{}", comp.target.range().start().to_usize());
         let elem_ty = match &iter_ty {
             Type::Seq(inner) | Type::Set(inner) => (**inner).clone(),
             other => {
@@ -995,7 +1161,11 @@ impl Lowerer {
         let (dafny_var, tuple_bindings): (String, Vec<(String, usize)>) = match &comp.target {
             py::Expr::Name(target_name) => {
                 let py_var = target_name.id.as_str().to_string();
-                let dv = sanitize_ident(&py_var);
+                let dv = if nested_set {
+                    binder()
+                } else {
+                    sanitize_ident(&py_var)
+                };
                 inner_env.insert(py_var, dv.clone(), elem_ty);
                 (dv, Vec::new())
             }
@@ -1021,7 +1191,11 @@ impl Lowerer {
                         ),
                     ));
                 }
-                let pair_var = self.fresh_local_name(env, "item");
+                let pair_var = if nested_set {
+                    binder()
+                } else {
+                    self.fresh_local_name(env, "item")
+                };
                 let mut bindings = Vec::with_capacity(t.elts.len());
                 for (k, elt) in t.elts.iter().enumerate() {
                     let py::Expr::Name(n) = elt else {
@@ -1032,8 +1206,12 @@ impl Lowerer {
                         ));
                     };
                     let py_n = n.id.as_str();
-                    if py_n != "_" {
-                        let dn = sanitize_ident(py_n);
+                    if nested_set || py_n != "_" {
+                        let dn = if nested_set {
+                            format!("{pair_var}'{k}")
+                        } else {
+                            sanitize_ident(py_n)
+                        };
                         inner_env.insert(py_n.to_string(), dn.clone(), elem_tys[k].clone());
                         bindings.push((dn, k));
                     }
@@ -1069,7 +1247,12 @@ impl Lowerer {
             GeneratorBody::Predicate => {
                 (self.lower_as_bool(module, elt_ast, &inner_env)?, Type::Bool)
             }
-            GeneratorBody::Value => self.lower_expr(module, elt_ast, &inner_env, None)?,
+            GeneratorBody::Value | GeneratorBody::NestedSet([]) => {
+                self.lower_expr(module, elt_ast, &inner_env, None)?
+            }
+            GeneratorBody::NestedSet(rest) => {
+                self.nested_set_level(module, rest, elt_ast, &inner_env, line)?
+            }
             GeneratorBody::Nested(gen_expr, is_any) => {
                 let mut nested = gen_expr.clone();
                 nested.generators.remove(0);

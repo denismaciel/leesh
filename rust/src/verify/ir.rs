@@ -210,6 +210,7 @@ pub struct PreludeNeeds {
     pub map_keys_seq: bool,
     pub set_to_seq: bool,
     pub seq_to_set: bool,
+    pub flatten_set: bool,
     pub seq_reversed: bool,
     pub dedupe_seq: bool,
     pub str_lt: bool,

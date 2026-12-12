@@ -1741,17 +1741,36 @@ impl Lowerer {
             {
                 return Err(self.err_at(module, line, "cannot compare an optional callback"));
             }
-            if self.python_mode && Self::dynamic_object(&ty) {
-                if !matches!(op, py::CmpOp::Is | py::CmpOp::IsNot) {
+            let identity = matches!(op, py::CmpOp::Is | py::CmpOp::IsNot);
+            if self.python_mode
+                && (Self::dynamic_object(&ty) || (identity && !matches!(ty, Type::Option(_))))
+            {
+                if !identity {
                     return Err(self.err_at(module, line, "cannot compare an opaque value"));
                 }
+                if matches!(ty, Type::Result(..)) {
+                    return Err(self.err_at(
+                        module,
+                        line,
+                        "bind a raising call before comparing its value",
+                    ));
+                }
+                if matches!(value, Expr::NoneLit) {
+                    return Ok(Expr::BoolLit(op == py::CmpOp::Is));
+                }
+                // A specialized parameter can make the test constant. Keep the
+                // operand in a let so its own obligations are still checked.
                 let name = self.fresh_local_name(env, "checked_object");
-                let test = self.build_isinstance_check(
-                    &Expr::Var(name.clone()),
-                    &ty,
-                    &Type::NoneOnly,
-                    line,
-                )?;
+                let test = if ty == Type::Unit {
+                    Expr::BoolLit(true)
+                } else {
+                    self.build_isinstance_check(
+                        &Expr::Var(name.clone()),
+                        &ty,
+                        &Type::NoneOnly,
+                        line,
+                    )?
+                };
                 return Ok(Expr::Let {
                     var: name,
                     val: Box::new(value),

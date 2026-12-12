@@ -534,6 +534,7 @@ impl Emitter {
             || p.map_keys_seq
             || p.set_to_seq
             || p.seq_to_set
+            || p.flatten_set
             || p.seq_reversed
             || p.dedupe_seq
             || p.str_lt
@@ -1366,6 +1367,14 @@ impl Emitter {
             self.emit_line(
                 "    ensures forall i, j :: 0 <= i < j < |result| ==> result[i] != result[j]",
             );
+        }
+        if p.flatten_set {
+            sep(self);
+            self.emit_line("  function Py'FlattenSet<T(==, !new)>(ss: set<set<T>>): (r: set<T>)");
+            self.emit_line("    ensures forall x :: x in r <==> (exists s :: s in ss && x in s)");
+            self.emit_line("  {");
+            self.emit_line("    set s, x | s in ss && x in s :: x");
+            self.emit_line("  }");
         }
         if p.seq_to_set {
             sep(self);

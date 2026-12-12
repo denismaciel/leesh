@@ -1774,6 +1774,16 @@ impl Lowerer {
                     }
                     match arg {
                         py::Expr::Generator(gen_expr) => {
+                            if self.python_mode && gen_expr.generators.len() > 1 {
+                                self.check_builtin(module, callee_name, env, line)?;
+                                if !call.arguments.keywords.is_empty() {
+                                    return Err(self.err_at(
+                                        module,
+                                        line,
+                                        "unexpected set keyword",
+                                    ));
+                                }
+                            }
                             return self.lower_set_comp_from_gen(module, gen_expr, env, line);
                         }
                         py::Expr::Set(_) => {
