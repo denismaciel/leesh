@@ -67,9 +67,7 @@ impl Lowerer {
                 "line {line}: set comprehension target must be a simple variable name"
             )));
         };
-        let (raw_iter_expr, raw_iter_ty) = self.lower_expr(module, &comp.iter, env, None)?;
-        let (iter_expr, iter_ty) =
-            self.coerce_tuple_to_seq_if_unifiable(raw_iter_expr, raw_iter_ty, line)?;
+        let (iter_expr, iter_ty) = self.generator_iterable(module, &comp.iter, env, line)?;
         let elem_ty = match iter_ty {
             Type::Seq(inner) | Type::Set(inner) => *inner,
             other => {
@@ -850,6 +848,38 @@ impl Lowerer {
         ))
     }
 
+    // Iterating a Python string yields one-character strings. Slicing
+    // preserves their Python type, including for non-BMP Unicode scalars.
+    fn iterable_values(
+        &mut self,
+        module: &str,
+        iter: &py::Expr,
+        env: &LocalEnv,
+        line: usize,
+    ) -> Result<(Expr, Type), VerifyError> {
+        let (raw, ty) = self.lower_expr(module, iter, env, None)?;
+        if self.python_mode && ty == Type::Str {
+            let idx_var = self.fresh_local_name(env, "char_index");
+            let index = Expr::Var(idx_var.clone());
+            let next = Expr::BinOp {
+                op: BinOp::Add,
+                left: Box::new(index.clone()),
+                right: Box::new(Expr::IntLit(1)),
+            };
+            let chars = Expr::SeqMap {
+                idx_var,
+                len: Box::new(Expr::Len(Box::new(raw.clone()))),
+                body: Box::new(Expr::Slice {
+                    target: Box::new(raw),
+                    start: Some(Box::new(index)),
+                    end: Some(Box::new(next)),
+                }),
+            };
+            return Ok((chars, Type::Seq(Box::new(Type::Str))));
+        }
+        self.coerce_tuple_to_seq_if_unifiable(raw, ty, line)
+    }
+
     fn generator_iterable(
         &mut self,
         module: &str,
@@ -867,8 +897,7 @@ impl Lowerer {
             if !call.arguments.keywords.is_empty() {
                 return Err(self.err_at(module, line, "pairwise expects a positional argument"));
             }
-            let (raw, ty) = self.lower_expr(module, arg, env, None)?;
-            let (seq, ty) = self.coerce_tuple_to_seq_if_unifiable(raw, ty, line)?;
+            let (seq, ty) = self.iterable_values(module, arg, env, line)?;
             let Type::Seq(elem) = ty else {
                 return Err(self.err_at(module, line, "pairwise requires a sequence"));
             };
@@ -898,8 +927,7 @@ impl Lowerer {
                 Type::Seq(Box::new(Type::Tuple(vec![(*elem).clone(), *elem]))),
             ));
         }
-        let (raw, ty) = self.lower_expr(module, iter, env, None)?;
-        self.coerce_tuple_to_seq_if_unifiable(raw, ty, line)
+        self.iterable_values(module, iter, env, line)
     }
 
     pub(super) fn lower_generator_clauses(
@@ -1230,11 +1258,8 @@ impl Lowerer {
                 };
                 elt_expr = subst_expr(&elt_expr, dn, &elem_at_i);
             }
-            // Note: `zip(..., strict=True)` raises `ValueError` at runtime in Python if
-            // sequence lengths differ. We keep the pure `seq(MinInt(...), ...)` form here
-            // rather than injecting an inline `assert |a| == |b|;` because existing specs
-            // and `by { ... }` proof blocks (e.g. `batch_b::zip_add` and Coverwatch
-            // `rate_limiting.py:acquire`) rely on the unguarded `MinInt` term shape.
+            // Legacy sidecars depend on the exact MinInt term. Python
+            // proofs also check the length condition before consuming zip.
             let mut len_expr = Expr::Len(Box::new(seq_exprs[0].clone()));
             for s in &seq_exprs[1..] {
                 len_expr =
@@ -1245,6 +1270,16 @@ impl Lowerer {
                 len: Box::new(len_expr),
                 body: Box::new(elt_expr),
             };
+            if self.python_mode {
+                let mode = self.lower_zip_strict_cond(module, zip_call, env)?;
+                if let Some(expr) = build_zip_strict_assert(&seq_exprs, mode) {
+                    res = Expr::Assert {
+                        expr,
+                        loc: Some(self.loc_at(module, line)),
+                        body: Box::new(res),
+                    };
+                }
+            }
             for (var, val) in let_bindings.into_iter().rev() {
                 res = Expr::Let {
                     var,
@@ -1262,6 +1297,11 @@ impl Lowerer {
                 "line {line}: tuple/list comprehension requires a sequence iterable"
             )));
         };
+
+        if self.python_mode && cond.is_none() && matches!(&elt_expr, Expr::Var(v) if v == &loop_var)
+        {
+            return Ok((iter_expr, Type::Seq(elem_ty)));
+        }
 
         // Pure map without `if` filter -> idiomatic Dafny `seq(|xs|, i requires 0 <= i < |xs| => ...)`.
         if cond.is_none() {

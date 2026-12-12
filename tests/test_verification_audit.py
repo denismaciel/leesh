@@ -296,3 +296,49 @@ def test_report_preserves_source(project: Project) -> None:
     assert result.returncode == 2
     assert "--report cannot overwrite" in result.stderr
     assert path.read_bytes() == source
+
+
+def test_unicode_iteration(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "test_chars.py": """\
+        from itertools import pairwise
+
+        def chars(s: str) -> list[str]:
+            return [c for c in s]
+
+        def test_chars(s: str) -> None:
+            assert len(chars(s)) == len(s)
+            assert all(len(c) == 1 for c in s)
+            assert all(len(a + b) == 2 for a, b in pairwise(s))
+            result = chars("a🙂")
+            assert len(result) == 2
+            assert result[0] == "a"
+            assert result[1] == "🙂"
+            assert chars("a🙂") == ["a", "🙂"]
+        """
+        }
+    )
+    result = project.run("verify", "check", "--python-tests", "--dafny", dafny, "test_chars.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_strict_zip_comprehension(project: Project, dafny: str) -> None:
+    project.write(
+        {
+            "strict.py": """\
+        def safe(a: list[int], b: list[int]) -> list[int]:
+            if len(a) != len(b):
+                return []
+            return [x + y for x, y in zip(a, b, strict=True)]
+
+        def unsafe(a: list[int], b: list[int]) -> list[int]:
+            return [x + y for x, y in zip(a, b, strict=True)]
+        """
+        }
+    )
+    result = project.run("verify", "check", "--auto", "--dafny", dafny, "strict.py")
+    assert result.returncode == 1
+    assert "PASS strict::safe" in result.stdout
+    assert "FAIL strict::unsafe" in result.stderr
+    assert "assertion might not hold" in result.stderr
