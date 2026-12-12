@@ -121,12 +121,20 @@ impl Lowerer {
                 stmt_idx,
             }) if matches!(expr, py::Expr::Call(_)) => {
                 let f = Self::get_fn_def_stmt(self.loader.get(&source), stmt_idx, None);
-                let Some(py::Expr::Name(n)) = f.returns.as_deref() else {
-                    return Ok(None);
-                };
                 if f.type_params.is_some() || !f.decorator_list.is_empty() || f.is_async {
                     return Ok(None);
                 }
+                // A translated payload constructor returns its complete
+                // closed union. All constructor bodies are still checked.
+                if source.starts_with("fini'")
+                    && let Some(annotation @ py::Expr::BinOp(_)) = f.returns.as_deref()
+                {
+                    let annotation = annotation.clone();
+                    return self.lower_type(&source, &annotation).map(Some);
+                }
+                let Some(py::Expr::Name(n)) = f.returns.as_deref() else {
+                    return Ok(None);
+                };
                 let name = n.id.to_string();
                 self.loader.get(&source).require_unique(&name)?;
                 self.loader.resolve_symbol(&source, &name)?

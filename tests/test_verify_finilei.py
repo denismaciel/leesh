@@ -39,6 +39,17 @@ RULES = """
             Some(existing) => existing == raw
             Nothing => False
 
+    pub enum Lookup:
+        Missing
+        Inactive
+        Found(owner: String)
+
+    pub def belongs(lookup: Lookup, name: String) -> Bool:
+        match lookup:
+            Missing => False
+            Inactive => False
+            Found(owner) => owner == name
+
     pub def choose(flag: Bool) -> Option[Violation]:
         if flag:
             Some(TooShort)
@@ -277,3 +288,25 @@ def test_from_enum_requires_public_variants(project: Project, change: str) -> No
     output = check(project, source)
     expected = {"valid": "1 passed", "wrong": "1 failed"}.get(change, "1 blocked")
     assert expected in output, output
+
+
+@pytest.mark.usefixtures("adapter")
+@pytest.mark.parametrize("wrong", [False, True])
+def test_payload_match(project: Project, wrong: bool) -> None:
+    source = """
+        from loader import load_rules
+        rules = load_rules("policies", "validation")
+
+        def lookup(name: str) -> object:
+            if name == "":
+                return rules.Missing()
+            return rules.Found(name)
+
+        def test_lookup(a: str, b: str) -> None:
+            assert rules.belongs(lookup(a), b) == (a != "" and a == b)
+            assert not rules.belongs(rules.Missing(), b)
+            assert not rules.belongs(rules.Inactive(), a)
+            assert rules.belongs(rules.Found(a), b) == (a == b)
+    """
+    output = check(project, source.replace("a == b", "a != b") if wrong else source)
+    assert ("1 failed" if wrong else "1 passed") in output, output

@@ -37,6 +37,7 @@ impl Value {
 struct Frame {
     locals: Vec<Option<Value>>,
     stack: Vec<Value>,
+    matched: std::collections::HashMap<String, finilei_ir::MatchTag>,
     excluded: std::collections::HashMap<String, Vec<finilei_ir::MatchTag>>,
     function: usize,
 }
@@ -127,6 +128,7 @@ impl Translator<'_> {
                     Frame {
                         locals,
                         stack: vec![],
+                        matched: Default::default(),
                         excluded: Default::default(),
                         function: id,
                     },
@@ -239,8 +241,29 @@ impl Translator<'_> {
                 Op::MakeRecord {
                     decl,
                     variant,
-                    fields: 0,
-                } => Code(self.model.variant(self.program, decl, variant)?),
+                    fields,
+                } => {
+                    let args = frame
+                        .args(fields)?
+                        .into_iter()
+                        .map(Value::code)
+                        .collect::<Check<Vec<_>>>()?;
+                    Code(self.model.variant(self.program, decl, variant, args)?)
+                }
+                Op::PeekField(i) => {
+                    let subject = frame.stack.last().ok_or("missing record")?.clone().code()?;
+                    let Some(finilei_ir::MatchTag::Variant { decl, variant }) =
+                        frame.matched.get(&subject)
+                    else {
+                        return Err("unchecked field access".into());
+                    };
+                    let DeclKindMeta::Enum { variants } = &self.program.declarations[*decl].kind
+                    else {
+                        return Err("expected variant".into());
+                    };
+                    let field = &variants[*variant as usize].fields[i as usize].0;
+                    Code(format!("({subject}).{field}"))
+                }
                 Op::MakeOk | Op::MakeErr | Op::MakeSome => self.model.wrap(
                     self.program,
                     &self.program.functions[frame.function].meta.return_type,
@@ -267,6 +290,7 @@ impl Translator<'_> {
                         .ok_or("missing match subject")?
                         .clone()
                         .code()?;
+                    frame.matched.insert(subject.clone(), tag);
                     let excluded = frame.excluded.entry(subject.clone()).or_default();
                     let Some(cond) = self.model.test(self.program, tag, &subject, excluded)? else {
                         continue;
@@ -274,6 +298,7 @@ impl Translator<'_> {
                     let restore = self.straight_line;
                     self.straight_line = false;
                     let a = self.run(chunk, frame.clone(), pc, depth + 1)?.code()?;
+                    frame.matched.remove(&subject);
                     frame.excluded.entry(subject).or_default().push(tag);
                     let b = self
                         .run(chunk, frame, pc + offset as usize, depth + 1)?
@@ -365,10 +390,11 @@ fn main() -> Check<()> {
     // Distinguish an exported type or constructor from a misspelled function
     // when a Python caller consumes a richer interface than this model covers.
     for (name, &(decl, variant)) in &public.variants {
-        match model.variant(&p, decl, variant) {
-            Ok(value) if !name.starts_with("Fini") => {
-                let ty = model.enumeration(&p, decl)?;
-                exports.push_str(&format!("def {name}() -> {ty}:\n    return {value}\n"));
+        let mut candidate = model.clone();
+        match candidate.constructor(&p, decl, variant, name) {
+            Ok(def) if !name.starts_with("Fini") => {
+                model = candidate;
+                exports.push_str(&def);
             }
             _ => eprintln!("{name}: unsupported variant constructor"),
         }

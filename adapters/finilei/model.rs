@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Clone)]
 pub struct Model {
+    visiting: std::collections::BTreeSet<usize>,
     declarations: BTreeMap<String, String>,
 }
 
@@ -13,12 +14,8 @@ fn enum_variants(p: &Program, id: usize) -> Check<&[finilei_ir::VariantMeta]> {
     let DeclKindMeta::Enum { variants } = &decl.kind else {
         return Err("expected enum".into());
     };
-    if decl.opaque
-        || !decl.type_parameters.is_empty()
-        || variants.is_empty()
-        || variants.iter().any(|v| !v.fields.is_empty())
-    {
-        return Err("expected fieldless enum".into());
+    if decl.opaque || !decl.type_parameters.is_empty() || variants.is_empty() {
+        return Err("unsupported enum".into());
     }
     Ok(variants)
 }
@@ -34,8 +31,65 @@ impl Model {
         text
     }
 
+    // Represent data-carrying variants by distinct frozen records. All their
+    // public constructors return the same union so callers can narrow on tags.
+    fn payload(&mut self, p: &Program, id: usize) -> Check<String> {
+        let variants = enum_variants(p, id)?;
+        if !self.visiting.insert(id) {
+            return Err("recursive enum".into());
+        }
+        let mut names = vec![];
+        for (i, v) in variants.iter().enumerate() {
+            let name = format!("FiniVariant{id}V{i}");
+            if !self.declarations.contains_key(&name) {
+                let mut def = format!("@dataclass(frozen=True)\nclass {name}:\n");
+                if v.fields.is_empty() {
+                    def += "    pass\n";
+                }
+                for (field, ty) in &v.fields {
+                    const RESERVED: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield";
+                    if !field.starts_with(|c: char| c.is_ascii_alphabetic())
+                        || !field
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        || RESERVED.split_whitespace().any(|kw| kw == field)
+                    {
+                        return Err("unsupported field name".into());
+                    }
+                    def += &format!("    {field}: {}\n", self.ty(p, ty)?);
+                }
+                self.declarations.insert(name.clone(), def);
+            }
+            names.push(name);
+        }
+        self.visiting.remove(&id);
+        Ok(names.join(" | "))
+    }
+
+    pub fn constructor(&mut self, p: &Program, id: usize, index: u16, name: &str) -> Check<String> {
+        let ty = self.enumeration(p, id)?;
+        let fields = &enum_variants(p, id)?[index as usize].fields;
+        let mut params = vec![];
+        let mut args = vec![];
+        for (i, (_, t)) in fields.iter().enumerate() {
+            params.push(format!("param{i}: {}", self.ty(p, t)?));
+            args.push(format!("param{i}"));
+        }
+        if !params.is_empty() {
+            params.push("/".into());
+        }
+        let value = self.variant(p, id, index, args)?;
+        Ok(format!(
+            "def {name}({}) -> {ty}:\n    return {value}\n",
+            params.join(", ")
+        ))
+    }
+
     pub fn enumeration(&mut self, p: &Program, id: usize) -> Check<String> {
         let members = enum_variants(p, id)?;
+        if members.iter().any(|v| !v.fields.is_empty()) {
+            return self.payload(p, id);
+        }
         let name = format!("FiniEnum{id}");
         self.declarations.entry(name.clone()).or_insert_with(|| {
             let mut def = format!("class {name}(Enum):\n");
@@ -47,8 +101,17 @@ impl Model {
         Ok(name)
     }
 
-    pub fn variant(&mut self, p: &Program, id: usize, index: u16) -> Check<String> {
+    pub fn variant(
+        &mut self,
+        p: &Program,
+        id: usize,
+        index: u16,
+        args: Vec<String>,
+    ) -> Check<String> {
         let name = self.enumeration(p, id)?;
+        if name.starts_with("FiniVariant") {
+            return Ok(format!("FiniVariant{id}V{index}({})", args.join(", ")));
+        }
         let member = &enum_variants(p, id)?[index as usize].name;
         Ok(format!("{name}.{member}"))
     }
@@ -123,7 +186,12 @@ impl Model {
         use MatchTag::*;
         let (cond, others) = match tag {
             Variant { decl, variant } => {
-                let value = self.variant(p, decl, variant)?;
+                let ty = self.enumeration(p, decl)?;
+                let cond = if ty.starts_with("FiniVariant") {
+                    format!("isinstance({subject}, FiniVariant{decl}V{variant})")
+                } else {
+                    format!("{subject} == {}", self.variant(p, decl, variant, vec![])?)
+                };
                 let others = enum_variants(p, decl)?
                     .iter()
                     .enumerate()
@@ -132,7 +200,7 @@ impl Model {
                         variant: i as u16,
                     })
                     .collect::<Vec<_>>();
-                (format!("{subject} == {value}"), others)
+                (cond, others)
             }
             Some | Nothing => {
                 self.wrapper("Nothing", "", "");

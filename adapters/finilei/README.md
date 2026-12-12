@@ -61,7 +61,7 @@ loaders stay blocked. The Finilei compiler resolves the rule's own imports.
 
 The translator supports positional scalar parameters, pure calls, forward
 branches, integer arithmetic, text operations, selected collection operations,
-fieldless enum constructors and matches, and multiple typed Option and Result
+enum constructors and matches with positional payloads, and multiple typed Option and Result
 signatures in one module. Python callers can construct Some and Nothing for
 modeled payloads and narrow wrappers with isinstance. The adapter checks both
 directions of enum conversion. Python-to-Finilei conversion requires a public
@@ -72,7 +72,7 @@ Python's four extra information separators. A missing Python enum member
 creates a proof obligation that the corresponding error cannot occur.
 
 General recursion, effectful functions, foreign calls, arbitrary closures,
-record patterns, division and many native operations remain unsupported.
+struct patterns, recursive payloads, division and many native operations remain unsupported.
 Translation has depth, instruction and expression limits. To inspect supported
 functions and individual refusal reasons, run the adapter on a trusted file.
 
