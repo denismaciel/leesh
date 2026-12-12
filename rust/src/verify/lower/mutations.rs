@@ -5,6 +5,8 @@ use super::*;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::TextRange;
 
+mod reads;
+
 fn name(expr: &py::Expr) -> Option<&str> {
     expr.as_name_expr().map(|n| n.id.as_str())
 }
@@ -358,6 +360,9 @@ impl<'a> Visitor<'a> for Uses<'_> {
                     self.visit_body(&clause.body);
                 }
             }
+            py::Stmt::For(f) if !f.is_async && name(&f.iter) == Some(self.container) => {
+                self.traversal(f);
+            }
             py::Stmt::While(w) => {
                 self.predicate(&w.test);
                 self.visit_body(&w.body);
@@ -408,36 +413,7 @@ impl<'a> Visitor<'a> for Uses<'_> {
             {
                 self.visit_expr(&c.operands[0])
             }
-            // Built-in conversions consume the container immediately and
-            // return a scalar or a snapshot. Nested values remain borrowed.
-            py::Expr::Call(c)
-                if name(&c.func).is_some_and(|id| {
-                    matches!(id, "len" | "bool" | "list" | "tuple" | "set" | "frozenset")
-                        && (self.builtin)(id)
-                }) && matches!(c.arguments.args.as_slice(), [arg] if name(arg) == Some(self.container))
-                    && c.arguments.keywords.is_empty() => {}
-            py::Expr::Call(c)
-                if name(&c.func)
-                    .is_some_and(|id| matches!(id, "any" | "all") && (self.builtin)(id))
-                    && c.arguments.keywords.is_empty() =>
-            {
-                if let [py::Expr::Generator(g)] = c.arguments.args.as_slice()
-                    && let [comp] = g.generators.as_slice()
-                    && !comp.is_async
-                    && name(&comp.iter) == Some(self.container)
-                {
-                    // Only the iteration source may reference the container.
-                    self.reject_capture = true;
-                    self.visit_expr(&comp.target);
-                    for test in &comp.ifs {
-                        self.visit_expr(test);
-                    }
-                    self.visit_expr(&g.elt);
-                    self.reject_capture = false;
-                } else {
-                    self.visit_arguments(&c.arguments);
-                }
-            }
+            py::Expr::Call(c) if self.eager_read(c) => {}
             _ => visitor::walk_expr(self, expr),
         }
     }
