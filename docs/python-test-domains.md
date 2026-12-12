@@ -5,6 +5,7 @@ Run `leesh verify check --python-tests tests/test_limits.py` to prove the assert
 ```python
 from hypothesis import given, strategies as st
 
+
 @given(st.lists(st.integers(1, 4), min_size=1, max_size=5), st.text(min_size=2))
 def test_bounds(rows: list[int], title: str) -> None:
     assert rows[0] > 0
@@ -33,11 +34,13 @@ Both `text` and `lists` support named `min_size` and `max_size`. Sizes are inclu
 ```python
 from hypothesis import given, strategies as st
 
+
 @st.composite
 def intervals(draw):
     low = draw(st.integers(min_value=-3))
     high = draw(st.integers(min_value=low))
     return low, high
+
 
 @given(intervals())
 def test_ordered(pair: tuple[int, int]) -> None:
@@ -51,6 +54,7 @@ Use a top-level composite with one draw parameter. Return each draw exactly once
 
 ```python
 import pytest
+
 
 @pytest.mark.parametrize("x, y", [(1, 2), (3, 4)])
 def test_linked(x: int, y: int) -> None:

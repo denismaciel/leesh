@@ -55,10 +55,9 @@ imports the test or executes a suggested call.
   `test_*.py` and `*_test.py`. Explicit files can have any name. Use
   synchronous tests with assignments and assertions ending in an unconditional
   assertion. A test may omit its `-> None`. Plain typed parameters range over
-  their entire modeled type. Pytest fixtures and parametrization are unsupported.
-  A single imported Hypothesis `@given` may bind every parameter by name to
-  `integers` with literal inclusive bounds or `booleans()`, matching the
-  parameter types. Other decorators and strategies are blocked.
+  their entire modeled type. See [Python test domains](python-test-domains.md)
+  for positional and named Hypothesis strategies, composite draws, frozen
+  records, enums and literal pytest parametrization. Fixtures are unsupported.
 - Give a directory or omit paths for discovery. Repeat `--function` for several
   names in one file. Each selected function gets its own proof and cache file
   under `__python__/`. These modes reject trusted axioms and companion overrides.
@@ -72,14 +71,67 @@ reflect an incomplete model or missing invariant. Confirm suspected defects
 in Python before changing production code.
 
 Ordinary `assert` and `typing.assert_never` now generate proof obligations.
-Leesh infers checked bounds for simple zero-based loops and supports one
-specialization of a field-only generic dataclass per proof. In both new modes
-it checks a restricted `__post_init__` guard at construction and
-`dataclasses.replace` sites. The supported guard is a single
-`if self.value < 0: raise ValueError("negative")` on an integer field.
-Leesh makes no such assumption about incoming records. Dynamic imports,
-arbitrary constructor hooks, and concurrent behavior remain outside this
-workflow.
+Leesh infers bounds for simple counting loops, checks restricted integer
+guards in `__post_init__` at constructor and `dataclasses.replace` calls, and
+tracks narrowed types in supported unions. Incoming records still need their
+own checks. Dynamic imports and arbitrary constructor hooks can block a proof.
+
+### Example using an existing property test
+
+Save this as `test_sort.py` and run
+`leesh verify check --python-tests test_sort.py`.
+
+```python
+from itertools import pairwise
+from hypothesis import given, strategies as st
+
+
+def sort(xs: list[int]) -> list[int]:
+    return sorted(xs)
+
+
+@given(st.lists(st.integers()))
+def test_sort(xs: list[int]) -> None:
+    result = sort(xs)
+    assert len(result) == len(xs)
+    assert all(a <= b for a, b in pairwise(result))
+```
+
+Dafny checks the integer sorting model, including preservation of the input
+multiset. The test itself specifies length and adjacent ordering. A different
+implementation returning the same number of zeros could satisfy both assertions.
+
+### Audit a proof
+
+```bash
+leesh verify check --auto orders.py --report audit.json
+leesh verify mutate --python-tests tests/test_orders.py --function test_next_id --fail-on-survivor
+leesh verify diff orders.py --function next_id --allow-exec --samples 100 --seed 42
+```
+
+The report lists each target, its status, generated file when available,
+preconditions, assumptions and diagnostics. Counts include helper obligations.
+The verifier checks for contradictory root preconditions by trying to prove
+an impossible postcondition. This can catch vacuous proofs but cannot establish
+that every domain is inhabited. Use the [regression runner](proof-benchmarks.md)
+to compare results across revisions.
+
+Mutation checking changes the translated implementation behind a fixed test.
+Survivors can reveal missing assertions. A run with no applicable mutations
+cannot demonstrate test strength.
+
+The Python CLI's `diff` command first runs the static check and compares eligible
+models compiled by Dafny with the original Python on sampled inputs. A skipped
+comparison or zero tested inputs fails the command. Sampling can expose a
+translation bug but cannot prove equivalence. The model assumes accurate type
+annotations, pure values and ordinary imports. Mathematical reals can differ
+from floating-point Python. ASCII case transformations require a proven ASCII
+input, for example a branch guarded by `s.isascii()`.
+
+For retries, ordering, idempotency and deadlocks, use the Python CLI's
+[bounded TLA+ workflow](verify-state.md). Both `diff` and `state` require
+`--allow-exec` because they run trusted Python with your account's permissions.
+Static `verify check` never imports the target.
 
 ## Quick start
 

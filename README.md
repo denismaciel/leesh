@@ -136,11 +136,16 @@ Describe your current layout before moving files: define a custom layout or cust
 
 ## Formal verification (experimental)
 
-Because `leesh check` enforces pure, typed, frozen `core` modules, `leesh verify` translates annotated `core` functions directly into Dafny 4.11 and proves Pythonic `# @ requires` / `# @ ensures` / `# @ invariant` contracts with Z3 — with zero runtime overhead, sibling `.verify.dfy` proof sidecars, and Pythonic counterexamples on failure.
+Start with existing typed Python, assertions and [property tests](docs/python-test-domains.md).
+Leesh generates Dafny and checks the resulting obligations with Z3. Add
+`# @ requires` or `# @ ensures` when you need a stronger contract.
+The Python CLI can also [check bounded concurrent schedules](docs/verify-state.md)
+using a trusted Python transition function and TLC.
 
 ```bash
 leesh verify setup            # download & verify pinned Dafny 4.11.0 (or pass --auto-setup)
-leesh verify inspect src/app/orders/core.py
+leesh verify check --auto src/app/orders/core.py --report audit.json
+leesh verify check --python-tests tests/test_orders.py
 leesh verify summary          # fast trust table: verified callables, sidecars, trusted axioms
 leesh verify check --changed  # verify git-modified # @ verify modules in parallel
 ```

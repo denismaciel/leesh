@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-- Added experimental [Python proof modes](docs/verify.md#prove-existing-python)
-  for core functions and ordinary tests, including bounded Hypothesis integers,
-  booleans and replayable candidate counterexamples.
-- Verification now checks Python assertions and unreachable branches, infers
-  simple loop bounds, and translates field-only generic dataclasses and
-  filtered union projections. The new modes also check simple constructor guards.
+- Added [proofs over existing Python](docs/verify.md#prove-existing-python)
+  with Hypothesis and pytest domains, typed unions, constructor guards, inferred
+  loop bounds, collection operations and integer sorting.
+- Added proof audit reports, mutation checks for Python tests, differential
+  execution against Python and a [consumer regression runner](docs/proof-benchmarks.md).
+- Added [bounded TLA+ checks](docs/verify-state.md) for trusted Python transitions,
+  including retry safety, event order and replayable failure traces.
 
 ## 0.29.0
 
