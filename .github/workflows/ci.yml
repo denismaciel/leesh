@@ -24,7 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13", "3.14"]
+        python: ["3.14"]
+        shard: ["1/5", "2/5", "3/5", "4/5", "5/5"]
+        include:
+          - python: "3.12"
+          - python: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,23 +43,36 @@ jobs:
           name: ci-native
           path: rust/target/release
       - run: chmod +x rust/target/release/leesh-rust
-      - name: Enable the pinned solver for Python verification tests
-        if: matrix.python == '3.14'
+      - name: Check generated Unicode data
+        if: matrix.shard == '1/5'
         run: |
           uv run --no-project python scripts/generate_unicode.py
           git diff --exit-code -- rust/src/verify/unicode
+      - name: Enable the pinned solver for Python verification tests
+        if: matrix.python == '3.14'
+        run: |
           rust/target/release/leesh-rust verify setup
           echo "LEESH_DAFNY=$HOME/.cache/leesh/dafny/4.11.0/dafny/dafny" >> "$GITHUB_ENV"
       - run: make test
-      - name: Compare Python and generated Dafny on deterministic examples
+        if: matrix.python != '3.14'
+      - name: Run Python verification shard
         if: matrix.python == '3.14'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          make dev
+          uv run --no-sync python tests/shard.py "$SHARD" -q --tb=short
+      - run: uv run --no-sync leesh check
+        if: matrix.shard == '1/5'
+      - name: Compare Python and generated Dafny on deterministic examples
+        if: matrix.shard == '1/5'
         env:
           PYTHONHASHSEED: "0"
         run: |
           uv run --no-sync leesh verify diff benchmarks/proofs/examples.py \
             --root . --dafny "$LEESH_DAFNY" --seed 731 --samples 48 --allow-exec
       - name: Check public proof benchmarks for per-target regressions
-        if: matrix.python == '3.14'
+        if: matrix.shard == '1/5'
         run: |
           uv run --no-sync leesh verify check --auto benchmarks/proofs/examples.py \
             --root . --dafny "$LEESH_DAFNY" --forbid-all-axioms \

@@ -35,6 +35,32 @@ Makefile targets:
 | `make release-check` | Verify built wheel and sdist in clean environments |
 | `make release-prepare RUN_ID=<id>` | Generate `native-artifacts.json` from a native workflow run |
 
+### Reproduce a Python CI shard
+
+Python 3.12 and 3.13 run `make test` once each. The Python 3.14 job runs
+pytest on five parallel workers with the pinned Dafny solver. Each worker
+collects the full suite and runs every fifth file in sorted path order,
+starting at its one-based shard number. This keeps module fixtures and
+parametrized cases together. A failed or empty shard fails CI. The first
+shard also checks Unicode data, runs `leesh check` and runs the
+[proof smoke tests](../benchmarks/proofs/README.md).
+
+After building and setting `LEESH_NATIVE_BINARY` as above, reproduce shard
+two from the repository root with Python 3.14.
+
+```bash
+export UV_PYTHON=3.14
+make dev
+uv run --no-sync leesh verify setup
+export LEESH_DAFNY="$HOME/.cache/leesh/dafny/4.11.0/dafny/dafny"
+uv run --no-sync python tests/shard.py 2/5 -q --tb=short
+```
+
+Append `--collect-only` to see the selected tests without executing them.
+Run `make test` for the whole suite locally.
+
+### Rust checks
+
 To run Rust checks directly:
 
 ```bash
