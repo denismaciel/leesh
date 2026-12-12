@@ -1,0 +1,71 @@
+"""Existing Literal annotations constrain inputs and remain obligations on callers."""
+
+from __future__ import annotations
+
+import os
+import shutil
+
+import pytest
+from conftest import Project
+
+
+def verify(project: Project, source: str) -> str:
+    dafny = os.environ.get("LEESH_DAFNY") or os.environ.get("DAFNY_BIN") or shutil.which("dafny")
+    if not dafny:
+        pytest.skip("Dafny unavailable")
+    project.write({"logic.py": source})
+    result = project.run(
+        "verify", "check", "--auto", "--forbid-all-axioms", "--dafny", dafny, "logic.py"
+    )
+    return result.stdout + result.stderr
+
+
+def test_record_domains_checked_at_calls(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        from typing import Literal
+        from dataclasses import dataclass
+
+        Label = Literal["red", "blue"]
+
+        @dataclass(frozen=True)
+        class Row:
+            color: Label
+            count: Literal[1, 2] | None
+
+        def lookup(row: Row) -> int:
+            weights = {"red": 1, "blue": 2}
+            if row.count is not None:
+                assert row.count > 0
+            return weights[row.color]
+
+        def good() -> int:
+            return lookup(Row("blue", None))
+
+        def invalid() -> int:
+            return lookup(Row("green", 1))
+    """,
+    )
+    assert "PASS logic::lookup " in output and "PASS logic::good " in output, output
+    assert "FAIL logic::invalid " in output and "precondition" in output, output
+
+
+def test_literal_keys_preserve_duplicate_writes(project: Project) -> None:
+    output = verify(
+        project,
+        """
+        ITEMS: tuple[tuple[str, int], ...] = (("a", 1), ("b", 2), ("c", 3), ("a", 4))
+
+        def check(n: int) -> int:
+            values = {key: value + n for key, value in ITEMS}
+            assert values["a"] == 4 + n
+            return values["b"] + values["c"]
+
+        def overwritten(xs: list[int]) -> int:
+            values = {key: xs[0] if value == 1 else value for key, value in ITEMS}
+            return values["a"]
+    """,
+    )
+    assert "PASS logic::check" in output, output
+    assert "FAIL logic::overwritten" in output and "index out of range" in output, output

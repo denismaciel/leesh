@@ -646,6 +646,49 @@ impl Lowerer {
             v_expr = subst_expr(&v_expr, dn, &proj);
         }
 
+        // A short literal table can be expanded exactly. This exposes all
+        // keys to the caller without depending on recursive unfolding depth.
+        // Evaluate the source once and use ordered updates for duplicate keys.
+        if self.python_mode
+            && cond.is_none()
+            && let Some(n) = match &iter_expr {
+                Expr::SeqLit(v) => Some(v.len()),
+                Expr::Var(id) if !env.has_dafny_name(id) => self.constants.iter().find_map(|c| {
+                    if c.name == *id
+                        && let Expr::SeqLit(v) = &c.value
+                    {
+                        Some(v.len())
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            }
+            && (1..=8).contains(&n)
+        {
+            let source = format!("table'{}", dc.range().start().to_usize());
+            let mut map = Expr::MapLit(Vec::new());
+            for index in 0..n {
+                let item = Expr::Index {
+                    target: Box::new(Expr::Var(source.clone())),
+                    index: Box::new(Expr::IntLit(index as i64)),
+                };
+                map = Expr::MapUpdate {
+                    map: Box::new(map),
+                    key: Box::new(subst_expr(&k_expr, &loop_var, &item)),
+                    val: Box::new(subst_expr(&v_expr, &loop_var, &item)),
+                };
+            }
+            return Ok((
+                Expr::Let {
+                    var: source,
+                    val: Box::new(iter_expr),
+                    body: Box::new(map),
+                },
+                Type::Map(Box::new(k_ty), Box::new(v_ty)),
+            ));
+        }
+
         let cap_exprs: Vec<&Expr> = match &cond {
             Some(c) => vec![c, &k_expr, &v_expr],
             None => vec![&k_expr, &v_expr],

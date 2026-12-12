@@ -2343,6 +2343,13 @@ impl Lowerer {
                 }
             }
         }
+        if self.python_mode {
+            for param in &meta.params {
+                if let Type::Dataclass(name) = &param.ty {
+                    lit_reqs.extend(self.record_literal_domains(name, &param.name)?);
+                }
+            }
+        }
         if !lit_reqs.is_empty() {
             let n = lit_reqs.len();
             lit_reqs.extend(fn_spec.requires);

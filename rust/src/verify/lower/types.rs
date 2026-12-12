@@ -851,6 +851,56 @@ impl Lowerer {
         }
     }
 
+    /// Field annotations constrain incoming records just as they constrain
+    /// individual parameters. Every caller must establish the same domain.
+    pub(super) fn record_literal_domains(
+        &mut self,
+        name: &str,
+        param: &str,
+    ) -> Result<Vec<String>, VerifyError> {
+        let Some(meta) = self.dataclass_meta.get(name) else {
+            return Ok(Vec::new());
+        };
+        if !meta.type_args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pm = self.loader.get(&meta.module);
+        let py::Stmt::ClassDef(class) = &pm.stmts[meta.class_stmt_idx] else {
+            return Ok(Vec::new());
+        };
+        let annotations: Vec<_> = class
+            .body
+            .iter()
+            .filter_map(|stmt| {
+                let py::Stmt::AnnAssign(field) = stmt else {
+                    return None;
+                };
+                let py::Expr::Name(n) = field.target.as_ref() else {
+                    return None;
+                };
+                let f = meta.fields.iter().find(|f| f.py_name == n.id.as_str())?;
+                let ty = match &f.ty {
+                    Type::Option(inner) => inner.as_ref(),
+                    t => t,
+                };
+                if !matches!(ty, Type::Int | Type::Str | Type::Bool) {
+                    return None;
+                }
+                Some((format!("{param}.{}", f.name), (*field.annotation).clone()))
+            })
+            .collect();
+        let module = meta.module.clone();
+        let mut domains = Vec::new();
+        for (field, annotation) in annotations {
+            if let Some(domain) =
+                self.extract_literal_domain_precondition(&module, &annotation, &field)?
+            {
+                domains.push(domain);
+            }
+        }
+        Ok(domains)
+    }
+
     /// Extract an automatic Dafny domain precondition for a `Literal[...]` parameter type
     /// (including through `Annotated[...]`, type aliases, and `Literal[...] | None`).
     pub(super) fn extract_literal_domain_precondition(
