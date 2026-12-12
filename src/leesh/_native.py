@@ -21,7 +21,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Forward CLI arguments and standard streams to the bundled executable."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:2] == ["verify", "state"]:
-        return state_main(args[2:])
+        return state_main(args[2:], _binary_path())
     if args[:2] == ["verify", "diff"]:
         return checked_main(args[2:], _binary_path())
     binary = _binary_path()

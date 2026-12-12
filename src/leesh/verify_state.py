@@ -13,132 +13,14 @@ import subprocess
 import sys
 import tempfile
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
-from inspect import isfunction
 from pathlib import Path
 
-type Cursor = tuple[int, ...]
-type Action = tuple[int, int]  # actor and event, both zero-based
-type Frame = tuple[int, Cursor]  # one-based application state and actor positions
-
-
-def _key(value: object) -> object:
-    """Preserve type distinctions even in nested values (True == 1 in Python)."""
-    if value is None or type(value) in (str, bool, int):
-        return type(value), value
-    if type(value) is tuple:
-        return tuple, tuple(map(_key, value))
-    if type(value) is frozenset:
-        return frozenset, frozenset(map(_key, value))
-    if (
-        dataclasses.is_dataclass(value)
-        and not isinstance(value, type)
-        and vars(type(value))["__dataclass_params__"].frozen
-    ):
-        return type(value), tuple(_key(getattr(value, f.name)) for f in dataclasses.fields(value))
-    raise ValueError(f"unsupported mutable or opaque model value of type {type(value).__name__}")
-
-
-def _snapshot(value: object) -> str:
-    """Stable across hash seeds, including sets nested inside frozen records."""
-    if type(value) is frozenset:
-        return "frozenset([" + ", ".join(sorted(map(_snapshot, value))) + "])"
-    if type(value) is tuple:
-        return "(" + ", ".join(map(_snapshot, value)) + (",)" if len(value) == 1 else ")")
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields = ", ".join(
-            f"{f.name}={_snapshot(getattr(value, f.name))}" for f in dataclasses.fields(value)
-        )
-        return f"{type(value).__qualname__}({fields})"
-    return repr(value)
-
-
-def _require_bool(value: object, name: str) -> bool:
-    if type(value) is not bool:
-        raise ValueError(f"{name} must return bool")
-    return value
-
-
-@dataclass(frozen=True)
-class Model:
-    initial: object
-    actors: tuple[str, ...]
-    events: tuple[tuple[object, ...], ...]
-    transition: Callable[[object, str, object], object]
-    enabled: Callable[[object, str, object], bool]
-    invariant: Callable[[object], bool]
-    order: tuple[tuple[Action, Action], ...]
-
-    @classmethod
-    def load(cls, path: Path) -> Model:
-        data = runpy.run_path(str(path))
-        actors = data.get("ACTORS")
-        if not isinstance(actors, dict) or not actors:
-            raise ValueError("ACTORS must map actor names to nonempty event tuples")
-        for actor, events in actors.items():
-            if type(actor) is not str or not actor or type(events) is not tuple or not events:
-                raise ValueError("each actor needs a name and a nonempty tuple of events")
-            _key(events)
-        transitions = {
-            value
-            for value in data.values()
-            if isfunction(value) and vars(value).get("__leesh_transition__") is True
-        }
-        if len(transitions) > 1:
-            raise ValueError("model contains multiple decorated transitions")
-        named = data.get("transition")
-        if (
-            isfunction(named)
-            and named.__module__ == "leesh_core.contracts"
-            and named.__name__ == "transition"
-        ):
-            del data["transition"]
-        if transitions:
-            step = transitions.pop()
-            if "transition" in data and data["transition"] is not step:
-                raise ValueError("model defines both named and decorated transitions")
-            data["transition"] = step
-        if "INITIAL" not in data or not callable(data.get("transition")):
-            raise ValueError("model must define INITIAL and transition(state, actor, event)")
-        _key(data["INITIAL"])
-        names = tuple(actors)
-
-        def action(ref: tuple[str, int]) -> Action:
-            name, index = ref
-            if name not in actors or type(index) is not int or not 0 <= index < len(actors[name]):
-                raise ValueError(f"invalid ORDER reference {ref!r}")
-            return names.index(name), index
-
-        order = tuple((action(a), action(b)) for a, b in data.get("ORDER", ()))
-        if any(a == b for a, b in order):
-            raise ValueError("ORDER requires distinct events")
-        return cls(
-            data["INITIAL"],
-            names,
-            tuple(actors.values()),
-            data["transition"],
-            data.get("enabled", lambda *_: True),
-            data.get("invariant", lambda _: True),
-            order,
-        )
-
-    def steps(self, state: object, cursor: Cursor, stride: int) -> Iterator[tuple[Action, Cursor]]:
-        for actor, position in enumerate(cursor):
-            count, attempts = divmod(position, stride)
-            options = []
-            if count < len(self.events[actor]):
-                options.append((count, (count + 1) * stride))
-            if count and attempts + 1 < stride:
-                options.append((count - 1, position + 1))
-            for index, next_position in options:
-                event = self.events[actor][index]
-                if _require_bool(self.enabled(state, self.actors[actor], event), "enabled"):
-                    yield (actor, index), (*cursor[:actor], next_position, *cursor[actor + 1 :])
-
-    def apply(self, state: object, action: Action) -> object:
-        actor, index = action
-        return self.transition(state, self.actors[actor], self.events[actor][index])
+from leesh.verify_induction import induct
+from leesh.verify_infer import discover
+from leesh.verify_model import Action, Cursor, Frame, Model, _key, _require_bool, _snapshot, explore
+from leesh.verify_services import service_model
 
 
 @dataclass
@@ -334,17 +216,52 @@ def _report(trace: Trace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    path = args.model.resolve()
+    if bool(args.storage) != bool(args.service):
+        raise ValueError("--service NAME requires --storage register or atomic")
+    if args.induct and (args.infer or args.service or args.discover):
+        raise ValueError("use --induct alone or with --explore")
+    if (args.infer or args.explore or args.induct) and (
+        args.replay
+        or args.emit_only
+        or args.retries is not None
+        or args.check_idempotency
+        or args.out
+    ):
+        raise ValueError("scheduler options require a scheduled model")
+    if args.infer:
+        print(json.dumps({"candidates": [dataclasses.asdict(t) for t in discover(path)]}, indent=2))
+        return 0
+    if args.induct and args.binary is None:
+        raise ValueError("run leesh verify state for native induction")
+    if args.induct and not args.explore:
+        return induct(path, args.binary, [])
     if not args.allow_exec:
         raise ValueError("pass --allow-exec only for trusted Python models")
     if min(args.max_states, args.timeout) < 1:
         raise ValueError("--max-states and --timeout must be positive")
-    path = args.model.resolve()
     sys.path.insert(0, str(path.parent))
-    model = Model.load(path)
+    if args.explore:
+        result = explore(path, runpy.run_path(str(path)), args.max_states)
+        print(json.dumps(result, indent=2))
+        if result["status"] != "closed":
+            return 1
+        return induct(path, args.binary, result["reachable_facts"]) if args.induct else 0
+    if args.service:
+        if args.retries is not None or args.check_idempotency:
+            raise ValueError("service steps cannot be retried individually")
+        print(f"Assuming one shared {args.storage} store for {args.service}")
+        model = service_model(
+            path, args.service, runpy.run_path(str(path)), atomic=args.storage == "atomic"
+        )
+    else:
+        model = Model.load(path, discover=args.discover)
     if args.replay:
         if args.retries is not None or args.check_idempotency:
             raise ValueError("--replay uses the recorded retry and idempotency settings")
         trace = json.loads(args.replay.read_text(encoding="utf-8"))
+        if args.service and (trace["retries"] or trace["check_idempotency"]):
+            raise ValueError("service traces cannot contain retries")
         replay = _explain(
             model,
             [tuple(c) for c in trace["cursors"]],
@@ -406,7 +323,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, binary: Path | None = None) -> int:
     parser = argparse.ArgumentParser(prog="leesh verify state", description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--allow-exec", action="store_true", help="execute trusted model code")
@@ -420,10 +337,26 @@ def main(argv: list[str] | None = None) -> int:
         "--out", type=Path, help="save generated model, state map and failure trace"
     )
     parser.add_argument("--tlc-jar", type=Path, default=os.getenv("LEESH_TLC_JAR"))
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--infer", action="store_true", help="inspect transition paths without importing Python"
+    )
+    source.add_argument(
+        "--discover", action="store_true", help="dispatch ACTORS to local typed functions"
+    )
+    source.add_argument(
+        "--explore", action="store_true", help="compute repeatable transition closure"
+    )
+    source.add_argument("--service", metavar="NAME", help="model a read/update/write coroutine")
+    parser.add_argument("--storage", choices=("register", "atomic"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--emit-only", action="store_true")
     mode.add_argument("--replay", type=Path, help="re-execute a recorded schedule without TLC")
+    parser.add_argument(
+        "--induct", action="store_true", help="prove invariant preservation using Dafny"
+    )
     args = parser.parse_args(argv)
+    args.binary = binary
     original = sys.path[:]
     try:
         return _run(args)

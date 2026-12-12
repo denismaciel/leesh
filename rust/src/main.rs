@@ -96,6 +96,8 @@ enum Command {
     #[command(after_long_help = "\
 Additional commands in the Python package (execute trusted Python):
   leesh verify diff MODULE --allow-exec      Differential checks against the generated Dafny model
+  leesh verify state MODEL --infer          Inspect typed Python transition paths without execution
+  leesh verify state MODEL --explore --allow-exec  Check repeatable finite actions to closure
   leesh verify state MODEL --allow-exec     Explore transition interleavings with TLA+ and TLC
 
 Directives (`#@` comments):
