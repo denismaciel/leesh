@@ -2401,6 +2401,23 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
         match callee.as_str() {
             "PyAscii" => p.ascii = true,
             "PyOrd" => p.ord = true,
+            "PyPattern" => {
+                p.isalnum = true;
+                p.unicode_predicates.insert("Decimal");
+                p.patterns.insert("class");
+            }
+            "PyFullMatch" => {
+                p.patterns.insert("full");
+            }
+            "PySearch" => {
+                p.patterns.insert("search");
+            }
+            "PySub" => {
+                p.patterns.insert("sub");
+            }
+            "PyFindAll" => {
+                p.patterns.insert("findall");
+            }
             "PyIsDigit" => {
                 p.unicode_predicates.insert("Digit");
             }
@@ -2419,6 +2436,11 @@ pub fn scan_expr_prelude(expr: &Expr, p: &mut PreludeNeeds) {
             }
             "PySortInts" => p.sort_ints = true,
             "PySlice" => p.slice_seq = true,
+            "PyLines" => p.split_lines = true,
+            "PyEscapeHtml" => {
+                p.escape_html = true;
+                p.replace_str = true;
+            }
             "PyTrim" => p.strip = true,
             "PySplit" | "PyPartition" | "PySplitWords" => {
                 p.split_first = true;

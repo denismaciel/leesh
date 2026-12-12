@@ -13,6 +13,9 @@ impl Lowerer {
         expr: &py::Expr,
         env: &LocalEnv,
     ) -> Result<Expr, VerifyError> {
+        if let Some(test) = self.regex_test(module, expr, env)? {
+            return Ok(test);
+        }
         let (e, ty) = self.lower_expr(module, expr, env, Some(&Type::Bool))?;
         Ok(self.truthy_to_bool(e, &ty))
     }
@@ -1613,6 +1616,19 @@ impl Lowerer {
         env: &LocalEnv,
         line: usize,
     ) -> Result<Expr, VerifyError> {
+        if matches!(op, py::CmpOp::Is | py::CmpOp::IsNot)
+            && matches!(rhs_ast, py::Expr::NoneLiteral(_))
+            && let Some(test) = self.regex_test(module, lhs_ast, env)?
+        {
+            return Ok(if op == py::CmpOp::IsNot {
+                test
+            } else {
+                Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: Box::new(test),
+                }
+            });
+        }
         // Handle `x is None` / `x is not None` without prematurely narrowing `x`.
         if matches!(
             op,

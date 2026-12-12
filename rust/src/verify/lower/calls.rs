@@ -15,6 +15,69 @@ impl Lowerer {
         expected_ty: Option<&Type>,
         line: usize,
     ) -> Result<(Expr, Type), VerifyError> {
+        if self.python_mode
+            && let Some(result) = self.regex_value(module, call, env)?
+        {
+            return Ok(result);
+        }
+        if self.python_mode {
+            let pm = self.loader.get(module);
+            let escape = pm.imported_call(&call.func, env, "html", "escape");
+            let lines = matches!(call.func.as_ref(), py::Expr::Attribute(a) if a.attr.as_str() == "splitlines");
+            if escape || lines {
+                let bad =
+                    || VerifyError::new(format!("line {line}: unsupported string call arguments"));
+                let (text, rest, flag) = if escape {
+                    let name = match call.func.as_ref() {
+                        py::Expr::Name(n) => n,
+                        py::Expr::Attribute(a) => a.value.as_name_expr().ok_or_else(bad)?,
+                        _ => return Err(bad()),
+                    };
+                    pm.require_unique(name.id.as_str())?;
+                    let (first, rest) = call.arguments.args.split_first().ok_or_else(bad)?;
+                    (first, rest, "quote")
+                } else {
+                    (
+                        &*call.func.as_attribute_expr().unwrap().value,
+                        call.arguments.args.as_ref(),
+                        "keepends",
+                    )
+                };
+                let (value, ty) = self.lower_expr(module, text, env, Some(&Type::Str))?;
+                let value = self.coerce_expr(value, &ty, &Type::Str, line)?;
+                let option = match (rest, call.arguments.keywords.as_ref()) {
+                    ([], []) => None,
+                    ([arg], []) => Some(arg),
+                    ([], [kw]) if kw.arg.as_ref().is_some_and(|id| id.as_str() == flag) => {
+                        Some(&kw.value)
+                    }
+                    _ => return Err(bad()),
+                };
+                let enabled = if let Some(arg) = option {
+                    let (v, ty) = self.lower_expr(module, arg, env, Some(&Type::Bool))?;
+                    self.coerce_expr(v, &ty, &Type::Bool, line)?
+                } else {
+                    Expr::BoolLit(escape)
+                };
+                return Ok(if escape {
+                    (
+                        Expr::Call {
+                            callee: "PyEscapeHtml".into(),
+                            args: vec![value, enabled],
+                        },
+                        Type::Str,
+                    )
+                } else {
+                    (
+                        Expr::Call {
+                            callee: "PyLines".into(),
+                            args: vec![value, enabled, Expr::IntLit(0)],
+                        },
+                        Type::Seq(Box::new(Type::Str)),
+                    )
+                });
+            }
+        }
         // 1. Method / module-qualified calls (`obj.method(...)` or `math.ceil(...)`)
         if let py::Expr::Attribute(attr) = call.func.as_ref() {
             let method = attr.attr.as_str();
@@ -681,42 +744,27 @@ impl Lowerer {
                 ));
             }
 
-            // `s.rstrip(chars)` -> `Rstrip(s, chars)`
-            if method == "rstrip"
-                && call.arguments.args.len() == 1
+            if (matches!(method, "lstrip" | "rstrip") || self.python_mode && method == "strip")
+                && let [chars] = call.arguments.args.as_ref()
                 && call.arguments.keywords.is_empty()
             {
-                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
-                let (c_expr, c_ty) =
-                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
-                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                let c_expr = self.coerce_expr(c_expr, &c_ty, &Type::Str, line)?;
-                return Ok((
-                    Expr::Rstrip {
-                        s: Box::new(s_expr),
-                        chars: Box::new(c_expr),
-                    },
-                    Type::Str,
-                ));
-            }
-
-            // `s.lstrip(chars)` -> `Lstrip(s, chars)`
-            if method == "lstrip"
-                && call.arguments.args.len() == 1
-                && call.arguments.keywords.is_empty()
-            {
-                let (s_expr, s_ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
-                let (c_expr, c_ty) =
-                    self.lower_expr(module, &call.arguments.args[0], env, Some(&Type::Str))?;
-                let s_expr = self.coerce_expr(s_expr, &s_ty, &Type::Str, line)?;
-                let c_expr = self.coerce_expr(c_expr, &c_ty, &Type::Str, line)?;
-                return Ok((
-                    Expr::Lstrip {
-                        s: Box::new(s_expr),
-                        chars: Box::new(c_expr),
-                    },
-                    Type::Str,
-                ));
+                let (s, ty) = self.lower_expr(module, &attr.value, env, Some(&Type::Str))?;
+                let mut value = self.coerce_expr(s, &ty, &Type::Str, line)?;
+                let (c, ty) = self.lower_expr(module, chars, env, Some(&Type::Str))?;
+                let chars = self.coerce_expr(c, &ty, &Type::Str, line)?;
+                if method != "rstrip" {
+                    value = Expr::Lstrip {
+                        s: Box::new(value),
+                        chars: Box::new(chars.clone()),
+                    };
+                }
+                if method != "lstrip" {
+                    value = Expr::Rstrip {
+                        s: Box::new(value),
+                        chars: Box::new(chars),
+                    };
+                }
+                return Ok((value, Type::Str));
             }
 
             // `s.split(sep, maxsplit=1)` / `s.split(sep, 1)` -> `SplitFirst(s, sep)`
@@ -1732,6 +1780,9 @@ impl Lowerer {
                 return Ok((res, arg_ty));
             }
             "bool" if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() => {
+                if self.python_mode {
+                    self.check_builtin(module, "bool", env, line)?;
+                }
                 let b = self.lower_as_bool(module, &call.arguments.args[0], env)?;
                 return Ok((b, Type::Bool));
             }

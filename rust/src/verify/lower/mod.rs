@@ -55,6 +55,7 @@ mod inspect;
 mod method_stmt;
 mod mutations;
 mod nested;
+mod patterns;
 mod selection;
 mod specialize;
 pub use selection::Selection;

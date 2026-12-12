@@ -5,6 +5,8 @@
 - Added [proofs over existing Python](docs/verify.md#prove-existing-python)
   with Hypothesis and pytest domains, typed unions, constructor guards, inferred
   loop bounds, collection operations and integer sorting.
+- Extended Python proofs to eager nested helper calls, numeric date formatting,
+  a subset of regular expressions, line splitting, trimming and HTML escaping.
 - Added proof audit reports, mutation checks for Python tests, differential
   execution against Python and a [consumer regression runner](docs/proof-benchmarks.md).
 - Added [bounded TLA+ checks](docs/verify-state.md) for trusted Python transitions,

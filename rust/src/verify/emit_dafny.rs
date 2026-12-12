@@ -449,6 +449,8 @@ impl Emitter {
             || p.sort_ints
             || p.ascii
             || p.ord
+            || p.split_lines
+            || !p.patterns.is_empty()
             || !p.unicode_predicates.is_empty()
             || p.option
             || p.result
@@ -528,6 +530,29 @@ impl Emitter {
                 include_str!("strings/ascii.dfy"),
             ),
             (p.ord, include_str!("unicode/ord.dfy")),
+            (p.split_lines, include_str!("strings/lines.dfy")),
+            (p.escape_html, include_str!("strings/html.dfy")),
+            (
+                p.patterns.contains("class"),
+                include_str!("strings/pattern.dfy"),
+            ),
+            (
+                p.patterns.contains("full"),
+                include_str!("strings/fullmatch.dfy"),
+            ),
+            (
+                p.patterns.contains("search"),
+                include_str!("strings/search.dfy"),
+            ),
+            (
+                p.patterns.contains("sub") || p.patterns.contains("findall"),
+                include_str!("strings/run.dfy"),
+            ),
+            (p.patterns.contains("sub"), include_str!("strings/sub.dfy")),
+            (
+                p.patterns.contains("findall"),
+                include_str!("strings/findall.dfy"),
+            ),
             (
                 p.casefold || p.lower_str || p.upper_str,
                 include_str!("unicode/mapping.dfy"),
@@ -538,7 +563,7 @@ impl Emitter {
             ),
             (p.lower_str, include_str!("unicode/lower.dfy")),
             (
-                p.strip || p.collapse_whitespace,
+                p.strip || p.collapse_whitespace || p.patterns.contains("class"),
                 include_str!("strings/space.dfy"),
             ),
             (p.strip, include_str!("strings/strip.dfy")),
@@ -2607,6 +2632,9 @@ fn escape_dafny_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                out.push_str(&format!("\\U{{{:X}}}", c as u32));
+            }
             c => out.push(c),
         }
     }

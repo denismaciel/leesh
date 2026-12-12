@@ -181,6 +181,33 @@ mapping can remain unproved. CI regenerates the data with
 checks for drift. Differential tests exercise the compiled tables, including
 context-sensitive Greek sigma and multi-character expansions.
 
+### Text processing
+
+Python proofs support explicit character sets in `strip`, `lstrip` and
+`rstrip`, Python line boundaries in `splitlines` (including CRLF as one
+boundary), and `html.escape`. The `keepends` and `quote` options accept booleans.
+
+The regular expression model accepts literal patterns passed directly to
+`re` functions or compiled with `re.compile` in the same module. For example,
+Leesh can prove this assertion without a contract.
+
+```python
+import re
+
+
+def check_state(code: str) -> None:
+    if re.fullmatch("[A-Z]{2}", code):
+        assert len(code) == 2
+```
+
+Patterns can contain a literal prefix and one repeated character or class.
+The model supports ranges, negation, Unicode `\d`, `\w`, `\s` and their
+inverses. A full match can also have a literal suffix. Use `match`, `search`
+and `fullmatch` in truth tests or comparisons with `None`. Leesh blocks use
+of the match object itself. `findall` and `sub` consume nonempty matches
+greedily from left to right. Replacements must be literal strings without
+backslashes. Flags, captures, alternation and dynamic patterns are blocked.
+
 ### Date formatting
 
 Python proofs model exact `datetime.date` values from years 1 through 9999.
