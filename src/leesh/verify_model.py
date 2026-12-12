@@ -55,6 +55,19 @@ def _snapshot(value: object) -> str:
     return repr(value)
 
 
+def _safety_check(data: dict[str, Any]) -> Callable[[object], bool] | None:
+    check = data.get("invariant")
+    if (
+        isfunction(check)
+        and check.__module__ == "leesh_core.contracts"
+        and check.__name__ == "invariant"
+    ):
+        return None
+    if "invariant" in data and not callable(check):
+        raise ValueError("invariant must be callable")
+    return check
+
+
 def _require_bool(value: object, name: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"{name} must return bool")
@@ -132,7 +145,7 @@ class Model:
             tuple(actors.values()),
             data["transition"],
             data.get("enabled", lambda *_: True),
-            data.get("invariant", lambda _: True),
+            _safety_check(data) or (lambda _: True),
             order,
         )
 
@@ -188,7 +201,15 @@ class Machine:
             if step.state != state.__name__:
                 continue
             fn = data[step.name]
-            if step.name in functions or not inspect.isfunction(fn):
+            original = inspect.unwrap(fn)
+            if (
+                step.name in functions
+                or not inspect.isfunction(fn)
+                or not inspect.isfunction(original)
+                or original.__name__ != step.name
+                or Path(original.__code__.co_filename).resolve() != path.resolve()
+                or original.__code__.co_firstlineno > step.line
+            ):
                 raise ValueError(f"ambiguous transition {step.name}")
             hints = get_type_hints(fn, globalns=data)
             sig = inspect.signature(fn)
@@ -207,6 +228,13 @@ class Machine:
             errors[step.name] = tuple(t for t in variants if t is not state)
         if not functions:
             raise ValueError("no local transitions discovered for INITIAL")
+        if any(
+            isfunction(fn)
+            and vars(fn).get("__leesh_transition__") is True
+            and fn not in functions.values()
+            for fn in data.values()
+        ):
+            raise ValueError("decorated transition outside discovered actions")
         return cls(initial, functions, errors)
 
     def actions(self, data: dict[str, Any], limit: int) -> tuple[Event, ...]:
@@ -303,12 +331,7 @@ def explore(path: Path, data: dict[str, Any], limit: int) -> dict[str, Any]:
         raise ValueError("exploration requires repeatable actions without scheduler constraints")
     machine = Machine.load(path, data)
     actions = machine.actions(data, limit)
-    invariant = data.get("invariant")
-    if (
-        getattr(invariant, "__module__", "") == "leesh_core.contracts"
-        and getattr(invariant, "__name__", "") == "invariant"
-    ):
-        invariant = None
+    invariant = _safety_check(data)
     states = [machine.initial]
     indices = {_key(machine.initial): 0}
     parents: dict[int, tuple[int, str]] = {}
@@ -337,6 +360,8 @@ def explore(path: Path, data: dict[str, Any], limit: int) -> dict[str, Any]:
     return {
         "status": "closed",
         "checked_invariant": invariant is not None,
+        "transitions": list(machine.functions),
+        "domain": "explicit" if "ACTIONS" in data else "inferred",
         "states": list(map(_snapshot, states)),
         "edges": edges,
         "reachable_facts": list(_facts(states)),

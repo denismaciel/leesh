@@ -43,7 +43,7 @@ def _harness(path: Path, facts: list[str]) -> tuple[str, list[str]]:
             raise ValueError("induction currently requires a self-contained model")
         if "leesh_core" in modules and any(
             (base / "leesh_core.py").exists() or (base / "leesh_core").exists()
-            for base in (path.parent, *path.parents)
+            for base in path.parents
         ):
             raise ValueError("local leesh_core may shadow the runtime")
     predicate = " and ".join(f"({f})" for f in facts)
@@ -61,31 +61,34 @@ def leesh_induct_initial() -> bool:
     ]
     for step in steps:
         fn = functions[step.name]
-        params = fn.args.posonlyargs + fn.args.args
-        if (
-            fn.args.vararg
-            or fn.args.kwarg
-            or fn.args.kwonlyargs
-            or any(p.annotation is None for p in params)
-        ):
-            raise ValueError(f"{fn.name} requires typed positional parameters")
+        positional = fn.args.posonlyargs + fn.args.args
+        params = positional + fn.args.kwonlyargs
+        if fn.args.vararg or fn.args.kwarg or any(p.annotation is None for p in params):
+            raise ValueError(f"{fn.name} requires typed non-variadic parameters")
         args = [f"leesh_induct_arg{i}" for i in range(len(params))]
         signature = ", ".join(
             f"{name}: {ast.unparse(p.annotation)}"
             for name, p in zip(args, params, strict=True)
             if p.annotation is not None
         )
+        calls = [
+            arg if i < len(positional) else f"{params[i].arg}={arg}" for i, arg in enumerate(args)
+        ]
         name = f"leesh_induct_step_{step.name}"
         names.append(name)
         # A declared alternative outcome represents a rejected event, hence
         # only successful record returns need a new invariant check.
-        check = "assert leesh_induct_valid(leesh_induct_next)"
-        if fn.returns and ast.unparse(fn.returns).strip("'\\\"") != state:
-            check = f"if isinstance(leesh_induct_next, {state}):\n            {check}"
+        checks = ["assert leesh_induct_valid(leesh_induct_next)"]
+        for field in step.preserves:
+            checks.append(f"assert leesh_induct_next.{field} == {args[0]}.{field}")
+        check = "\n        ".join(checks)
+        if fn.returns and isinstance(fn.returns, (ast.BinOp, ast.Constant)):
+            body = "\n            ".join(checks)
+            check = f"if isinstance(leesh_induct_next, {state}):\n            {body}"
         code.append(f"""
 def {name}({signature}) -> bool:
     if leesh_induct_valid({args[0]}):
-        leesh_induct_next = {fn.name}({", ".join(args)})
+        leesh_induct_next = {fn.name}({", ".join(calls)})
         {check}
     return True
 """)
@@ -121,4 +124,6 @@ def induct(path: Path, binary: Path, facts: list[str]) -> int:
             print(proc.stdout + proc.stderr)
             return 1 if any(r["status"] == "failed" for r in rows) else 2
         print(f"PASS Dafny checked INITIAL and {len(names) - 1} transition(s) by induction")
+        for name in names[1:]:
+            print(f"  {name.removeprefix('leesh_induct_step_')}")
         return 0

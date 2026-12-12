@@ -11,6 +11,7 @@ from pathlib import Path
 class Outcome:
     line: int
     when: tuple[str, ...]
+    bindings: tuple[tuple[str, str], ...]
     result: str
     updates: tuple[tuple[str, str], ...] | None
     unchanged: tuple[str, ...] | None
@@ -23,6 +24,7 @@ class Transition:
     state: str
     outcomes: tuple[Outcome, ...]
     incomplete: bool
+    preserves: tuple[str, ...]
 
 
 def _types(node: ast.expr) -> tuple[str, ...]:
@@ -37,23 +39,33 @@ def _paths(
     fn: ast.FunctionDef, state: str, fields: tuple[str, ...], replacements: set[str]
 ) -> tuple[tuple[Outcome, ...], bool]:
     """Collect path conditions only for direct guard/return trees."""
-    todo: list[tuple[list[ast.stmt], tuple[str, ...]]] = [(fn.body, ())]
+    type Bindings = tuple[tuple[str, str], ...]
+    todo: list[tuple[list[ast.stmt], tuple[str, ...], Bindings]] = [(fn.body, (), ())]
     paths: list[Outcome] = []
     incomplete = False
     while todo:
         if len(todo) + len(paths) > 256:
             return tuple(paths), True
-        body, conditions = todo.pop()
+        body, conditions, bindings = todo.pop()
         if not body:
             incomplete = True
             continue
         stmt, rest = body[0], body[1:]
         if isinstance(stmt, ast.If):
             guard = ast.unparse(stmt.test)
-            todo.append((stmt.orelse + rest, (*conditions, f"not ({guard})")))
-            todo.append((stmt.body + rest, (*conditions, guard)))
+            todo.append((stmt.orelse + rest, (*conditions, f"not ({guard})"), bindings))
+            todo.append((stmt.body + rest, (*conditions, guard), bindings))
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-            todo.append((rest, conditions))
+            todo.append((rest, conditions, bindings))
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id != state
+            and stmt.targets[0].id not in replacements
+        ):
+            binding = (stmt.targets[0].id, ast.unparse(stmt.value))
+            todo.append((rest, conditions, (*bindings, binding)))
         elif isinstance(stmt, ast.Return) and stmt.value is not None:
             value = stmt.value
             updates: dict[str, str] | None = None
@@ -72,6 +84,7 @@ def _paths(
                 Outcome(
                     stmt.lineno,
                     conditions,
+                    bindings,
                     ast.unparse(value),
                     tuple(updates.items()) if updates is not None else None,
                     tuple(f for f in fields if f not in updates) if updates is not None else None,
@@ -82,20 +95,32 @@ def _paths(
     return tuple(paths), incomplete
 
 
+def _records(module: ast.Module) -> dict[str, tuple[str, ...]]:
+    return {
+        node.name: tuple(
+            f.target.id
+            for f in node.body
+            if isinstance(f, ast.AnnAssign) and isinstance(f.target, ast.Name)
+        )
+        for node in module.body
+        if isinstance(node, ast.ClassDef)
+    }
+
+
 def discover(path: Path) -> tuple[Transition, ...]:
-    """Local, directly annotated record-in / record-out top-level functions."""
+    """Inspect direct record annotations, resolving simple imports from the same source tree."""
     module = ast.parse(path.read_bytes(), str(path))
-    records = {}
+    records = _records(module)
     replacements = set()
+    imports = {}
+    root = next((p for p in path.resolve().parents if p.name == "src"), path.parent)
     for node in module.body:
-        if isinstance(node, ast.ClassDef):
-            records[node.name] = tuple(
-                f.target.id
-                for f in node.body
-                if isinstance(f, ast.AnnAssign) and isinstance(f.target, ast.Name)
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module == "dataclasses":
-            replacements.update(a.asname or a.name for a in node.names if a.name == "replace")
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            if node.module == "dataclasses":
+                replacements.update(a.asname or a.name for a in node.names if a.name == "replace")
+            else:
+                for alias in node.names:
+                    imports[alias.asname or alias.name] = (node.module, alias.name)
         elif isinstance(node, ast.Import):
             replacements.update(
                 f"{a.asname or a.name}.replace" for a in node.names if a.name == "dataclasses"
@@ -108,8 +133,24 @@ def discover(path: Path) -> tuple[Transition, ...]:
         if not params or not params[0].annotation:
             continue
         (name, *others) = _types(params[0].annotation)
-        if others or name not in records or name not in _types(fn.returns):
+        if others or name not in _types(fn.returns):
+            continue
+        if name not in records and name in imports:
+            mod, original = imports[name]
+            target = root.joinpath(*mod.split(".")).with_suffix(".py")
+            if target.is_file() and target.resolve().is_relative_to(root.resolve()):
+                found = _records(ast.parse(target.read_bytes(), str(target)))
+                if original in found:
+                    records[name] = found[original]
+        if name not in records:
             continue
         paths, incomplete = _paths(fn, params[0].arg, records[name], replacements)
-        result.append(Transition(fn.name, fn.lineno, name, paths, incomplete))
+        preserved = tuple(
+            field
+            for field in records[name]
+            if not incomplete
+            and paths
+            and all(p.unchanged is not None and field in p.unchanged for p in paths)
+        )
+        result.append(Transition(fn.name, fn.lineno, name, paths, incomplete, preserved))
     return tuple(result)

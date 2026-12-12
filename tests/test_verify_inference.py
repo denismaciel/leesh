@@ -142,3 +142,78 @@ def test_induction_is_not_restricted_to_sampled_actions(tmp_path: Path) -> None:
 def test_induction_requires_base_case(tmp_path: Path) -> None:
     source = COUNTER.replace("Counter(0)", "Counter(-1)").replace("return Counter(n)", "return s")
     assert main([write(tmp_path, source), "--induct"], binary_path()) == 1
+
+
+def test_follow_record_import_without_execution(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "model.py").write_text(
+        "class State:\n    label: str\n    n: int\nraise RuntimeError('imported')\n"
+    )
+    source = """\
+from model import State as Account
+from dataclasses import replace as change
+
+def add(s: Account, *, x: int) -> Account:
+    n = s.n + x
+    return change(s, n=n)
+"""
+    assert main([write(tmp_path, source), "--infer"]) == 0
+    (candidate,) = json.loads(capsys.readouterr().out)["candidates"]
+    assert candidate["preserves"] == ["label"]
+    assert candidate["outcomes"][0]["bindings"] == [["n", "s.n + x"]]
+
+
+def test_no_frame_claim_when_branch_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = EXAMPLE.read_text().replace(
+        "    return replace(state, status=Status.BOUND)", "    raise ValueError()"
+    )
+    assert main([write(tmp_path, source), "--infer"]) == 0
+    bind = json.loads(capsys.readouterr().out)["candidates"][1]
+    assert bind["incomplete"] and bind["preserves"] == []
+
+
+@D
+def test_induct_keyword_only_argument(tmp_path: Path) -> None:
+    source = COUNTER.replace(", n: int", ", *, n: int").replace("Counter(n)", "Counter(n * n)")
+    assert main([write(tmp_path, source), "--induct"], binary_path()) == 0
+
+
+@D
+def test_discovery_strengthens_a_noninductive_business_rule(tmp_path: Path) -> None:
+    # Binding assumes the earlier quote operation selected a quote. The business
+    # rule alone admits a QUOTED input with no selection, so induction fails.
+    source = EXAMPLE.read_text().replace(" or state.selection is None", "")
+    path = write(tmp_path, source)
+    assert main([path, "--induct"], binary_path()) == 1
+    assert main([path, "--explore", "--allow-exec", "--induct"], binary_path()) == 0
+
+
+def test_discover_multiple_decorated_transitions(tmp_path: Path) -> None:
+    source = """\
+from leesh_core import record, invariant, transition
+
+@record
+class Light:
+    on: bool
+
+    @invariant
+    def valid(self) -> bool:
+        return True
+
+INITIAL = Light(False)
+
+@transition(lambda old, new: new.on)
+def enable(state: Light) -> Light:
+    return Light(True)
+
+@transition(lambda old, new: not new.on)
+def disable(state: Light) -> Light:
+    return Light(False)
+"""
+    assert main([write(tmp_path, source), "--explore", "--allow-exec"]) == 0
+    source += 'ACTORS = {"a": (("enable",),), "b": (("disable",),)}'
+    args = [write(tmp_path, source), "--discover", "--allow-exec", "--out", str(tmp_path)]
+    assert main([*args, "--emit-only"]) == 0
