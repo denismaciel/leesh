@@ -279,6 +279,7 @@ impl Lowerer {
                     }
                     let (expr, ty) =
                         self.lower_bound_value(module, val_ast, env, Some(ok_ty), Some(ret_ty))?;
+                    self.check_sequence_return(env, val_ast, &expr, stmt_line)?;
                     if &ty == ret_ty {
                         return Ok(expr);
                     }
@@ -288,6 +289,7 @@ impl Lowerer {
                 } else {
                     let (expr, ty) =
                         self.lower_bound_value(module, val_ast, env, Some(ret_ty), None)?;
+                    self.check_sequence_return(env, val_ast, &expr, stmt_line)?;
                     self.coerce_expr_with_env(expr, &ty, ret_ty, Some(val_ast), env, stmt_line)
                 }
             }
@@ -934,6 +936,13 @@ impl Lowerer {
                         }
                         let mut next_env = env.clone();
                         next_env.insert(target_py.to_string(), dafny_var.clone(), val_ty);
+                        self.track_sequence(
+                            env,
+                            &mut next_env,
+                            target_py,
+                            &assign.value,
+                            &val_expr,
+                        );
                         let body = self.lower_stmts(
                             module,
                             rest,
@@ -1079,6 +1088,7 @@ impl Lowerer {
                 let dafny_var = self.fresh_local_name(env, &sanitize_ident(target_py));
                 let mut next_env = env.clone();
                 next_env.insert(target_py.to_string(), dafny_var.clone(), decl_ty);
+                self.track_sequence(env, &mut next_env, target_py, val_ast, &val_expr);
                 let body =
                     self.lower_stmts(module, rest, &next_env, ret_ty, inline_asserts, stmt_line)?;
                 Ok(Expr::Let {

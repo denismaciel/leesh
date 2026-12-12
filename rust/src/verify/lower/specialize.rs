@@ -119,6 +119,7 @@ impl Lowerer {
             line,
             binding,
         )?;
+        self.check_sequence_arguments(&meta, env, call, &args, line)?;
         if meta
             .params
             .iter()

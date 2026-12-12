@@ -1,0 +1,169 @@
+//! Lists and variadic tuples share a Dafny sequence representation, but
+//! Python equality also compares the runtime container class.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SequenceClass {
+    List,
+    Tuple,
+}
+
+fn annotation(expr: &py::Expr) -> Option<SequenceClass> {
+    let py::Expr::Subscript(s) = expr else {
+        return None;
+    };
+    match expr_path(&s.value)?.as_str() {
+        "list" | "List" | "typing.List" => Some(SequenceClass::List),
+        "tuple" | "Tuple" | "typing.Tuple" => Some(SequenceClass::Tuple),
+        _ => None,
+    }
+}
+
+impl LocalEnv {
+    pub(super) fn sequence_parameters(&mut self, func: &py::StmtFunctionDef) {
+        self.returned_sequence = func.returns.as_deref().and_then(annotation);
+        for p in func.parameters.iter() {
+            if let Some(kind) = p.annotation().and_then(annotation) {
+                self.sequences.insert(p.name().to_string(), kind);
+            }
+        }
+    }
+}
+
+impl Lowerer {
+    fn sequence_class(
+        &self,
+        env: &LocalEnv,
+        source: &py::Expr,
+        value: &Expr,
+    ) -> Option<SequenceClass> {
+        use SequenceClass::*;
+        match source {
+            py::Expr::List(_) | py::Expr::ListComp(_) => Some(List),
+            py::Expr::Tuple(_) => Some(Tuple),
+            py::Expr::Name(n) => env.sequences.get(n.id.as_str()).copied(),
+            py::Expr::Subscript(s) if matches!(s.slice.as_ref(), py::Expr::Slice(_)) => {
+                self.sequence_class(env, &s.value, value)
+            }
+            py::Expr::Call(c) => {
+                if let py::Expr::Name(n) = c.func.as_ref()
+                    && !env.vars.contains_key(n.id.as_str())
+                {
+                    match n.id.as_str() {
+                        "list" | "sorted" => return Some(List),
+                        "tuple" => return Some(Tuple),
+                        _ => {}
+                    }
+                }
+                let Expr::Call { callee, .. } = value else {
+                    return None;
+                };
+                let meta = self.fn_meta.values().find(|f| f.name == *callee)?;
+                let f = Self::get_fn_def_stmt(
+                    self.loader.get(&meta.module),
+                    meta.stmt_idx,
+                    meta.class_body_idx,
+                );
+                annotation(f.returns.as_deref()?)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn track_sequence(
+        &self,
+        env: &LocalEnv,
+        next: &mut LocalEnv,
+        name: &str,
+        source: &py::Expr,
+        value: &Expr,
+    ) {
+        if self.python_mode
+            && matches!(next.vars.get(name), Some((_, Type::Seq(_))))
+            && let Some(kind) = self.sequence_class(env, source, value)
+        {
+            next.sequences.insert(name.to_owned(), kind);
+        }
+    }
+
+    pub(super) fn check_sequence_return(
+        &self,
+        env: &LocalEnv,
+        source: &py::Expr,
+        value: &Expr,
+        line: usize,
+    ) -> Result<(), VerifyError> {
+        if self.python_mode
+            && let Some(expected) = env.returned_sequence
+            && let Some(actual) = self.sequence_class(env, source, value)
+            && actual != expected
+        {
+            return Err(VerifyError::new(format!(
+                "line {line}: return value changes Python sequence class"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_sequence_arguments(
+        &self,
+        meta: &FnMeta,
+        env: &LocalEnv,
+        call: &py::ExprCall,
+        args: &[Expr],
+        line: usize,
+    ) -> Result<(), VerifyError> {
+        // The Finilei VM converts list and tuple inputs to its own List.
+        if !self.python_mode
+            || meta.module.starts_with("fini'")
+            || !meta.params.iter().any(|p| matches!(p.ty, Type::Seq(_)))
+        {
+            return Ok(());
+        }
+        let f = Self::get_fn_def_stmt(
+            self.loader.get(&meta.module),
+            meta.stmt_idx,
+            meta.class_body_idx,
+        );
+        for (i, (p, ir)) in f.parameters.iter().zip(args).enumerate() {
+            let Some(expected) = p.annotation().and_then(annotation) else {
+                continue;
+            };
+            let source = call.arguments.args.get(i).or_else(|| {
+                call.arguments
+                    .keywords
+                    .iter()
+                    .find(|kw| kw.arg.as_deref() == Some(p.name().as_str()))
+                    .map(|kw| &kw.value)
+            });
+            if let Some(ast) = source
+                && let Some(actual) = self.sequence_class(env, ast, ir)
+                && actual != expected
+            {
+                return Err(VerifyError::new(format!(
+                    "line {line}: argument changes Python sequence class"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_sequence_equality(
+        &self,
+        env: &LocalEnv,
+        left: (&py::Expr, &Expr, &Type),
+        right: (&py::Expr, &Expr, &Type),
+        line: usize,
+    ) -> Result<(), VerifyError> {
+        let kind = |(ast, value, ty): (&py::Expr, &Expr, &Type)| match ty {
+            Type::Tuple(_) => Some(SequenceClass::Tuple),
+            _ => self.sequence_class(env, ast, value),
+        };
+        match (kind(left), kind(right)) {
+            (Some(a), Some(b)) if a == b => Ok(()),
+            _ => Err(VerifyError::new(format!(
+                "line {line}: sequence equality requires matching Python list or tuple classes"
+            ))),
+        }
+    }
+}

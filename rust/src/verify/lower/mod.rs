@@ -60,6 +60,7 @@ mod order;
 mod patterns;
 mod results;
 mod selection;
+mod sequence_class;
 mod sort;
 mod specialize;
 pub use selection::Selection;
@@ -146,6 +147,8 @@ struct VariantNarrowing {
 
 #[derive(Clone, Default)]
 struct LocalEnv {
+    returned_sequence: Option<sequence_class::SequenceClass>,
+    sequences: HashMap<String, sequence_class::SequenceClass>,
     bound_arguments: Option<ruff_text_size::TextRange>,
     vars: HashMap<String, (String, Type)>, // py_name -> (dafny_name, type)
     narrowed_some: HashSet<String>,        // dotted py paths proven `is not None` / truthy
@@ -159,11 +162,13 @@ struct LocalEnv {
 
 impl LocalEnv {
     fn insert(&mut self, py_name: String, dafny_name: String, ty: Type) {
+        self.sequences.remove(&py_name);
         self.clear_narrowing_for(&py_name);
         self.vars.insert(py_name, (dafny_name, ty));
     }
 
     fn insert_method_var(&mut self, py_name: String, dafny_name: String, ty: Type) {
+        self.sequences.remove(&py_name);
         self.clear_narrowing_for(&py_name);
         self.declared_in_method.insert(py_name.clone());
         self.vars.insert(py_name, (dafny_name, ty));
@@ -2398,6 +2403,7 @@ impl Lowerer {
             for p in &meta.params {
                 env.insert(p.py_name.clone(), p.name.clone(), p.ty.clone());
             }
+            env.sequence_parameters(&func);
             let body_expr =
                 self.lower_pure_map_diff(&meta.module, &exec_stmts, &env, &meta.ret_ty)?;
             self.type_param_bounds = saved_tps;
@@ -2437,6 +2443,7 @@ impl Lowerer {
             for p in &meta.params {
                 env.insert_method_var(p.py_name.clone(), p.name.clone(), p.ty.clone());
             }
+            env.sequence_parameters(&func);
             self.lower_method_stmts(
                 &meta.module,
                 &exec_stmts,
@@ -2480,6 +2487,7 @@ impl Lowerer {
             for p in &meta.params {
                 env.insert(p.py_name.clone(), p.name.clone(), p.ty.clone());
             }
+            env.sequence_parameters(&func);
             let inline_asserts: Vec<(usize, String)> = inline_specs
                 .iter()
                 .filter(|s| s.kind == InlineSpecKind::Assert)

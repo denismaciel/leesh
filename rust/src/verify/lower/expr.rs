@@ -1898,6 +1898,37 @@ impl Lowerer {
 
         match op {
             py::CmpOp::Eq | py::CmpOp::NotEq | py::CmpOp::Is | py::CmpOp::IsNot => {
+                if self.python_mode
+                    && matches!(lhs_ty, Type::Seq(_) | Type::Tuple(_))
+                    && matches!(rhs_ty, Type::Seq(_) | Type::Tuple(_))
+                    && (matches!(lhs_ty, Type::Seq(_)) || matches!(rhs_ty, Type::Seq(_)))
+                {
+                    self.check_sequence_equality(
+                        env,
+                        (lhs_ast, &lhs_expr, &lhs_ty),
+                        (rhs_ast, &rhs_expr, &rhs_ty),
+                        line,
+                    )?;
+                    if let (Type::Tuple(_), Type::Seq(_)) | (Type::Seq(_), Type::Tuple(_)) =
+                        (&lhs_ty, &rhs_ty)
+                    {
+                        let (fixed, seq) = if matches!(lhs_ty, Type::Tuple(_)) {
+                            ((&lhs_expr, &lhs_ty), (&rhs_expr, &rhs_ty))
+                        } else {
+                            ((&rhs_expr, &rhs_ty), (&lhs_expr, &lhs_ty))
+                        };
+                        let tuple = self.coerce_expr(fixed.0.clone(), fixed.1, seq.1, line)?;
+                        return Ok(Expr::BinOp {
+                            op: if op == py::CmpOp::Eq {
+                                BinOp::Eq
+                            } else {
+                                BinOp::Ne
+                            },
+                            left: Box::new(tuple),
+                            right: Box::new(seq.0.clone()),
+                        });
+                    }
+                }
                 let ir_op = match op {
                     py::CmpOp::Eq | py::CmpOp::Is => BinOp::Eq,
                     py::CmpOp::NotEq | py::CmpOp::IsNot => BinOp::Ne,
