@@ -1000,7 +1000,13 @@ impl Lowerer {
                                     && rhs.elts.len() == values.len()
                                     && values.len() == elem_tys.len()
                                 {
-                                    self.track_sequence(env, &mut next_env, py_n, &rhs.elts[idx], &values[idx]);
+                                    self.track_sequence(
+                                        env,
+                                        &mut next_env,
+                                        py_n,
+                                        &rhs.elts[idx],
+                                        &values[idx],
+                                    );
                                 }
                                 bindings.push((dafny_n, idx));
                             }

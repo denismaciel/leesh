@@ -43,14 +43,28 @@ impl Lowerer {
             py::Expr::Tuple(_) => Some(Tuple),
             py::Expr::Name(n) => env.sequences.get(n.id.as_str()).copied(),
             py::Expr::Attribute(a) => {
-                let py::Expr::Name(base) = a.value.as_ref() else { return None };
-                let (_, Type::Dataclass(name)) = env.vars.get(base.id.as_str())? else { return None };
+                let py::Expr::Name(base) = a.value.as_ref() else {
+                    return None;
+                };
+                let (_, Type::Dataclass(name)) = env.vars.get(base.id.as_str())? else {
+                    return None;
+                };
                 let meta = self.dataclass_meta.get(name)?;
-                let py::Stmt::ClassDef(class) = &self.loader.get(&meta.module).stmts[meta.class_stmt_idx] else { return None };
+                let py::Stmt::ClassDef(class) =
+                    &self.loader.get(&meta.module).stmts[meta.class_stmt_idx]
+                else {
+                    return None;
+                };
                 class.body.iter().find_map(|stmt| {
-                    let py::Stmt::AnnAssign(field) = stmt else { return None };
-                    let py::Expr::Name(id) = field.target.as_ref() else { return None };
-                    if id.id.as_str() != a.attr.as_str() { return None }
+                    let py::Stmt::AnnAssign(field) = stmt else {
+                        return None;
+                    };
+                    let py::Expr::Name(id) = field.target.as_ref() else {
+                        return None;
+                    };
+                    if id.id.as_str() != a.attr.as_str() {
+                        return None;
+                    }
                     annotation(&field.annotation)
                 })
             }

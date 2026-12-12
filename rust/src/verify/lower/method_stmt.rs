@@ -64,6 +64,76 @@ fn bucket_key(lowerer: &Lowerer, ty: &Type) -> bool {
     }
 }
 
+// A conditional assignment may not run, and the next loop iteration may
+// see any previous assignment. Forget facts that don't dominate those reads.
+fn invalidate_sequences(env: &mut LocalEnv, stmt: &py::Stmt) {
+    use ruff_python_ast::visitor::{self, Visitor};
+    if env.sequences.is_empty() {
+        return;
+    }
+    struct Bindings<'a>(&'a mut LocalEnv);
+    impl<'a> Visitor<'a> for Bindings<'_> {
+        fn visit_expr(&mut self, expr: &'a py::Expr) {
+            if let py::Expr::Name(n) = expr
+                && n.ctx != py::ExprContext::Load
+            {
+                self.0.sequences.remove(n.id.as_str());
+            }
+            visitor::walk_expr(self, expr);
+        }
+        fn visit_pattern(&mut self, p: &'a py::Pattern) {
+            if let Some(binding) = match p {
+                py::Pattern::MatchAs(p) => p.name.as_ref(),
+                py::Pattern::MatchStar(p) => p.name.as_ref(),
+                py::Pattern::MatchMapping(p) => p.rest.as_ref(),
+                _ => None,
+            } {
+                self.0.sequences.remove(binding.as_str());
+            }
+            visitor::walk_pattern(self, p);
+        }
+    }
+    Bindings(env).visit_stmt(stmt);
+}
+
+fn constant_tuples(module: &ParsedModule, env: &LocalEnv, iter: &py::Expr) -> bool {
+    let py::Expr::Name(n) = iter else {
+        return false;
+    };
+    let name = n.id.as_str();
+    if env.vars.contains_key(name)
+        || env.local_fns.contains_key(name)
+        || module.require_unique(name).is_err()
+    {
+        return false;
+    }
+    let Some(idx) = module.constants.get(name) else {
+        return false;
+    };
+    let value = match &module.stmts[*idx] {
+        py::Stmt::AnnAssign(a) => a.value.as_deref(),
+        py::Stmt::Assign(a) if a.targets.len() == 1 => Some(a.value.as_ref()),
+        _ => None,
+    };
+    let Some(py::Expr::Tuple(items)) = value else {
+        return false;
+    };
+    !items.elts.is_empty()
+        && items
+            .elts
+            .iter()
+            .all(|item| matches!(item, py::Expr::Tuple(_)))
+}
+
+fn assign_sequence(env: &mut LocalEnv, name: &str, class: Option<sequence_class::SequenceClass>) {
+    env.sequences.remove(name);
+    if let Some(class) = class
+        && matches!(env.vars.get(name), Some((_, Type::Seq(_))))
+    {
+        env.sequences.insert(name.to_string(), class);
+    }
+}
+
 fn bare(stmt: &Stmt) -> &Stmt {
     if let Stmt::Located(_, inner) = stmt {
         bare(inner)
@@ -477,6 +547,14 @@ impl Lowerer {
 
             let lifted = self.lift_nested_calls(module, stmt, env, &mut out)?;
             let stmt = lifted.as_ref().unwrap_or(stmt);
+            if self.python_mode
+                && matches!(
+                    stmt,
+                    py::Stmt::For(_) | py::Stmt::While(_) | py::Stmt::Try(_) | py::Stmt::Match(_)
+                )
+            {
+                invalidate_sequences(env, stmt);
+            }
             match stmt {
                 py::Stmt::Assert(a) => {
                     let (condition, next) = self.lower_python_assert(module, &a.test, env)?;
@@ -627,6 +705,13 @@ impl Lowerer {
                                     existing_ty.as_ref(),
                                     None,
                                 )?;
+                                let sequence = if self.python_mode
+                                    && matches!(val_ty, Type::Seq(_) | Type::Tuple(_))
+                                {
+                                    self.sequence_class(env, &assign.value, &val_expr)
+                                } else {
+                                    None
+                                };
                                 let dafny_var = sanitize_ident(target_py);
                                 if env.declared_in_method.contains(target_py) {
                                     let target_ty = existing_ty.unwrap_or_else(|| val_ty.clone());
@@ -650,6 +735,9 @@ impl Lowerer {
                                         ty: explicit_ty,
                                         val: val_expr,
                                     });
+                                }
+                                if self.python_mode {
+                                    assign_sequence(env, target_py, sequence);
                                 }
                             }
                         }
@@ -767,6 +855,7 @@ impl Lowerer {
                                         };
                                         if env.declared_in_method.contains(py_n) {
                                             env.clear_narrowing_for(py_n);
+                                            env.sequences.remove(py_n);
                                             out.push(Stmt::Assign {
                                                 var: dn,
                                                 val: elem_expr,
@@ -923,6 +1012,12 @@ impl Lowerer {
                             let val_expr =
                                 self.coerce_expr(val_expr, &val_ty, &decl_ty, stmt_line)?;
                             if target_py != "_" {
+                                let sequence =
+                                    if self.python_mode && matches!(decl_ty, Type::Seq(_)) {
+                                        self.sequence_class(env, val_ast, &val_expr)
+                                    } else {
+                                        None
+                                    };
                                 let dafny_var = sanitize_ident(target_py);
                                 if env.declared_in_method.contains(target_py) {
                                     env.clear_narrowing_for(target_py);
@@ -941,6 +1036,9 @@ impl Lowerer {
                                         ty: Some(decl_ty),
                                         val: val_expr,
                                     });
+                                }
+                                if self.python_mode {
+                                    assign_sequence(env, target_py, sequence);
                                 }
                             } else if !expr_is_total_trivial(&val_expr) {
                                 let dafny_var = self.fresh_local_name(env, "discard");
@@ -1255,6 +1353,9 @@ impl Lowerer {
                     )?;
                     if consumed_rest {
                         return Ok(out);
+                    }
+                    if self.python_mode {
+                        invalidate_sequences(env, stmt);
                     }
                 }
                 py::Stmt::Try(try_stmt) => {
@@ -2999,6 +3100,14 @@ impl Lowerer {
                 if py_n != "_" {
                     let dn = sanitize_ident(py_n);
                     loop_env.insert_method_var(py_n.to_string(), dn.clone(), (*elem_ty).clone());
+                    if self.python_mode
+                        && matches!(elem_ty.as_ref(), Type::Seq(_))
+                        && constant_tuples(self.loader.get(module), env, &for_stmt.iter)
+                    {
+                        loop_env
+                            .sequences
+                            .insert(py_n.to_owned(), sequence_class::SequenceClass::Tuple);
+                    }
                     body.push(Stmt::VarDecl {
                         var: dn,
                         ty: None,
@@ -3437,6 +3546,7 @@ impl Lowerer {
         let dafny_var = sanitize_ident(target_py);
         if env.declared_in_method.contains(target_py) {
             env.clear_narrowing_for(target_py);
+            env.sequences.remove(target_py);
             out.push(Stmt::Assign {
                 var: dafny_var,
                 val: lookup,
