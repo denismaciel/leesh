@@ -52,7 +52,7 @@ With [pre-commit](https://pre-commit.com/):
 ```yaml
 repos:
   - repo: https://github.com/denismaciel/leesh
-    rev: v0.31.0
+    rev: v0.32.0
     hooks:
       - id: leesh
 ```

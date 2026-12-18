@@ -644,7 +644,7 @@ With no path arguments, `leesh verify check` auto-discovers every `.py` file und
 | `leesh verify lint [paths...] [--changed [BASE]] [--strict]` | Meta-lint sidecars and specs (`VER001` orphan/stale `.verify.dfy`, `VER002` proof escapes including multiline & parenthesized vacuous contracts, `VER003` BFS-unreachable ghost helpers) | No |
 | `leesh verify stub <paths...>` | Print exact lowered Dafny datatypes, constants, and callable signatures for authoring `<stem>.verify.dfy` | No |
 | `leesh verify gen [paths...] [--out DIR] [--changed [BASE]]` | Emit `.dfy.gen` files without invoking Dafny (defaults to `[verify].out_dir` or `verify/`) | No |
-| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--forbid-all-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
+| `leesh verify check [paths...] [--changed [BASE]] [--summary] [--proof-stats] [--analyze-proofs] [--auto-setup] [--no-counterexamples] [--out DIR] [--jobs N] [--timeout SECS] [--forbid-auto-axioms] [--forbid-all-axioms] [--dafny PATH]` | Run `VER001`/`VER002` meta-lint, generate `.dfy.gen`, and run `dafny verify` in parallel; defaults to `.leesh-cache/verify/` when `--out` is omitted | Yes |
 | `leesh verify check --auto [paths...] [--function NAME] [--report FILE]` | Check typed functions and write an optional JSON proof audit | Yes |
 | `leesh verify check --python-tests [paths...] [--function NAME] [--report FILE]` | Prove assertions over [supported test domains](python-test-domains.md) | Yes |
 | `leesh verify mutate --python-tests [paths...] [--function NAME] [--fail-on-survivor]` | Keep assertions fixed and mutate the implementation under test | Yes |
@@ -697,7 +697,11 @@ Legacy companion files at `<out_dir>/<module_rel_path>.dfy` (or `verify/<module_
 
 ### Counterexamples on failure
 
-When verification fails, `leesh verify check` automatically re-runs Dafny with `--extract-counterexample` and prints a concise Pythonic `Counterexample (best-effort):` block showing failing inputs and changed variables at mapped `file:line` steps. Disable with `--no-counterexamples` or `[verify].counterexamples = false`.
+When Dafny reports proof errors, `leesh verify check` can rerun it with `--extract-counterexample` to show failing inputs and changed variables. The second run has a budget of at most 15 seconds per obligation. Leesh keeps the first run's verdict, errors and totals and adds models only for matching, unambiguous diagnostics. A timeout alone skips this second run. Disable extraction with `--no-counterexamples` or `[verify].counterexamples = false`.
+
+### Proof statistics
+
+Run `leesh verify check --proof-stats` to write Dafny's CSV for each generated unit beside its `.dfy.gen` file, with the suffix `.dfy.csv`. The CSV records each proof's outcome, duration, solver resource count and seed for the initial verification. Use a fresh `--out` directory when comparing runs to exclude stale reports. Compare resource counts with the same Dafny and solver versions and seed. Elapsed time also reflects machine load.
 
 ### Verification meta-linter & sidecar stubs
 

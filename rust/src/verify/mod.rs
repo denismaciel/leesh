@@ -44,6 +44,7 @@ pub struct VerifyOptions {
     pub counterexamples: Option<bool>,
     pub summary: bool,
     pub analyze_proofs: bool,
+    pub proof_stats: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1471,6 +1472,7 @@ pub fn run_selected_check(
         timeout_seconds,
         extract_counterexamples,
         analyze_proofs: opts.analyze_proofs,
+        proof_stats: opts.proof_stats,
     };
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -5492,6 +5494,7 @@ def impossible(x: int) -> int:
                 timeout_seconds: Some(20),
                 extract_counterexamples: false,
                 analyze_proofs: true,
+                proof_stats: false,
             },
         )
         .unwrap();
