@@ -59,6 +59,7 @@ pub struct AllowedDependency {
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
     pub extra_rules: BTreeSet<String>,
+    pub local_dead_code: bool,
     // Some passes produce several diagnostics. Suppress unrequested siblings
     // before applying ignores or the baseline, never default rules.
     pub inactive_rules: BTreeSet<&'static str>,
@@ -759,6 +760,7 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
             || w["python_quality"].as_bool().unwrap_or(false)
             || extra_rules.contains("LIT307"),
         extra_rules,
+        local_dead_code: false,
         inactive_rules,
 
         layer_dependencies: maps.remove(0),
@@ -1703,7 +1705,8 @@ fn load_impl(
     })?;
     let d: Value = serde_json::from_str(DEFAULTS).unwrap();
     let mut policy = policy(&raw, w, &d)?;
-    let dead_code = dead_code_override.unwrap_or(manifest_dead_code)
+    let all_dead_code = dead_code_override.unwrap_or(manifest_dead_code);
+    policy.local_dead_code = all_dead_code
         || enable_selected(
             &policy.extra_rules,
             &[
@@ -1711,8 +1714,13 @@ fn load_impl(
             ],
             &mut policy.inactive_rules,
         );
-    let unread =
-        dead_code_override.unwrap_or(manifest_dead_code) || policy.extra_rules.contains("LIT515");
+    // Only these checks need the cross-file graph. In particular LIT514 must
+    // respect callbacks, inherited methods and protocol contracts.
+    let dead_code = all_dead_code
+        || ["LIT510", "LIT511", "LIT512", "LIT514"]
+            .iter()
+            .any(|code| policy.extra_rules.contains(*code));
+    let unread = all_dead_code || policy.extra_rules.contains("LIT515");
     let dc = &raw["dead_code"];
     keys(
         dc,
@@ -2351,6 +2359,32 @@ fn baseline_json_error(text: &str, error: serde_json::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_dead_code_checks_skip_graph_extraction() {
+        let root = std::env::temp_dir().join(format!("leesh-local-checks-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/example")).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname='example'\n").unwrap();
+        std::fs::write(root.join("src/example/core.py"), "x = 1\n").unwrap();
+        std::fs::write(
+            root.join("leesh.toml"),
+            r#"
+[workspace]
+kind = "server"
+layout = "flat"
+[rules]
+enable = ["LIT501", "LIT502", "LIT503", "LIT513"]
+"#,
+        )
+        .unwrap();
+        let workspace = load(&root).unwrap();
+        assert!(!workspace.dead_code);
+        assert_eq!(workspace.sources.len(), 1);
+        assert!(workspace.sources[0].dead_code.is_none());
+        let full = load_with_options(&root, Some(true), &[]).unwrap();
+        assert!(full.dead_code);
+        assert!(full.sources[0].dead_code.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn glob_segments_and_recursive_zero_depth() {
         for (path, glob) in [

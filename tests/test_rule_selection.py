@@ -116,3 +116,38 @@ class Quote:
         )
         == []
     )
+
+
+@pytest.mark.parametrize("rule", ["LIT501", "LIT502", "LIT503", "LIT513"])
+def test_local_dead_code_rules_run_independently(project: Project, rule: str) -> None:
+    project.manifest(f'[rules]\nenable = ["{rule}"]\n')
+    assert project.lint(
+        SERVICE,
+        """__all__ = list()
+
+def run(repo, name):
+    repo.save()
+    return getattr(repo, name)
+    print("unreachable")
+""",
+    ) == [rule]
+
+
+def test_unused_parameters_keep_cross_file_callback_exemptions(project: Project) -> None:
+    project.manifest('[rules]\nenable = ["LIT514", "LIT513"]\n')
+    project.write(
+        {
+            "src/example/app/main.py": (
+                "from example.domains.orders.service import direct, callback\n"
+                "direct(1)\n"
+                "cb = callback\n"
+                "cb(1)\n"
+            ),
+            SERVICE: (
+                "def direct(forgotten: int) -> int:\n    return 1\n    return 2\n"
+                "def callback(required: int) -> int:\n    return 1\n"
+                "def dead(unused: int) -> int:\n    return 1\n"
+            ),
+        }
+    )
+    assert project.codes(SERVICE) == ["LIT514", "LIT513"]

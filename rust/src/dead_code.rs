@@ -501,6 +501,22 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     // Workspace classes each source refers to by name (imports, annotations, calls).
     let mut src_class_refs: Vec<HashSet<usize>> = vec![HashSet::new(); w.sources.len()];
 
+    for (&cid, cinfo) in &classes {
+        for &bid in &cinfo.workspace_bases {
+            adj[cid].push(bid);
+            link_target_module(
+                w,
+                &mod_lookup,
+                &source_mod_names,
+                &nodes,
+                &mod_init_node,
+                cid,
+                bid,
+                &mut adj,
+            );
+        }
+    }
+
     for (src_idx, src) in w.sources.iter().enumerate() {
         let Some(sum) = summary_of(src) else {
             continue;
@@ -648,24 +664,6 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                             adj[a].push(b);
                         }
                     }
-                }
-            }
-        }
-
-        for (&cid, cinfo) in &classes {
-            if cinfo.source_idx == src_idx {
-                for &bid in &cinfo.workspace_bases {
-                    adj[cid].push(bid);
-                    link_target_module(
-                        w,
-                        &mod_lookup,
-                        &source_mod_names,
-                        &nodes,
-                        &mod_init_node,
-                        cid,
-                        bid,
-                        &mut adj,
-                    );
                 }
             }
         }
@@ -1280,6 +1278,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     }
 
     // 5. Run Two-Pass Reachability with dynamic Protocol & Subclass dispatch fixed-point.
+    let implementations = protocol_implementations(&classes, wired_protocols);
     let prod_reach = run_reachability(
         w,
         &nodes,
@@ -1287,7 +1286,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &adj,
         &classes,
         &subclasses_of,
-        &wired_protocols,
+        &implementations,
         &owner_unknown_attrs,
         &src_class_refs,
         &prod_roots,
@@ -1303,7 +1302,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &adj,
         &classes,
         &subclasses_of,
-        &wired_protocols,
+        &implementations,
         &owner_unknown_attrs,
         &src_class_refs,
         &all_roots,
@@ -1643,6 +1642,47 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     (findings, manifest_problems)
 }
 
+// Conformance is independent of liveness. Index inherited names once and
+// reuse the same candidates in every round of both reachability passes.
+fn protocol_implementations(
+    classes: &HashMap<usize, ClassInfo>,
+    mut wired: HashMap<usize, HashSet<usize>>,
+) -> HashMap<usize, HashSet<usize>> {
+    let mut by_member: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (&cid, class) in classes {
+        if !class.is_protocol {
+            for name in &class.all_member_names {
+                by_member.entry(name).or_default().push(cid);
+            }
+        }
+    }
+
+    // Only observed flows can connect protocols to one another or
+    // constrain a concrete parameter type.
+    wired.retain(|pid, targets| {
+        targets.remove(pid);
+        let class = &classes[pid];
+        !class.is_protocol || !class.protocol_members.is_empty()
+    });
+    for (&pid, protocol) in classes {
+        if !protocol.is_protocol || protocol.protocol_members.is_empty() {
+            continue;
+        }
+        let required = &protocol.protocol_members;
+        let candidates = required
+            .iter()
+            .map(|name| by_member.get(name.as_str()).map_or(&[][..], Vec::as_slice))
+            .min_by_key(|ids| ids.len())
+            .unwrap_or_default();
+        for &cid in candidates {
+            if required.is_subset(&classes[&cid].all_member_names) {
+                wired.entry(pid).or_default().insert(cid);
+            }
+        }
+    }
+    wired
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_reachability(
     w: &Workspace,
@@ -1651,7 +1691,7 @@ fn run_reachability(
     adj: &[Vec<usize>],
     classes: &HashMap<usize, ClassInfo>,
     subclasses_of: &HashMap<usize, Vec<usize>>,
-    wired_protocols: &HashMap<usize, HashSet<usize>>,
+    implementations: &HashMap<usize, HashSet<usize>>,
     owner_unknown_attrs: &HashMap<usize, Vec<String>>,
     src_class_refs: &[HashSet<usize>],
     roots: &[usize],
@@ -1676,15 +1716,6 @@ fn run_reachability(
         }
         enqueue(r, Pred::Root, &mut live, &mut queue);
     }
-
-    let protocols: Vec<usize> = classes
-        .iter()
-        .filter(|&(cid, c)| {
-            (c.is_protocol && !c.protocol_members.is_empty())
-                || (!c.is_protocol && wired_protocols.contains_key(cid))
-        })
-        .map(|(&cid, _)| cid)
-        .collect();
 
     let mut expanded_unknown_attrs: HashSet<String> = w.dead_code_text_refs.attributes.clone();
     // attr -> sources whose live code reads it on a receiver of unknown type.
@@ -1776,7 +1807,7 @@ fn run_reachability(
         }
 
         // Propagate Protocol -> conforming live concrete classes (wired OR structural, NO subclassing required).
-        for &pid in &protocols {
+        for (&pid, candidates) in implementations {
             if !live[pid] {
                 continue;
             }
@@ -1786,50 +1817,28 @@ fn run_reachability(
             } else {
                 &pinfo.all_member_names
             };
-            let live_proto_members: Vec<&str> = required
+            let live_proto_members: Vec<_> = required
                 .iter()
-                .filter(|m| is_member_live_in_hierarchy(classes, &live, pid, m))
-                .map(String::as_str)
+                .filter_map(|name| {
+                    lookup_class_member(classes, pid, name)
+                        .into_iter()
+                        .find(|&mid| live[mid])
+                        .map(|mid| (name, mid))
+                })
                 .collect();
             if live_proto_members.is_empty() {
                 continue;
             }
-            let wired = wired_protocols.get(&pid);
-            // A structurally compatible Protocol counts as a conforming class too: a value typed
-            // by Protocol A may be passed where Protocol B is expected, which uses A's members
-            // (and therefore its implementations') through B.
-            for (&cid, cinfo) in classes {
-                if cid == pid || !live[cid] {
+            for &cid in candidates {
+                if !live[cid] || (prod_only && is_test_source(&w.sources[classes[&cid].source_idx]))
+                {
                     continue;
                 }
-                if prod_only && is_test_source(&w.sources[cinfo.source_idx]) {
-                    continue;
-                }
-                let structural = || {
-                    pinfo
-                        .protocol_members
-                        .iter()
-                        .all(|req| cinfo.all_member_names.contains(req))
-                };
-                // Protocols conform only through an observed flow; concrete classes structurally.
-                let conforms = wired.is_some_and(|s| s.contains(&cid))
-                    || (pinfo.is_protocol && !cinfo.is_protocol && structural());
-                if !conforms {
-                    continue;
-                }
-                for mname in &live_proto_members {
-                    let from = lookup_class_member(classes, pid, mname)
-                        .into_iter()
-                        .find(|&m| live[m]);
+                for &(mname, from) in &live_proto_members {
                     for cmid in lookup_class_member(classes, cid, mname) {
                         proto_constrained.insert(cmid);
                         if !live[cmid] {
-                            enqueue(
-                                cmid,
-                                from.map_or(Pred::Root, Pred::Node),
-                                &mut live,
-                                &mut queue,
-                            );
+                            enqueue(cmid, Pred::Node(from), &mut live, &mut queue);
                             progress = true;
                         }
                     }
@@ -1846,6 +1855,9 @@ fn run_reachability(
                     continue;
                 }
                 for (mname, mids) in &cinfo.members {
+                    if mids.iter().all(|&mid| live[mid]) {
+                        continue;
+                    }
                     // A read of unknown receiver type matches every concrete class's member by
                     // name, but a Protocol's member only when the reading module defines or
                     // refers to that Protocol (values typed by a TypeVar bound, an unresolved
@@ -1909,31 +1921,6 @@ struct Reachability {
     live: Vec<bool>,
     proto_constrained: HashSet<usize>,
     pred: Vec<Pred>,
-}
-
-fn is_member_live_in_hierarchy(
-    classes: &HashMap<usize, ClassInfo>,
-    live: &[bool],
-    cid: usize,
-    member: &str,
-) -> bool {
-    let mut stack = vec![cid];
-    let mut seen = HashSet::new();
-    while let Some(curr) = stack.pop() {
-        if !seen.insert(curr) {
-            continue;
-        }
-        let Some(info) = classes.get(&curr) else {
-            continue;
-        };
-        if let Some(mids) = info.members.get(member)
-            && mids.iter().any(|&id| live[id])
-        {
-            return true;
-        }
-        stack.extend(&info.workspace_bases);
-    }
-    false
 }
 
 fn lookup_class_member(
