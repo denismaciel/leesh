@@ -1004,6 +1004,12 @@ impl<'a> Extractor<'a> {
             }
             "Call" => {
                 let func = child(node, "func");
+                if self.syms.any(func, |v| {
+                    matches!(v, "typing.cast" | "typing_extensions.cast")
+                }) && let [target, _, ..] = items(node, "args")
+                {
+                    return self.resolve_annotation_types(target, None);
+                }
                 // Mapping/container lookup helpers: `d.get(k)`, `d.pop(k)`, `d.setdefault(k, v)`, `d.values()`.
                 if kind(func) == "Attribute"
                     && matches!(s(func, "attr"), "get" | "pop" | "setdefault" | "values")
@@ -1764,16 +1770,27 @@ impl<'a> Extractor<'a> {
                         self.escaped_types.insert(t);
                     }
                 }
-                // `cast(Any, fake)` hands the value to code that is not type-checked against it
-                // (duck-typed test fakes): any of its members may be called.
+                // A typed cast changes how a value is used, not which object receives calls.
                 if self.syms.any(func, |v| {
                     v == "typing.cast" || v == "typing_extensions.cast"
                 }) && let [target, value, ..] = items(node, "args")
-                    && (target["value"].as_str() == Some("Any")
-                        || self.syms.any(target, |v| v == "typing.Any"))
                 {
-                    for t in self.resolve_expr_types(value, env).direct {
-                        self.any_casts.insert(t);
+                    let actual = self.resolve_expr_types(value, env).direct;
+                    if target["value"].as_str() == Some("Any")
+                        || self.syms.any(target, |v| v == "typing.Any")
+                    {
+                        // An unconstrained consumer may use any member.
+                        self.any_casts.extend(actual);
+                    } else {
+                        for expected in self.resolve_annotation_types(target, None).direct {
+                            for concrete in &actual {
+                                self.type_flows.push(TypeFlow {
+                                    owner_id,
+                                    from_type: concrete.clone(),
+                                    to_type: format!("cast:{expected}").into(),
+                                });
+                            }
+                        }
                     }
                 }
                 // `vars(obj)` reads every field of `obj`.
