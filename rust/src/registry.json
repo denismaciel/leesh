@@ -257,7 +257,7 @@
   {
     "code": "LIT410",
     "name": "unslotted-record",
-    "documentation": "A core dataclass omits slots.\n\nOpt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary."
+    "documentation": "A core dataclass omits slots.\n\nOpt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary. Leesh skips classes with a method decorated by `functools.cached_property`, which stores its result in that dictionary."
   },
   {
     "code": "LIT411",
