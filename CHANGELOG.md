@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Treat TypeGuard and TypeIs as boolean predicates when checking immutable signatures.
+- Follow quoted type references in typing.cast when checking reachability.
+
+## 0.33.1
+
 - Skip reachability analysis for file-local dead-code rules and reuse protocol matches across graph passes.
 
 ## 0.33.0

@@ -292,7 +292,7 @@ pub(super) fn check_and_extract(
 
     // 5. Extract compact DeadCodeSummary using parsed string annotations if present.
     let owned_parsed = if parsed_all.is_none() {
-        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package)
+        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package, file.symbols)
     } else {
         None
     };

@@ -90,7 +90,14 @@ fn reid(n: &mut Node, c: &mut usize) {
     for_each_nested_mut(n, &mut |child| reid(child, c));
 }
 
-fn rewrite_all(n: &mut Node) {
+fn is_cast(n: &Node, syms: &symbols::Symbols) -> bool {
+    kind(n) == "Call"
+        && syms.any(child(n, "func"), |v| {
+            matches!(v, "typing.cast" | "typing_extensions.cast")
+        })
+}
+
+fn rewrite_all(n: &mut Node, syms: &symbols::Symbols) {
     if matches!(kind(n), "arg" | "AnnAssign")
         && let Some(a) = n.get_mut("annotation")
     {
@@ -99,8 +106,13 @@ fn rewrite_all(n: &mut Node) {
         && let Some(r) = n.get_mut("returns")
     {
         normalize(r);
+    } else if is_cast(n, syms)
+        && let Some(Node::List(args)) = n.get_mut("args")
+        && let Some(target) = args.first_mut()
+    {
+        normalize(target);
     }
-    for_each_nested_mut(n, &mut rewrite_all);
+    for_each_nested_mut(n, &mut |child| rewrite_all(child, syms));
 }
 
 fn has_string_constant(n: &Node) -> bool {
@@ -120,6 +132,7 @@ pub(super) fn parsed_all_annotations(
     tree: &Node,
     nodes: &[&Node],
     package: Option<&str>,
+    syms: &symbols::Symbols,
 ) -> Option<(Node, symbols::Symbols)> {
     // Alias bodies can contain forward references such as tuple["Any", ...].
     let alias_strings = items(tree, "body")
@@ -130,6 +143,9 @@ pub(super) fn parsed_all_annotations(
             let ann = match kind(n) {
                 "arg" | "AnnAssign" => child(n, "annotation"),
                 "FunctionDef" | "AsyncFunctionDef" => child(n, "returns"),
+                "Call" if is_cast(n, syms) => {
+                    return items(n, "args").first().is_some_and(has_string_constant);
+                }
                 _ => return false,
             };
             !ann.is_null() && has_string_constant(ann)
@@ -145,7 +161,7 @@ pub(super) fn parsed_all_annotations(
             }
         }
     }
-    rewrite_all(&mut cloned);
+    rewrite_all(&mut cloned, syms);
     reid(&mut cloned, &mut 1);
     let resolved = symbols::resolve(&cloned, package);
     Some((cloned, resolved))
@@ -248,7 +264,9 @@ VAL2 = mapping['Any']
 ";
         let tree = ast::parse(src).unwrap();
         let nodes = ast::walk(&tree);
-        assert!(parsed_all_annotations(&tree, &nodes, None).is_none());
+        assert!(
+            parsed_all_annotations(&tree, &nodes, None, &symbols::resolve(&tree, None)).is_none()
+        );
 
         // Real forward-ref alias IS still parsed and normalized.
         let alias_src = "\
@@ -257,7 +275,8 @@ Alias = tuple['Any', ...]
 ";
         let tree2 = ast::parse(alias_src).unwrap();
         let nodes2 = ast::walk(&tree2);
-        let (parsed, syms) = parsed_all_annotations(&tree2, &nodes2, None).unwrap();
+        let (parsed, syms) =
+            parsed_all_annotations(&tree2, &nodes2, None, &symbols::resolve(&tree2, None)).unwrap();
         let walked = ast::walk(&parsed);
         assert!(
             walked

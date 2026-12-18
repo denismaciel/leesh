@@ -30,6 +30,26 @@ def test_dead_code_is_opt_in_by_default(project: Project) -> None:
     assert "LIT510" in codes
 
 
+def test_cast_uses_quoted_types_but_not_ordinary_strings(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from typing import cast as narrow\n"
+                "from typing_extensions import cast\n"
+                "class User: pass\n"
+                "class Config: pass\n"
+                "class Unused: pass\n"
+                "class Other: pass\n"
+                "def convert(label, value): return value\n"
+                "print(narrow('list[User]', []), cast('Config', 'Unused'), convert('Other', 1))\n"
+            ),
+        }
+    )
+    unused = {f.target for f in project.findings(MAIN) if f.code == "LIT511"}
+    assert unused == {"Unused", "Other"}
+
+
 def test_lit501_forbids_opaque_dispatch_outside_boundary_and_test(project: Project) -> None:
     _enable_dead_code(project)
     project.write(

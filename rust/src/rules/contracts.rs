@@ -617,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_targets_are_not_returned_collections() {
+        let got = run(
+            "core",
+            "\
+from typing import TypeGuard as Guard, TypeIs
+from typing_extensions import TypeGuard, TypeIs as Is
+type Json = str | list[Json]
+def a(x: object) -> Guard[list[str]]: ...
+def b(x: object) -> Is[Json]: ...
+def c(x: object) -> TypeGuard[dict[str, object]]: ...
+def d(x: object) -> TypeIs[set[int]]: ...
+def real() -> list[str]: ...
+def payload() -> dict[str, object]: ...
+",
+        );
+        let contracts: Vec<_> = got
+            .into_iter()
+            .filter(|(code, _)| matches!(code.as_str(), "LIT213" | "LIT215"))
+            .collect();
+        assert_eq!(contracts, [("LIT215".into(), 8), ("LIT213".into(), 9)]);
+    }
+
+    #[test]
     fn elif_slots_annassign_bytearray_optionals_and_leesh_record() {
         let core_src = "\
 from dataclasses import dataclass
