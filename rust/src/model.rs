@@ -162,6 +162,8 @@ pub mod def_flags {
     pub const IN_ORM_METADATA: u32 = 1 << 16;
     /// A Pydantic model configured with `from_attributes=True` (`model_config`).
     pub const FROM_ATTRIBUTES: u32 = 1 << 17;
+    /// Simple module-level alias assignment (e.g. session = db_session).
+    pub const IS_NAME_ALIAS: u32 = 1 << 18;
 }
 
 pub type ParamTypeEntry = (Box<str>, Box<[Box<str>]>);

@@ -1017,3 +1017,30 @@ def test_lit512_callable_protocols_generic_returns_and_any_cast_fakes(project: P
     )
     assert _lit512(project, PORTS) == ["unused protocol method 'Runner.unused_run'"]
     assert _lit512(project, UNIT_TEST) == []
+
+
+def test_pytest_module_globals_and_fixture_aliases_are_roots(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            "tests/helpers.py": (
+                "import pytest\n"
+                "@pytest.fixture\n"
+                "def database(): return 42\n"
+                "def helper(): return 1\n"
+            ),
+            UNIT_TEST: (
+                "import pytest\n"
+                "from tests.helpers import database as shared_db, helper\n"
+                "FLAG = True\n"
+                "pytestmark = pytest.mark.skipif(FLAG, reason='offline')\n"
+                "session = shared_db\n"
+                "other: object = shared_db\n"
+                "unused = helper\n"
+                "also_unused = (shared_db, helper)\n"
+                "def test_query(session): assert session == 42\n"
+            ),
+        }
+    )
+    unused = {f.target for f in project.findings(UNIT_TEST) if f.code == "LIT511"}
+    assert unused == {"unused", "also_unused"}

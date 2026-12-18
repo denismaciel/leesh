@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Follow pytest module globals and fixture aliases when checking reachability.
 - Treat TypeGuard and TypeIs as boolean predicates when checking immutable signatures.
 - Follow quoted type references in typing.cast when checking reachability.
 

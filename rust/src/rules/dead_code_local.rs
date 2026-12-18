@@ -3284,7 +3284,9 @@ fn extract_summary(
                         kind: DeadDefKind::Variable,
                         line: line as u32,
                         column: col as u32,
-                        flags: if registers_in_metadata(val) {
+                        flags: if kind(val) == "Name" {
+                            def_flags::IS_NAME_ALIAS
+                        } else if registers_in_metadata(val) {
                             def_flags::IN_ORM_METADATA
                         } else {
                             0
@@ -3336,7 +3338,11 @@ fn extract_summary(
                         kind: DeadDefKind::Variable,
                         line: line as u32,
                         column: col as u32,
-                        flags: 0,
+                        flags: if kind(val) == "Name" {
+                            def_flags::IS_NAME_ALIAS
+                        } else {
+                            0
+                        },
                         reexport_target: None,
                         return_types: Box::new([]),
                         value_types: direct.clone().into_boxed_slice(),
