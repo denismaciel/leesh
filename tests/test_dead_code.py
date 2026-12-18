@@ -504,3 +504,496 @@ def test_dead_code_generator_stub_literal_enum_and_pep695_bounds(project: Projec
     unused_syms = {f.target for f in findings if f.code == "LIT511"}
     assert "Mode" not in unused_syms
     assert "_Item" not in unused_syms
+
+
+def _lit512(project: Project, path: str) -> list[str]:
+    return [f.message for f in project.findings(path) if f.code == "LIT512"]
+
+
+def test_lit512_protocol_flow_into_other_protocol_and_concrete_subclass(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from example.domains.orders.persistence.repository import ConsoleNotifier\n"
+                "from example.domains.orders.service import Wiring\n"
+                "Wiring(ConsoleNotifier()).run()\n"
+            ),
+            PORTS: (
+                "from typing import Protocol\n"
+                "class Notifier(Protocol):\n"
+                "    def send(self, text: str) -> None: ...\n"
+                "    def close(self) -> None: ...\n"
+                "class Sender(Protocol):\n"
+                "    def send(self, text: str) -> None: ...\n"
+                "class WideNotifier(Protocol):\n"
+                "    def send(self, text: str) -> None: ...\n"
+                "    def unused_wide(self) -> None: ...\n"
+            ),
+            SERVICE: (
+                "from example.domains.orders.ports import Notifier, Sender, WideNotifier\n"
+                "def deliver(sender: Sender) -> None:\n"
+                "    sender.send('hi')\n"
+                "def keep(wide: WideNotifier) -> WideNotifier:\n"
+                "    return wide\n"
+                "class Wiring:\n"
+                "    def __init__(self, notifier: Notifier) -> None:\n"
+                "        self._notifier = notifier\n"
+                "    def run(self) -> None:\n"
+                "        deliver(self._notifier)\n"
+                "        keep(self._notifier)\n"
+            ),
+            # Explicit subclass of a Protocol is a concrete implementation, not a Protocol.
+            ADAPTER: (
+                "from example.domains.orders.ports import Notifier\n"
+                "class ConsoleNotifier(Notifier):\n"
+                "    def send(self, text: str) -> None:\n"
+                "        _ = text\n"
+                "    def close(self) -> None:\n"
+                "        pass\n"
+            ),
+        }
+    )
+    ports = _lit512(project, PORTS)
+    # `Notifier` values flow into `Sender`, so `Notifier.send` and its implementation are used.
+    assert not any("'Notifier.send'" in m for m in ports)
+    assert not any("'ConsoleNotifier.send'" in m for m in _lit512(project, ADAPTER))
+    # Members no consumer reads stay dead, labelled by what the class is.
+    assert "unused protocol method 'Notifier.close'" in ports
+    assert "unused protocol method 'WideNotifier.unused_wide'" in ports
+    assert "unused method 'ConsoleNotifier.close'" in _lit512(project, ADAPTER)
+
+
+def test_lit512_receivers_typed_by_bounds_branches_narrowing_and_elements(
+    project: Project,
+) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from example.domains.orders import service\n"
+                "service.by_bound(object())\n"
+                "service.by_typevar(object())\n"
+                "service.by_branch(True, object(), object())\n"
+                "service.by_isinstance(object())\n"
+                "service.by_elements(object())\n"
+            ),
+            PORTS: (
+                "from typing import Protocol, runtime_checkable\n"
+                "class Bounded(Protocol):\n"
+                "    @property\n"
+                "    def bound_attr(self) -> int: ...\n"
+                "    @property\n"
+                "    def bound_dead(self) -> int: ...\n"
+                "class ByTypeVar(Protocol):\n"
+                "    def typevar_call(self) -> None: ...\n"
+                "class Extractor(Protocol):\n"
+                "    def extract(self) -> str: ...\n"
+                "@runtime_checkable\n"
+                "class Preparable(Protocol):\n"
+                "    def prepare(self) -> None: ...\n"
+                "class Item(Protocol):\n"
+                "    def item_call(self) -> None: ...\n"
+                "class Pair(Protocol):\n"
+                "    def pair_call(self) -> None: ...\n"
+                "class Loader(Protocol):\n"
+                "    def load(self) -> list[Item]: ...\n"
+                "    def split(self) -> tuple[Item, Pair]: ...\n"
+            ),
+            SERVICE: (
+                "from typing import TypeVar\n"
+                "from example.domains.orders.ports import (\n"
+                "    Bounded, ByTypeVar, Extractor, Loader, Preparable,\n"
+                ")\n"
+                "T = TypeVar('T', bound=ByTypeVar)\n"
+                "def by_bound[B: Bounded](value: B) -> int:\n"
+                "    return value.bound_attr\n"
+                "def by_typevar(value: T) -> None:\n"
+                "    value.typevar_call()\n"
+                "def by_branch(flag: bool, first: Extractor, second: Extractor | None) -> str:\n"
+                "    chosen = first if flag else second or first\n"
+                "    return chosen.extract()\n"
+                "def by_isinstance(runtime: object) -> None:\n"
+                "    if isinstance(runtime, Preparable):\n"
+                "        runtime.prepare()\n"
+                "def by_elements(loader: Loader) -> None:\n"
+                "    for item in loader.load():\n"
+                "        item.item_call()\n"
+                "    first, second = loader.split()\n"
+                "    second.pair_call()\n"
+            ),
+        }
+    )
+    ports = _lit512(project, PORTS)
+    for used in ("bound_attr", "typevar_call", "extract", "prepare", "item_call", "pair_call"):
+        assert not any(f".{used}'" in m for m in ports), (used, ports)
+    assert ports == ["unused property 'Bounded.bound_dead'"]
+
+
+def test_lit512_unknown_receiver_matches_protocol_members_only_near_the_protocol(
+    project: Project,
+) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from example.domains.orders import core, service\n"
+                "service.render([])\n"
+                "core.touch([])\n"
+            ),
+            PORTS: (
+                "from typing import Protocol\n"
+                "class Row(Protocol):\n"
+                "    @property\n"
+                "    def label(self) -> str: ...\n"
+                "class Other(Protocol):\n"
+                "    @property\n"
+                "    def caption(self) -> str: ...\n"
+                "def rows(items: list[Row]) -> list[Row]:\n"
+                "    return items\n"
+                "def others(items: list[Other]) -> list[Other]:\n"
+                "    return items\n"
+            ),
+            SERVICE: (
+                "from example.domains.orders.ports import Row, rows\n"
+                "def render(pairs: list[tuple[int, Row]]) -> list[str]:\n"
+                "    _ = rows([])\n"
+                "    return [row.label for _, row in pairs]\n"
+            ),
+            # `caption` is read on an unknown receiver in a module unrelated to `Other`.
+            CORE: (
+                "from example.domains.orders.ports import others\n"
+                "def touch(items: list[object]) -> list[object]:\n"
+                "    _ = others([])\n"
+                "    return [getattr(i, 'caption') for i in items]\n"
+            ),
+        }
+    )
+    ports = _lit512(project, PORTS)
+    assert not any("Row.label" in m for m in ports)
+    assert "unused property 'Other.caption'" in ports
+
+
+def test_generated_modules_are_roots_and_never_reported(project: Project) -> None:
+    _enable_dead_code(
+        project,
+        extra='\n[dead_code]\ngenerated = ["src/example/domains/orders/event.py"]\n',
+    )
+    project.write(
+        {
+            MAIN: "from example.domains.orders import model, event\n",
+            MODEL: (
+                '"""Typed handles.\n\nGenerated by scripts/gen.py; do not edit manually.\n"""\n'
+                "from example.domains.orders.core import helper\n"
+                "class UnusedHandle:\n"
+                "    def unused(self) -> int:\n"
+                "        return helper()\n"
+            ),
+            "src/example/domains/orders/event.py": (
+                "def configured_generated() -> int:\n    return 1\n"
+            ),
+            # A docstring that merely mentions generation is not a marker.
+            SERVICE: '"""Reports generated by the pipeline."""\ndef dead() -> int:\n    return 1\n',
+            CORE: "def helper() -> int:\n    return 1\ndef really_dead() -> int:\n    return 2\n",
+        }
+    )
+    findings = [f for f in project.findings() if f.code.startswith("LIT51")]
+    files = {f.filename for f in findings}
+    assert MODEL not in files
+    assert "src/example/domains/orders/event.py" not in files
+    # What generated code uses stays live; the rest is still reported.
+    assert {f.target for f in findings if f.filename == CORE} == {"really_dead"}
+    assert SERVICE in files
+
+
+def test_lit511_init_imports_used_by_the_package_itself_are_not_unused_reexports(
+    project: Project,
+) -> None:
+    _enable_dead_code(project)
+    init = "src/example/domains/orders/__init__.py"
+    project.write(
+        {
+            MAIN: "from example.domains.orders import ALL\nprint(ALL)\n",
+            init: (
+                "from collections.abc import Sequence\n"
+                "from . import core\n"
+                "from example.domains.orders.model import Order, Unused\n"
+                "def build(items: Sequence[Order]) -> list[Order]:\n"
+                "    return list(items)\n"
+                "ALL = (core.VALUE, build)\n"
+            ),
+            CORE: "VALUE = 1\n",
+            MODEL: "class Order:\n    pass\nclass Unused:\n    pass\n",
+        }
+    )
+    msgs = [f.message for f in project.findings(init) if f.code == "LIT511"]
+    assert msgs == ["unused re-export 'Unused'"]
+
+
+def test_lit511_module_reading_its_own_globals_keeps_every_binding(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: "from example.domains.orders import service, core\nprint(service.ALL, core.X)\n",
+            SERVICE: (
+                "from example.domains.orders.model import registered_field\n"
+                "local_field = 'a'\n"
+                "ALL = tuple(v for v in tuple(globals().values()) if isinstance(v, str))\n"
+            ),
+            MODEL: "registered_field = 'b'\nunused_elsewhere = 'c'\n",
+            CORE: "X = 1\nunused = 2\n",
+        }
+    )
+    targets = {(f.filename, f.target) for f in project.findings() if f.code == "LIT511"}
+    assert targets == {(MODEL, "unused_elsewhere"), (CORE, "unused")}
+
+
+def test_lit512_third_party_override_hooks_and_orm_schema_are_kept(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from example.domains.orders.persistence import repository\n"
+                "print(repository.Settings, repository.Provider, repository.Base)\n"
+            ),
+            ADAPTER: (
+                "from typing import override\n"
+                "from fastmcp import BaseProvider\n"
+                "from pydantic_settings import BaseSettings\n"
+                "from sqlalchemy import Sequence\n"
+                "from sqlalchemy.orm import DeclarativeBase\n"
+                "class Settings(BaseSettings):\n"
+                "    @classmethod\n"
+                "    @override\n"
+                "    def settings_customise_sources(cls) -> tuple[object, ...]:\n"
+                "        return _sources()\n"
+                "def _sources() -> tuple[object, ...]:\n"
+                "    return ()\n"
+                "class Provider(BaseProvider):\n"
+                "    @override\n"
+                "    async def _list_tools(self) -> list[str]:\n"
+                "        return []\n"
+                "    async def _private_helper(self) -> int:\n"
+                "        return 1\n"
+                "class Base(DeclarativeBase):\n"
+                "    pass\n"
+                "class AuditRow(Base):\n"
+                "    __tablename__ = 'audit'\n"
+                "versions = Sequence('versions', metadata=Base.metadata)\n"
+                "unused_sequence = Sequence('other')\n"
+            ),
+        }
+    )
+    findings = [f for f in project.findings(ADAPTER) if f.code in {"LIT511", "LIT512"}]
+    assert {f.target for f in findings} == {"Provider._private_helper", "unused_sequence"}
+
+
+def test_dead_code_json_reports_test_only_flag_and_reason(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: "from example.domains.orders.core import live\nlive()\n",
+            CORE: (
+                "def live() -> int:\n    return 1\n"
+                "def top_dead() -> int:\n    return leaf_dead()\n"
+                "def leaf_dead() -> int:\n    return 2\n"
+                "def tested() -> int:\n    return 3\n"
+                "# @ verify\n"
+                "# @ ensures result == 4\n"
+                "def proved() -> int:\n    return 4\n"
+            ),
+            UNIT_TEST: (
+                "from example.domains.orders.core import tested\n"
+                "def test_it() -> None:\n    assert tested() == 3\n"
+            ),
+        }
+    )
+    cli = project.run("check", "--format", "json")
+    by_target = {
+        f["target"]: f for f in json.loads(cli.stdout)["findings"] if f["code"] == "LIT511"
+    }
+    assert by_target["tested"]["test_only"] is True
+    assert "tests/test_orders.py" in by_target["tested"]["reason"]
+    assert by_target["leaf_dead"]["test_only"] is False
+    assert by_target["leaf_dead"]["reason"].startswith("only used by dead code: 'top_dead'")
+    assert "reason" not in by_target["top_dead"]
+    assert "verification contract" in by_target["proved"]["reason"]
+
+
+def test_lit512_reflective_and_equality_reads_keep_core_dataclass_fields(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from example.app.schemas import SizingOut, build_out, build_any\n"
+                "from example.domains.orders.core import run\n"
+                "print(build_out, build_any, SizingOut, run)\n"
+            ),
+            SCHEMA: (
+                "from pydantic import BaseModel, ConfigDict\n"
+                "from example.domains.orders.model import Sizing\n"
+                "class TargetOut(BaseModel):\n"
+                "    is_illustrative: bool\n"
+                "class CarrierOut(BaseModel):\n"
+                "    entered: bool\n"
+                "class SizingOut(BaseModel):\n"
+                "    target: TargetOut\n"
+                "    carrier: CarrierOut\n"
+                "class ConfiguredOut(BaseModel):\n"
+                "    model_config = ConfigDict(from_attributes=True)\n"
+                "    by_config: int\n"
+                "def build_out(sizing: Sizing) -> SizingOut:\n"
+                "    return SizingOut.model_validate(sizing, from_attributes=True)\n"
+                "def build_any(value: object) -> ConfiguredOut:\n"
+                "    return ConfiguredOut.model_validate(value)\n"
+            ),
+            MODEL: (
+                "from dataclasses import InitVar, dataclass, field\n"
+                "@dataclass(frozen=True)\n"
+                "class Target:\n"
+                "    is_illustrative: bool\n"
+                "    unread: int\n"
+                "class Carrier:\n"
+                "    @property\n"
+                "    def entered(self) -> bool:\n"
+                "        return True\n"
+                "    @property\n"
+                "    def stale(self) -> bool:\n"
+                "        return False\n"
+                "@dataclass(frozen=True)\n"
+                "class Sizing:\n"
+                "    target: Target\n"
+                "    carrier: Carrier\n"
+                "@dataclass(frozen=True)\n"
+                "class Other:\n"
+                "    by_config: int\n"
+                "    never: int\n"
+                "@dataclass(frozen=True)\n"
+                "class Key:\n"
+                "    policy_numbers: tuple[str, ...]\n"
+                "@dataclass\n"
+                "class WithInit:\n"
+                "    raw: InitVar[str]\n"
+                "    value: str = field(init=False)\n"
+                "    def __post_init__(self, raw: str) -> None:\n"
+                "        self.value = raw\n"
+            ),
+            CORE: (
+                "from example.domains.orders.model import (\n"
+                "    Carrier, Key, Other, Sizing, Target, WithInit,\n"
+                ")\n"
+                "def run(rows: dict[Key, int]) -> object:\n"
+                "    sizing = Sizing(Target(True, 1), Carrier())\n"
+                "    return (sizing, Other(1, 2), rows, WithInit('x').value)\n"
+            ),
+        }
+    )
+    targets = {f.target for f in project.findings(MODEL) if f.code == "LIT512"}
+    # `SizingOut` reads `target.is_illustrative` and `carrier.entered` from `Sizing` by name;
+    # `Other.by_config` is read by name through a `from_attributes` config on an unknown value.
+    assert targets == {"Target.unread", "Carrier.stale", "Other.never"}
+
+
+def test_lit512_generic_alias_arguments_and_serialized_contracts(project: Project) -> None:
+    _enable_dead_code(
+        project,
+        extra='\n[dead_code]\nserialized = ["example.domains.orders.model:Payload"]\n',
+    )
+    project.write(
+        {
+            MAIN: "from example.domains.orders.core import run\nprint(run)\n",
+            MODEL: (
+                "from dataclasses import dataclass\n"
+                "class Unset:\n"
+                "    pass\n"
+                "type FieldUpdate[T] = T | Unset\n"
+                "class Details:\n"
+                "    def to_json(self) -> dict[str, str]:\n"
+                "        return {}\n"
+                "    def stale(self) -> int:\n"
+                "        return 1\n"
+                "@dataclass(frozen=True)\n"
+                "class Payload:\n"
+                "    kept_for_wire: str\n"
+                "@dataclass(frozen=True)\n"
+                "class Internal:\n"
+                "    write_only: str\n"
+            ),
+            CORE: (
+                "from example.domains.orders.model import Details, FieldUpdate, Internal, Payload,"
+                " Unset\n"
+                "def run(update: FieldUpdate[Details]) -> object:\n"
+                "    if not isinstance(update, Unset):\n"
+                "        return update.to_json()\n"
+                "    return (Payload('x'), Internal('y'))\n"
+            ),
+        }
+    )
+    targets = {f.target for f in project.findings(MODEL) if f.code == "LIT512"}
+    assert targets == {"Details.stale", "Internal.write_only"}
+
+
+def test_text_references_keep_template_attributes_and_dotted_paths(project: Project) -> None:
+    _enable_dead_code(
+        project,
+        extra=('\n[dead_code]\ntext_references = ["**/*.j2", "Makefile"]\n'),
+    )
+    project.write(
+        {
+            MAIN: "from example.domains.orders.core import Doc\nprint(Doc)\n",
+            CORE: (
+                "from dataclasses import dataclass\n"
+                "@dataclass(frozen=True)\n"
+                "class Doc:\n"
+                "    title: str\n"
+                "    unused: str\n"
+            ),
+            "src/example/app/templates/page.html.j2": "<h1>{{ doc.title }}</h1>\n",
+            "src/example/domains/orders/reload.py": "class ReloadFilter:\n    pass\n",
+            "Makefile": "FILTER := example.domains.orders.reload.ReloadFilter\n",
+        }
+    )
+    findings = [f for f in project.findings() if f.code.startswith("LIT51")]
+    assert {f.target for f in findings} == {"Doc.unused"}
+
+
+def test_lit512_callable_protocols_generic_returns_and_any_cast_fakes(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: "from example.domains.orders.service import run\nprint(run)\n",
+            PORTS: (
+                "from typing import Protocol\n"
+                "class Verifier(Protocol):\n"
+                "    def is_valid(self) -> bool: ...\n"
+                "class VerifierFactory(Protocol):\n"
+                "    def __call__(self, secret: str) -> Verifier: ...\n"
+                "class Runner(Protocol):\n"
+                "    def run_turn(self) -> None: ...\n"
+                "    def unused_run(self) -> None: ...\n"
+            ),
+            SERVICE: (
+                "from example.domains.orders.ports import Runner, VerifierFactory\n"
+                "def require[T](value: T | None, name: str) -> T:\n"
+                "    if value is None:\n"
+                "        raise LookupError(name)\n"
+                "    return value\n"
+                "def run(factory: VerifierFactory, runner: Runner | None) -> bool:\n"
+                "    require(runner, 'runner').run_turn()\n"
+                "    return factory('s').is_valid()\n"
+            ),
+            UNIT_TEST: (
+                "from typing import Any, cast\n"
+                "from example.domains.orders.service import run\n"
+                "class FakeRunner:\n"
+                "    def run_turn(self) -> None:\n"
+                "        pass\n"
+                "    def helper(self) -> None:\n"
+                "        pass\n"
+                "def test_run() -> None:\n"
+                "    run(cast(Any, None), cast('Any', FakeRunner()))\n"
+            ),
+        }
+    )
+    assert _lit512(project, PORTS) == ["unused protocol method 'Runner.unused_run'"]
+    assert _lit512(project, UNIT_TEST) == []

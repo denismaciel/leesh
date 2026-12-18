@@ -255,7 +255,7 @@ pub(super) fn check(
                         );
                     }
                 }
-            } else if k == "ImportFrom" {
+            } else if k == "ImportFrom" && child(n, "level").as_u64().unwrap_or(0) == 0 {
                 let m = s(n, "module");
                 let root = m.split('.').next().unwrap_or("");
                 if m == "unittest.mock"
@@ -670,7 +670,7 @@ fn frozen(
     }
     let named_tuple = items(n, "bases")
         .iter()
-        .any(|b| syms.only(b, "typing.NamedTuple"));
+        .any(|b| syms.only(b, "typing.NamedTuple") || syms.only(b, "typing_extensions.NamedTuple"));
     if !has_dataclass && !named_tuple {
         return;
     }
@@ -706,5 +706,100 @@ fn frozen(
                 "frozen records must not expose mutable collection fields; use tuples, frozensets, or a read-only collection interface",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    #[test]
+    fn lit304_ignores_relative_imports_named_like_patching_packages() {
+        let src =
+            "from .mock import Helper\nfrom .responses import FakeResp\nfrom mock import patch\n";
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("tests"));
+        let cls = Classification {
+            package: 0,
+            layer: "test".into(),
+            name: "test".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("tests/test_a.py"),
+            filename: "tests/test_a.py",
+            owner: 0,
+            module: Some("tests.test_a"),
+            package: Some("tests"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let policy = crate::workspace::Policy::default();
+        let view = annotations::View {
+            tree: &tree,
+            nodes: &nodes,
+            syms: &syms,
+            aliases: annotations::Aliases::new(&tree),
+        };
+        let mut out = Vec::new();
+        let mut deferred = DeferredLocal::default();
+        check(&file, &policy, &view, &mut out, &mut deferred);
+        let lit304: Vec<_> = out
+            .into_iter()
+            .filter(|f| f.code == "LIT304")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(lit304, vec![3]);
+    }
+
+    #[test]
+    fn lit205_checks_typing_extensions_namedtuple() {
+        let src = "\
+from typing_extensions import NamedTuple
+
+class Row(NamedTuple):
+    items: list[int]
+";
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: "core".into(),
+            name: "core".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("core.py"),
+            filename: "core.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let view = annotations::View {
+            tree: &tree,
+            nodes: &nodes,
+            syms: &syms,
+            aliases: annotations::Aliases::new(&tree),
+        };
+        let mut out = Vec::new();
+        frozen_values(&file, &view, &mut out);
+        assert_eq!(
+            out.into_iter()
+                .map(|f| (f.code, f.line))
+                .collect::<Vec<_>>(),
+            vec![("LIT205".into(), 4)]
+        );
     }
 }

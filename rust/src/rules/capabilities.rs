@@ -43,6 +43,30 @@ fn for_each_nested_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 }
 
 fn normalize(n: &mut Node) {
+    if kind(n) == "Subscript" {
+        let base_name = match kind(child(n, "value")) {
+            "Name" => s(child(n, "value"), "id"),
+            "Attribute" => s(child(n, "value"), "attr"),
+            _ => "",
+        };
+        if base_name == "Literal" {
+            return;
+        }
+        if base_name == "Annotated" {
+            if let Some(slice) = n.get_mut("slice") {
+                if kind(slice) == "Tuple" {
+                    if let Some(Node::List(elts)) = slice.get_mut("elts")
+                        && let Some(first) = elts.first_mut()
+                    {
+                        normalize(first);
+                    }
+                } else {
+                    normalize(slice);
+                }
+            }
+            return;
+        }
+    }
     if kind(n) == "Constant"
         && let Some(text) = n["value"].as_str()
         && let Some(mut parsed) = ast::parse_expression(text)
@@ -127,11 +151,37 @@ pub(super) fn parsed_all_annotations(
     Some((cloned, resolved))
 }
 
+fn is_type_subscript_base(n: &Node) -> bool {
+    let name = match kind(n) {
+        "Name" => s(n, "id"),
+        "Attribute" => s(n, "attr"),
+        _ => return false,
+    };
+    if name == "Literal" {
+        return false;
+    }
+    matches!(
+        name,
+        "list" | "dict" | "set" | "frozenset" | "tuple" | "type" | "IO"
+    ) || (name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().any(|c| c.is_ascii_lowercase()))
+}
+
 fn is_alias_candidate(stmt: &Node) -> bool {
     match kind(stmt) {
         "TypeAlias" => true,
         "AnnAssign" => annotations::is_alias_annotation(stmt),
-        "Assign" => matches!(kind(child(stmt, "value")), "Subscript" | "BinOp"),
+        "Assign" => {
+            if !items(stmt, "targets").iter().all(|t| kind(t) == "Name") {
+                return false;
+            }
+            let val = child(stmt, "value");
+            match kind(val) {
+                "BinOp" => kind(child(val, "op")) == "BitOr",
+                "Subscript" => is_type_subscript_base(child(val, "value")),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -180,5 +230,39 @@ pub(super) fn check(
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_alias_assigns_do_not_rewrite_string_literals_to_names() {
+        let src = "\
+from typing import Any
+PATH = BASE / 'Any'
+MSG = PREFIX + 'Any'
+VAL = DATA['Any']
+VAL2 = mapping['Any']
+";
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        assert!(parsed_all_annotations(&tree, &nodes, None).is_none());
+
+        // Real forward-ref alias IS still parsed and normalized.
+        let alias_src = "\
+from typing import Any
+Alias = tuple['Any', ...]
+";
+        let tree2 = ast::parse(alias_src).unwrap();
+        let nodes2 = ast::walk(&tree2);
+        let (parsed, syms) = parsed_all_annotations(&tree2, &nodes2, None).unwrap();
+        let walked = ast::walk(&parsed);
+        assert!(
+            walked
+                .iter()
+                .any(|n| kind(n) == "Name" && syms.only(n, "typing.Any"))
+        );
     }
 }

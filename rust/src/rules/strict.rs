@@ -135,7 +135,7 @@ pub(super) fn check(
     let check_broad_except = !file.has_layer(&["boundary", "router", "test", "marker"]);
     let check_duck_typing = file.has_layer(&["core", "shell"]);
     let check_test_sleep = file.has_layer(&["test"]);
-    let check_core_raises = strict_mode && core;
+    let check_core_raises = (strict_mode || policy.extra_rules.contains("LIT405")) && core;
 
     let mut post_init: Option<HashSet<usize>> = None;
 
@@ -159,7 +159,7 @@ pub(super) fn check(
                 );
             }
 
-            if check_broad_except && policy.python_quality && k == "withitem" {
+            if check_broad_except && policy.broad_suppress && k == "withitem" {
                 let call = child(n, "context_expr");
                 if kind(call) == "Call"
                     && file
@@ -244,7 +244,7 @@ pub(super) fn check(
                             s(n, "name")
                         ),
                     );
-                } else if strict_mode
+                } else if (strict_mode || policy.extra_rules.contains("LIT404"))
                     && (is_dataclass(n, file.symbols) || is_named_tuple(n, file.symbols))
                 {
                     for stmt in items(n, "body") {
@@ -290,7 +290,7 @@ pub(super) fn check(
     }
 
     // LIT406: explicit-arguments (opt-in via workspace.strict)
-    if strict_mode && inner {
+    if (strict_mode || policy.extra_rules.contains("LIT406")) && inner {
         visit_explicit(file, file.tree, false, false, out);
     }
 }
@@ -738,9 +738,14 @@ fn visit_explicit(
                         continue;
                     }
                     let ann = child(stmt, "annotation");
-                    if kind(ann) == "Subscript"
-                        && file.symbols.only(child(ann, "value"), "typing.ClassVar")
-                    {
+                    let class_var_target = if kind(ann) == "Subscript" {
+                        child(ann, "value")
+                    } else {
+                        ann
+                    };
+                    if file.symbols.any(class_var_target, |v| {
+                        matches!(v, "typing.ClassVar" | "typing_extensions.ClassVar")
+                    }) {
                         continue;
                     }
                     if field_has_default(child(stmt, "value"), file.symbols) {
@@ -814,5 +819,55 @@ fn visit_explicit(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    #[test]
+    fn lit406_exempts_unsubscripted_classvar() {
+        let src = "\
+from dataclasses import dataclass
+from typing import ClassVar
+
+@dataclass(frozen=True)
+class Rec:
+    TAG: ClassVar = 'v1'
+    COUNT: ClassVar[int] = 1
+    bad: int = 2
+";
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: "core".into(),
+            name: "core".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("core.py"),
+            filename: "core.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let mut out = Vec::new();
+        visit_explicit(&file, &tree, false, false, &mut out);
+        assert_eq!(
+            out.into_iter()
+                .map(|f| (f.code, f.line))
+                .collect::<Vec<_>>(),
+            vec![("LIT406".into(), 8)]
+        );
     }
 }

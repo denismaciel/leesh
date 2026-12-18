@@ -342,6 +342,8 @@ fn load_with(
                 code: "LIT003".into(),
                 message,
                 target: None,
+                test_only: None,
+                reason: None,
             };
             let output = reporting::report(&[p], None, format);
             if format == "text" {

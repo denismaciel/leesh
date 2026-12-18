@@ -317,7 +317,8 @@ pub fn check(source_idx: usize, file: &Source, ws: &Workspace) -> Vec<Finding> {
         && file.package.is_some()
         && !(allowed.is_none() && file.layer() == "test");
     let owner = file.module.as_deref().and_then(domain);
-    let check_unit_test = ws.strict && file.layer_name() == "test";
+    let check_unit_test =
+        (ws.strict || ws.policy.extra_rules.contains("LIT309")) && file.layer_name() == "test";
 
     if check_layer || owner.is_some() || check_unit_test {
         let mut checked_targets: HashSet<usize> = HashSet::new();
@@ -459,10 +460,10 @@ pub fn check(source_idx: usize, file: &Source, ws: &Workspace) -> Vec<Finding> {
     if ws.packages[file.owner].kind == "client" {
         let servers = ws.server_roots();
         for stmt in &file.all_imports {
-            if stmt.is_from
-                && let Some(m) = stmt.raw_module.as_deref()
-            {
-                if servers.contains(m.split('.').next().unwrap_or("")) {
+            if stmt.is_from {
+                if let Some(m) = stmt.resolved_module.as_deref()
+                    && servers.contains(m.split('.').next().unwrap_or(""))
+                {
                     out.push(finding_at(
                         &file.filename,
                         stmt.line as usize,
@@ -524,4 +525,70 @@ pub fn check(source_idx: usize, file: &Source, ws: &Workspace) -> Vec<Finding> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn lit103_uses_resolved_module_for_relative_imports() {
+        let dir = std::env::temp_dir().join(format!(
+            "leesh_dep_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("server/src/backend")).unwrap();
+        fs::create_dir_all(dir.join("client/src/web")).unwrap();
+        fs::write(
+            dir.join("leesh.toml"),
+            "\
+[[packages]]
+path = \"server\"
+kind = \"server\"
+
+[[packages]]
+path = \"client\"
+kind = \"client\"
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("server/pyproject.toml"),
+            "[project]\nname = \"server\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("client/pyproject.toml"),
+            "[project]\nname = \"client\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("server/src/backend/__init__.py"), "").unwrap();
+        fs::write(dir.join("client/src/web/__init__.py"), "").unwrap();
+        fs::write(dir.join("client/src/web/backend.py"), "X = 1\n").unwrap();
+        fs::write(
+            dir.join("client/src/web/app.py"),
+            "from .backend import X\nfrom . import backend\nfrom backend import something\n",
+        )
+        .unwrap();
+        let ws = crate::workspace::load(&dir).unwrap();
+        let (app_idx, app) = ws
+            .sources
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.filename.ends_with("web/app.py"))
+            .unwrap();
+        let findings: Vec<_> = check(app_idx, app, &ws)
+            .into_iter()
+            .filter(|f| f.code == "LIT103")
+            .map(|f| (f.line, f.target))
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(findings, vec![(3, Some("backend".to_owned()))]);
+    }
 }

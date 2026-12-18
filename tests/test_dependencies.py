@@ -112,9 +112,9 @@ def test_lit101_follows_package_initializers(
 def test_lit101_follows_initializer_helpers_through_cycles(project: Project) -> None:
     project.write(
         {
-            API: "",
+            API: "def create_app(): ...\n",
             "src/example/__init__.py": "from example.domains.orders import model\n",
-            MODEL: "import example\nfrom example.app.api import create_app\n",
+            MODEL: "import example\nfrom example.app.api import create_app\nclass Order: ...\n",
             CORE: "from example.domains.orders.model import Order\n",
         }
     )
@@ -126,9 +126,9 @@ def test_lit101_follows_initializer_helpers_through_cycles(project: Project) -> 
 def test_repeated_cyclic_imports_keep_importer_layers_and_locations(project: Project) -> None:
     project.write(
         {
-            API: "",
+            API: "def create_app(): ...\n",
             "src/example/__init__.py": "from example.domains.orders import model\n",
-            MODEL: "import example\nfrom example.app.api import create_app\n",
+            MODEL: "import example\nfrom example.app.api import create_app\nclass Order: ...\n",
             CORE: "from example.domains.orders.model import Order\n" * 2,
             SERVICE: "\nfrom example.domains.orders.model import Order\n",
         }
@@ -143,8 +143,8 @@ def test_repeated_cyclic_imports_keep_importer_layers_and_locations(project: Pro
 def test_lit101_ignores_imports_deferred_in_initializer_functions(project: Project) -> None:
     project.write(
         {
-            API: "",
-            MODEL: "",
+            API: "app = None\n",
+            MODEL: "class Order: ...\n",
             "src/example/__init__.py": "def start():\n    from example.app.api import app\n",
             CORE: "from example.domains.orders.model import Order\n",
         }
@@ -155,7 +155,7 @@ def test_lit101_ignores_imports_deferred_in_initializer_functions(project: Proje
 def test_lit101_reports_each_target_module_once(project: Project) -> None:
     project.write(
         {
-            API: "",
+            API: "a = b = 1\n",
             CORE: "from example.app.api import a\nfrom example.app.api import b\n",
         }
     )
@@ -189,7 +189,7 @@ def test_lit101_honors_dependency_overrides(project: Project) -> None:
         reason = "Move the contract into the domain"
         issue = "EX-1"
         """
-    ).write({API: "", CORE: "from example.app.api import create_app\n"})
+    ).write({API: "def create_app(): ...\n", CORE: "from example.app.api import create_app\n"})
     assert project.findings() == []
 
 
@@ -344,7 +344,7 @@ def _client_workspace(project: Project, statement: str) -> str:
     ).write(
         {
             "src/example/app/config.py": "VALUE = 1\n",
-            "packages/contracts/src/contracts/__init__.py": "",
+            "packages/contracts/src/contracts/__init__.py": "class Order: ...\n",
             "packages/sdk/src/sdk/client.py": statement,
         }
     )

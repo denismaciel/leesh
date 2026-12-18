@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::{
     AttrRead, DeadCodeSummary, DeadDef, DeadDefKind, DeadRef, InitFieldType, ParamTypeEntry,
-    TypeFlow, def_flags,
+    ReflectiveRead, TypeFlow, def_flags,
 };
 
 const OPAQUE_DISPATCH: &[&str] = &[
@@ -99,6 +99,7 @@ const SERIALIZE_FUNCS: &[&str] = &[
     "dataclasses.asdict",
     "dataclasses.astuple",
     "dataclasses.fields",
+    "dataclasses.replace",
     "pydantic.TypeAdapter",
 ];
 
@@ -147,6 +148,28 @@ const WRAPPER_TYPES: &[&str] = &[
     "typing_extensions.Optional",
     "typing_extensions.Required",
     "typing_extensions.Union",
+];
+
+/// Containers whose keys or members are hashed and compared for equality.
+const HASHED_CONTAINERS: &[&str] = &[
+    "builtins.dict",
+    "builtins.frozenset",
+    "builtins.set",
+    "collections.Counter",
+    "collections.OrderedDict",
+    "collections.abc.Mapping",
+    "collections.abc.MutableMapping",
+    "collections.abc.MutableSet",
+    "collections.abc.Set",
+    "collections.defaultdict",
+    "frozendict.frozendict",
+    "typing.AbstractSet",
+    "typing.DefaultDict",
+    "typing.Dict",
+    "typing.FrozenSet",
+    "typing.Mapping",
+    "typing.MutableMapping",
+    "typing.Set",
 ];
 
 fn is_opaque_dispatch(name: &str) -> bool {
@@ -574,24 +597,17 @@ fn loop_has_break(stmts: &[Node]) -> bool {
     for stmt in stmts {
         match kind(stmt) {
             "Break" => return true,
-            "While" | "For" | "AsyncFor" | "FunctionDef" | "AsyncFunctionDef" | "ClassDef" => {}
+            "FunctionDef" | "AsyncFunctionDef" | "ClassDef" => {}
+            "While" | "For" | "AsyncFor" => {
+                if loop_has_break(items(stmt, "orelse")) {
+                    return true;
+                }
+            }
             _ => {
                 let mut found = false;
                 for_each_child(stmt, |c| {
-                    if !found {
-                        if kind(c) == "Break" {
-                            found = true;
-                        } else if !matches!(
-                            kind(c),
-                            "While"
-                                | "For"
-                                | "AsyncFor"
-                                | "FunctionDef"
-                                | "AsyncFunctionDef"
-                                | "ClassDef"
-                        ) {
-                            found = loop_has_break(std::slice::from_ref(c));
-                        }
+                    if !found && loop_has_break(std::slice::from_ref(c)) {
+                        found = true;
                     }
                 });
                 if found {
@@ -683,7 +699,7 @@ fn check_unreachable_stmt(
                 ConstBool::True => {
                     check_unreachable_block(file, body, out);
                     let has_break = loop_has_break(body);
-                    if !orelse.is_empty() && !has_break {
+                    if !orelse.is_empty() {
                         add(
                             out,
                             file,
@@ -691,8 +707,6 @@ fn check_unreachable_stmt(
                             "LIT513",
                             "unreachable 'else' block after infinite 'while' loop",
                         );
-                    } else {
-                        check_unreachable_block(file, orelse, out);
                     }
                     if has_break {
                         FallThrough::Yes
@@ -809,7 +823,7 @@ fn check_unreachable_stmt(
 // Compact DeadCodeSummary extraction (runs while AST & Symbols are in memory)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct LocalTypeInfo {
     /// Direct type(s) of a variable: `mod.Class`, `@LocalClass`, `>mod.func`, `>@local_func`,
     /// or `field:Class.attr` (resolved in Phase 2).
@@ -835,6 +849,16 @@ struct Extractor<'a> {
     module_imports: HashMap<&'a str, Box<str>>,
     /// Class local name -> (field_name -> LocalTypeInfo) for `self.<field>` resolution.
     class_field_types: HashMap<&'a str, HashMap<String, LocalTypeInfo>>,
+    /// Enclosing PEP 695 type parameters (innermost last) and module-level
+    /// `T = TypeVar("T", bound=X)` names, mapped to the bound's types: a value annotated `T`
+    /// is treated as an instance of its bound.
+    type_param_bounds: Vec<HashMap<&'a str, LocalTypeInfo>>,
+    module_typevar_bounds: HashMap<&'a str, LocalTypeInfo>,
+    /// Names a package `__init__.py` imports from other modules (its re-export candidates): a
+    /// use inside the `__init__.py` itself also refers to the import.
+    marker_imports: HashSet<&'a str>,
+    reflective_reads: Vec<ReflectiveRead>,
+    any_casts: BTreeSet<Box<str>>,
 }
 
 impl<'a> Extractor<'a> {
@@ -942,44 +966,56 @@ impl<'a> Extractor<'a> {
                 LocalTypeInfo::default()
             }
             "Await" => self.resolve_expr_types_depth(child(node, "value"), env, depth + 1),
+            // `a if c else b` and `a or b`: the value may come from any branch.
+            "IfExp" | "BoolOp" => {
+                let branches: Vec<&Node> = if kind(node) == "IfExp" {
+                    vec![child(node, "body"), child(node, "orelse")]
+                } else {
+                    items(node, "values").iter().collect()
+                };
+                let mut out = LocalTypeInfo::default();
+                for b in branches {
+                    if kind(b) == "Constant" && matches!(b["value"], Node::Null) {
+                        continue;
+                    }
+                    let t = self.resolve_expr_types_depth(b, env, depth + 1);
+                    if t.direct.is_empty() && t.elem.is_empty() {
+                        // One branch of unknown type makes the whole value unknown, so reads on it
+                        // keep matching members by name instead of only the known branch's class.
+                        return LocalTypeInfo::default();
+                    }
+                    out.direct.extend(t.direct);
+                    out.elem.extend(t.elem);
+                }
+                out
+            }
             "Call" => {
                 let func = child(node, "func");
                 // Mapping/container lookup helpers: `d.get(k)`, `d.pop(k)`, `d.setdefault(k, v)`, `d.values()`.
                 if kind(func) == "Attribute"
                     && matches!(s(func, "attr"), "get" | "pop" | "setdefault" | "values")
                 {
+                    let attr = s(func, "attr");
                     let container =
                         self.resolve_expr_types_depth(child(func, "value"), env, depth + 1);
-                    if !container.elem.is_empty() {
-                        return if s(func, "attr") == "values" {
-                            LocalTypeInfo {
-                                direct: vec![],
-                                elem: container.elem,
+                    if !container.elem.is_empty() || !container.direct.is_empty() {
+                        let mut direct = Vec::new();
+                        let mut elem = Vec::new();
+                        if attr == "values" {
+                            elem.extend(container.elem);
+                            for t in container.direct {
+                                elem.push(format!("[{t}]").into());
+                                elem.push(format!("[>.{t}.{attr}]").into());
+                                direct.push(format!(">.{t}.{attr}").into());
                             }
                         } else {
-                            LocalTypeInfo {
-                                direct: container.elem,
-                                elem: vec![],
+                            direct.extend(container.elem);
+                            for t in container.direct {
+                                direct.push(format!("[{t}]").into());
+                                direct.push(format!(">.{t}.{attr}").into());
                             }
-                        };
-                    }
-                    if !container.direct.is_empty() {
-                        let mapped: Vec<Box<str>> = container
-                            .direct
-                            .into_iter()
-                            .map(|t| format!("[{t}]").into())
-                            .collect();
-                        return if s(func, "attr") == "values" {
-                            LocalTypeInfo {
-                                direct: vec![],
-                                elem: mapped,
-                            }
-                        } else {
-                            LocalTypeInfo {
-                                direct: mapped,
-                                elem: vec![],
-                            }
-                        };
+                        }
+                        return LocalTypeInfo { direct, elem };
                     }
                 }
                 // Direct constructor or function/method call: mark as `><callee>` so Phase 2 resolves
@@ -987,6 +1023,18 @@ impl<'a> Extractor<'a> {
                 let callee = self.resolve_expr_types_depth(func, env, depth + 1);
                 if !callee.direct.is_empty() {
                     let mut out = Vec::with_capacity(callee.direct.len());
+                    // `>callee$i=T`: the call's result when the callee returns its `i`-th
+                    // argument's type (`def require[T](x: T | None) -> T`).
+                    if let [c] = callee.direct.as_slice() {
+                        for (i, arg) in items(node, "args").iter().take(4).enumerate() {
+                            let at = self.resolve_expr_types_depth(arg, env, depth + 1).direct;
+                            if at.len() <= 4 {
+                                for t in at {
+                                    out.push(format!(">{c}${i}={t}").into());
+                                }
+                            }
+                        }
+                    }
                     for c in callee.direct {
                         out.push(format!(">{c}").into());
                     }
@@ -1117,15 +1165,24 @@ impl<'a> Extractor<'a> {
                     )
                 });
                 if is_sequence {
-                    let elem_node = if kind(sl) == "Tuple" {
-                        items(sl, "elts").first().unwrap_or(sl)
+                    // `tuple[A, B]` may yield any of its element types (unpacking, indexing).
+                    let is_tuple = self
+                        .syms
+                        .any(val, |v| v == "builtins.tuple" || v == "typing.Tuple");
+                    let elem_nodes: Vec<&Node> = if kind(sl) != "Tuple" {
+                        vec![sl]
+                    } else if is_tuple {
+                        items(sl, "elts").iter().collect()
                     } else {
-                        sl
+                        items(sl, "elts").first().into_iter().collect()
                     };
-                    let elem = self.resolve_annotation_types(elem_node, owning_class);
+                    let mut elem = Vec::new();
+                    for n in elem_nodes {
+                        elem.extend(self.resolve_annotation_types(n, owning_class).direct);
+                    }
                     return LocalTypeInfo {
                         direct: vec![],
-                        elem: elem.direct,
+                        elem,
                     };
                 }
                 let is_mapping = self.syms.any(val, |v| {
@@ -1167,8 +1224,23 @@ impl<'a> Extractor<'a> {
                     }
                     return LocalTypeInfo::default();
                 }
-                // Generic workspace class `MyGeneric[T]` -> resolves to `MyGeneric`!
-                self.resolve_annotation_types(val, owning_class)
+                // Generic workspace class `MyGeneric[T]` -> resolves to `MyGeneric`; a generic
+                // alias such as `FieldUpdate[T] = T | _Unset` may also hold its arguments, so
+                // they are added as possible types too.
+                let mut out = self.resolve_annotation_types(val, owning_class);
+                let args: Vec<&Node> = if kind(sl) == "Tuple" {
+                    items(sl, "elts").iter().collect()
+                } else {
+                    vec![sl]
+                };
+                for a in args {
+                    for t in self.resolve_annotation_types(a, owning_class).direct {
+                        if !out.direct.contains(&t) {
+                            out.direct.push(t);
+                        }
+                    }
+                }
+                out
             }
             "Name" => {
                 let id = s(ann, "id");
@@ -1185,6 +1257,9 @@ impl<'a> Extractor<'a> {
                         direct: vec![format!("@{cls}").into()],
                         elem: vec![],
                     };
+                }
+                if let Some(bound) = self.type_param_bound(id) {
+                    return bound.clone();
                 }
                 if self.top_level_names.contains(id) {
                     return LocalTypeInfo {
@@ -1228,6 +1303,71 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    fn type_param_scope(
+        &self,
+        node: &'a Node,
+        owning_class: Option<&str>,
+    ) -> HashMap<&'a str, LocalTypeInfo> {
+        let mut scope = HashMap::new();
+        for tp in items(node, "type_params") {
+            let bound = child(tp, "bound");
+            let ty = self.resolve_annotation_types(bound, owning_class);
+            scope.insert(s(tp, "name"), ty);
+        }
+        scope
+    }
+
+    fn type_param_bound(&self, id: &str) -> Option<&LocalTypeInfo> {
+        self.type_param_bounds
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(id))
+            .or_else(|| self.module_typevar_bounds.get(id))
+    }
+
+    /// `isinstance(name, C)` / `isinstance(name, (C, D))` tests anywhere in `test` (through
+    /// `and`/`or`/`not`): the name may hold an instance of those classes. Narrowing is applied
+    /// flow-insensitively (types are added, never removed), so it only over-approximates.
+    fn isinstance_narrowing<'n>(&self, test: &'n Node) -> Vec<(&'n str, LocalTypeInfo)> {
+        let mut out = Vec::new();
+        self.collect_isinstance(test, &mut out);
+        out
+    }
+
+    fn collect_isinstance<'n>(&self, test: &'n Node, out: &mut Vec<(&'n str, LocalTypeInfo)>) {
+        if test.is_null() {
+            return;
+        }
+        match kind(test) {
+            "BoolOp" => {
+                for v in items(test, "values") {
+                    self.collect_isinstance(v, out);
+                }
+            }
+            "UnaryOp" => self.collect_isinstance(child(test, "operand"), out),
+            "Call" if self.syms.only(child(test, "func"), "builtins.isinstance") => {
+                if let [subject, cls, ..] = items(test, "args")
+                    && kind(subject) == "Name"
+                {
+                    let mut ty = LocalTypeInfo::default();
+                    let classes: Vec<&Node> = if kind(cls) == "Tuple" {
+                        items(cls, "elts").iter().collect()
+                    } else {
+                        vec![cls]
+                    };
+                    for c in classes {
+                        ty.direct
+                            .extend(self.resolve_annotation_types(c, None).direct);
+                    }
+                    if !ty.direct.is_empty() {
+                        out.push((s(subject, "id"), ty));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn record_type_param_refs(&mut self, owner_id: u32, node: &Node) {
         for tp in items(node, "type_params") {
             self.record_annotation_refs(owner_id, child(tp, "bound"));
@@ -1261,11 +1401,30 @@ impl<'a> Extractor<'a> {
                     self.record_literal_refs(owner_id, child(ann, "slice"));
                     return;
                 }
+                // `dict[K, V]`, `set[K]`, `frozenset[K]`: `K` instances are hashed and compared.
+                if self.syms.any(val, |v| HASHED_CONTAINERS.contains(&v)) {
+                    let sl = child(ann, "slice");
+                    let key = if kind(sl) == "Tuple" {
+                        items(sl, "elts").first().unwrap_or(sl)
+                    } else {
+                        sl
+                    };
+                    for t in self.resolve_annotation_types(key, None).direct {
+                        self.escaped_types.insert(t);
+                    }
+                }
                 self.record_annotation_refs(owner_id, child(ann, "slice"));
                 return;
             }
             "Name" => {
                 let id = s(ann, "id");
+                if self.marker_imports.contains(id) {
+                    self.refs.push(DeadRef {
+                        owner_id,
+                        target: format!("@{id}").into(),
+                        as_value: false,
+                    });
+                }
                 if self.top_level_names.contains(id) {
                     self.refs.push(DeadRef {
                         owner_id,
@@ -1352,8 +1511,11 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn classify_class_flags(&self, cls: &Node) -> (u16, Box<[Box<str>]>) {
-        let mut flags = 0u16;
+    fn classify_class_flags(&self, cls: &Node) -> (u32, Box<[Box<str>]>) {
+        let mut flags = 0u32;
+        if items(cls, "body").iter().any(is_from_attributes_config) {
+            flags |= def_flags::FROM_ATTRIBUTES;
+        }
         for dec in items(cls, "decorator_list") {
             let target = decorator_target(dec);
             if self.syms.only(target, "dataclasses.dataclass")
@@ -1437,6 +1599,13 @@ impl<'a> Extractor<'a> {
                         self.read_params.insert(pid);
                     }
                     let shadowed = local_scopes.iter().any(|sc| sc.contains(id));
+                    if !shadowed && self.marker_imports.contains(id) {
+                        self.refs.push(DeadRef {
+                            owner_id,
+                            target: format!("@{id}").into(),
+                            as_value: !in_call_func,
+                        });
+                    }
                     if !shadowed {
                         if self.top_level_names.contains(id) {
                             self.refs.push(DeadRef {
@@ -1483,6 +1652,11 @@ impl<'a> Extractor<'a> {
                                 });
                             }
                         });
+                    }
+                    if attr == "__dict__" {
+                        for t in self.resolve_expr_types(val, env).direct {
+                            self.escaped_types.insert(t);
+                        }
                     }
                     // Check for `super().method`
                     let is_super =
@@ -1549,7 +1723,51 @@ impl<'a> Extractor<'a> {
                     && let Some(first_arg) = items(node, "args").first()
                 {
                     let ty = self.resolve_expr_types(first_arg, env);
-                    for t in ty.direct {
+                    let source_types: Box<[Box<str>]> = ty.direct.into_boxed_slice();
+                    let explicit = s(func, "attr") == "from_orm"
+                        || items(node, "keywords").iter().any(|kw| {
+                            s(kw, "arg") == "from_attributes"
+                                && child(kw, "value")["value"].as_bool() == Some(true)
+                        });
+                    let model_types = self.resolve_expr_types(child(func, "value"), env).direct;
+                    if model_types.is_empty() {
+                        // Unknown model: every field of the source may be read.
+                        self.escaped_types.extend(source_types.iter().cloned());
+                    } else {
+                        self.reflective_reads.push(ReflectiveRead {
+                            owner_id,
+                            model_types: model_types.into_boxed_slice(),
+                            source_types,
+                            explicit,
+                        });
+                    }
+                }
+                // `d.get(key)`, `s.add(member)`, ...: the key is hashed and compared.
+                if kind(func) == "Attribute"
+                    && matches!(s(func, "attr"), "get" | "add" | "discard" | "setdefault")
+                    && let Some(first_arg) = items(node, "args").first()
+                {
+                    for t in self.resolve_expr_types(first_arg, env).direct {
+                        self.escaped_types.insert(t);
+                    }
+                }
+                // `cast(Any, fake)` hands the value to code that is not type-checked against it
+                // (duck-typed test fakes): any of its members may be called.
+                if self.syms.any(func, |v| {
+                    v == "typing.cast" || v == "typing_extensions.cast"
+                }) && let [target, value, ..] = items(node, "args")
+                    && (target["value"].as_str() == Some("Any")
+                        || self.syms.any(target, |v| v == "typing.Any"))
+                {
+                    for t in self.resolve_expr_types(value, env).direct {
+                        self.any_casts.insert(t);
+                    }
+                }
+                // `vars(obj)` reads every field of `obj`.
+                if self.syms.only(func, "builtins.vars")
+                    && let [arg] = items(node, "args")
+                {
+                    for t in self.resolve_expr_types(arg, env).direct {
                         self.escaped_types.insert(t);
                     }
                 }
@@ -1602,6 +1820,41 @@ impl<'a> Extractor<'a> {
                 }
                 return;
             }
+            "IfExp" => {
+                let test = child(node, "test");
+                self.visit_expr(owner_id, test, env, local_scopes, param_map, false);
+                let narrowed = self.isinstance_narrowing(test);
+                if narrowed.is_empty() {
+                    self.visit_expr(
+                        owner_id,
+                        child(node, "body"),
+                        env,
+                        local_scopes,
+                        param_map,
+                        false,
+                    );
+                } else {
+                    let mut body_env = env.clone();
+                    narrow_env(&mut body_env, narrowed);
+                    self.visit_expr(
+                        owner_id,
+                        child(node, "body"),
+                        &body_env,
+                        local_scopes,
+                        param_map,
+                        false,
+                    );
+                }
+                self.visit_expr(
+                    owner_id,
+                    child(node, "orelse"),
+                    env,
+                    local_scopes,
+                    param_map,
+                    false,
+                );
+                return;
+            }
             "Lambda" => {
                 let mut inner_scopes = local_scopes.to_vec();
                 let mut lambda_locals = HashSet::new();
@@ -1643,14 +1896,9 @@ impl<'a> Extractor<'a> {
                     let iter_ty = self.resolve_expr_types(iter_node, &inner_env);
                     let target = child(generator, "target");
                     collect_pattern_names(target, &mut comp_locals);
-                    if kind(target) == "Name" && !iter_ty.elem.is_empty() {
-                        inner_env.insert(
-                            s(target, "id"),
-                            LocalTypeInfo {
-                                direct: iter_ty.elem,
-                                elem: vec![],
-                            },
-                        );
+                    let elem_ty = element_types(&iter_ty);
+                    if kind(target) == "Name" && !elem_ty.direct.is_empty() {
+                        inner_env.insert(s(target, "id"), elem_ty);
                     }
                     inner_scopes.push(comp_locals.clone());
                     for cond in items(generator, "ifs") {
@@ -1691,13 +1939,47 @@ impl<'a> Extractor<'a> {
                         false,
                     );
                 }
+                self.record_hashed_uses(node, &inner_env);
                 return;
             }
             _ => {}
         }
+        self.record_hashed_uses(node, env);
         for_each_child(node, |c| {
             self.visit_expr(owner_id, c, env, local_scopes, param_map, false)
         });
+    }
+
+    /// Values tested with `in`, used as subscript or mapping keys, or put in set and dict literals:
+    /// their dataclass fields take part in `__eq__`/`__hash__`, so all count as read.
+    fn record_hashed_uses(&mut self, node: &Node, env: &HashMap<&str, LocalTypeInfo>) {
+        let mut operands: Vec<&Node> = Vec::new();
+        match kind(node) {
+            "Compare" => {
+                if items(node, "ops")
+                    .iter()
+                    .any(|op| matches!(kind(op), "In" | "NotIn"))
+                {
+                    operands.push(child(node, "left"));
+                    operands.extend(items(node, "comparators"));
+                }
+            }
+            "Subscript" => operands.push(child(node, "slice")),
+            "Dict" => operands.extend(items(node, "keys")),
+            "Set" => operands.extend(items(node, "elts")),
+            "SetComp" => operands.push(child(node, "elt")),
+            "DictComp" => operands.push(child(node, "key")),
+            _ => {}
+        }
+        for op in operands {
+            if op.is_null() {
+                continue;
+            }
+            let ty = self.resolve_expr_types(op, env);
+            for t in ty.direct {
+                self.escaped_types.insert(t);
+            }
+        }
     }
 
     fn visit_stmts(
@@ -1724,6 +2006,20 @@ impl<'a> Extractor<'a> {
                             }
                             if !val_ty.direct.is_empty() || !val_ty.elem.is_empty() {
                                 env.insert(name, val_ty.clone());
+                            }
+                        } else if matches!(kind(target), "Tuple" | "List") {
+                            // `a, b = f()`: each name may hold any element type of the value.
+                            let elem_ty = element_types(&val_ty);
+                            for elt in items(target, "elts") {
+                                if kind(elt) == "Name" {
+                                    let name = s(elt, "id");
+                                    if let Some(top) = local_scopes.last_mut() {
+                                        top.insert(name);
+                                    }
+                                    if !elem_ty.direct.is_empty() {
+                                        env.insert(name, elem_ty.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1785,14 +2081,9 @@ impl<'a> Extractor<'a> {
                     if let Some(top) = local_scopes.last_mut() {
                         collect_pattern_names(target, top);
                     }
-                    if kind(target) == "Name" && !iter_ty.elem.is_empty() {
-                        env.insert(
-                            s(target, "id"),
-                            LocalTypeInfo {
-                                direct: iter_ty.elem,
-                                elem: vec![],
-                            },
-                        );
+                    let elem_ty = element_types(&iter_ty);
+                    if kind(target) == "Name" && !elem_ty.direct.is_empty() {
+                        env.insert(s(target, "id"), elem_ty);
                     }
                     self.visit_stmts(
                         owner_id,
@@ -1855,22 +2146,70 @@ impl<'a> Extractor<'a> {
                         param_map,
                         false,
                     );
+                    let narrowed = self.isinstance_narrowing(child(stmt, "test"));
+                    let mut body_env = env.clone();
+                    let previous: Vec<(&'a str, Option<LocalTypeInfo>)> = narrowed
+                        .iter()
+                        .map(|(n, _)| (*n, body_env.get(n).cloned()))
+                        .collect();
+                    narrow_env(&mut body_env, narrowed);
+                    let narrowed_after: Vec<(&'a str, Option<LocalTypeInfo>)> = previous
+                        .iter()
+                        .map(|(n, _)| (*n, body_env.get(n).cloned()))
+                        .collect();
                     self.visit_stmts(
                         owner_id,
                         items(stmt, "body"),
-                        env,
+                        &mut body_env,
                         local_scopes,
                         param_map,
                         in_boundary_return,
                     );
+                    // Restore narrowing that was not reassigned in the body.
+                    for ((n, old), (_, narrow_val)) in previous.into_iter().zip(narrowed_after) {
+                        if body_env.get(n) == narrow_val.as_ref() {
+                            match old {
+                                Some(t) => {
+                                    body_env.insert(n, t);
+                                }
+                                None => {
+                                    body_env.remove(n);
+                                }
+                            }
+                        }
+                    }
+                    let mut else_env = env.clone();
                     self.visit_stmts(
                         owner_id,
                         items(stmt, "orelse"),
-                        env,
+                        &mut else_env,
                         local_scopes,
                         param_map,
                         in_boundary_return,
                     );
+                    env.clear();
+                    for (k, v) in body_env {
+                        env.insert(k, v);
+                    }
+                    for (k, v) in else_env {
+                        match env.get_mut(k) {
+                            Some(cur) => {
+                                for d in v.direct {
+                                    if !cur.direct.contains(&d) {
+                                        cur.direct.push(d);
+                                    }
+                                }
+                                for e in v.elem {
+                                    if !cur.elem.contains(&e) {
+                                        cur.elem.push(e);
+                                    }
+                                }
+                            }
+                            None => {
+                                env.insert(k, v);
+                            }
+                        }
+                    }
                 }
                 "While" => {
                     self.visit_expr(
@@ -1976,6 +2315,19 @@ impl<'a> Extractor<'a> {
                         );
                     }
                 }
+                "Assert" => {
+                    let test = child(stmt, "test");
+                    self.visit_expr(owner_id, test, env, local_scopes, param_map, false);
+                    self.visit_expr(
+                        owner_id,
+                        child(stmt, "msg"),
+                        env,
+                        local_scopes,
+                        param_map,
+                        false,
+                    );
+                    narrow_env(env, self.isinstance_narrowing(test));
+                }
                 "FunctionDef" | "AsyncFunctionDef" => {
                     // Nested helper function: attribute all its references to the enclosing owner_id!
                     let name = s(stmt, "name");
@@ -2040,24 +2392,40 @@ impl<'a> Extractor<'a> {
                 "Import" | "ImportFrom" => {
                     // Local import inside a function (e.g., boundary/test): add to local scope so
                     // it doesn't accidentally shadow or miss refs, and record the module/symbol ref.
-                    if kind(stmt) == "ImportFrom"
-                        && let Some(module) = symbols::absolute_module(stmt, self.file.package)
-                    {
+                    if kind(stmt) == "ImportFrom" {
+                        let module = symbols::absolute_module(stmt, self.file.package);
                         for a in items(stmt, "names") {
                             let orig = s(a, "name");
                             if orig != "*" {
-                                self.refs.push(DeadRef {
-                                    owner_id,
-                                    target: format!("{module}.{orig}").into(),
-                                    as_value: false,
-                                });
+                                let asname = s(a, "asname");
+                                let bound = if asname.is_empty() { orig } else { asname };
+                                if let Some(top) = local_scopes.last_mut() {
+                                    top.insert(bound);
+                                }
+                                if let Some(module) = module.as_deref() {
+                                    self.refs.push(DeadRef {
+                                        owner_id,
+                                        target: format!("{module}.{orig}").into(),
+                                        as_value: false,
+                                    });
+                                }
                             }
                         }
-                    } else if kind(stmt) == "Import" {
+                    } else {
                         for a in items(stmt, "names") {
+                            let orig = s(a, "name");
+                            let asname = s(a, "asname");
+                            let bound = if asname.is_empty() {
+                                orig.split('.').next().unwrap_or(orig)
+                            } else {
+                                asname
+                            };
+                            if let Some(top) = local_scopes.last_mut() {
+                                top.insert(bound);
+                            }
                             self.refs.push(DeadRef {
                                 owner_id,
-                                target: s(a, "name").into(),
+                                target: orig.into(),
                                 as_value: false,
                             });
                         }
@@ -2149,8 +2517,10 @@ impl<'a> Extractor<'a> {
     ) {
         let name = s(node, "name");
         let (line, col) = node.position().unwrap_or((1, 0));
-        let mut flags = 0u16;
+        let mut flags = 0u32;
         let mut is_property = false;
+        let scope = self.type_param_scope(node, owning_class);
+        self.type_param_bounds.push(scope);
 
         for dec in items(node, "decorator_list") {
             let target = decorator_target(dec);
@@ -2310,7 +2680,22 @@ impl<'a> Extractor<'a> {
         self.record_type_param_refs(def_id, node);
         let ret = child(node, "returns");
         self.record_annotation_refs(def_id, ret);
-        let ret_ty = self.resolve_annotation_types(ret, owning_class);
+        let mut ret_ty = self.resolve_annotation_types(ret, owning_class);
+        // `def f[T](x: T | None) -> T`: the result has the type of the argument bound to `T`.
+        if kind(ret) == "Name" {
+            let id = s(ret, "id");
+            let unbound = items(node, "type_params")
+                .iter()
+                .any(|tp| s(tp, "name") == id && child(tp, "bound").is_null());
+            if unbound
+                && let Some(idx) = parameters(node)
+                    .iter()
+                    .filter(|p| !matches!(s(p, "arg"), "self" | "cls"))
+                    .position(|p| mentions_name(child(p, "annotation"), id))
+            {
+                ret_ty.direct.push(format!("$arg{idx}").into());
+            }
+        }
         let in_boundary_return = self.file.has_layer(&["boundary", "router"]);
         if in_boundary_return {
             for t in ret_ty.direct.iter().chain(&ret_ty.elem) {
@@ -2343,6 +2728,7 @@ impl<'a> Extractor<'a> {
             &param_map,
             in_boundary_return,
         );
+        self.type_param_bounds.pop();
     }
 
     fn process_class(&mut self, node: &'a Node) {
@@ -2350,6 +2736,8 @@ impl<'a> Extractor<'a> {
         let (line, col) = node.position().unwrap_or((1, 0));
         let (flags, bases) = self.classify_class_flags(node);
         let cls_id = self.alloc_id();
+        let scope = self.type_param_scope(node, Some(name));
+        self.type_param_bounds.push(scope);
 
         // Pre-scan class body & `__init__` for `self.<field>` types so methods can resolve `self._repo.save()`.
         let mut field_map: HashMap<String, LocalTypeInfo> = HashMap::new();
@@ -2474,7 +2862,16 @@ impl<'a> Extractor<'a> {
                         let fname = s(target, "id");
                         let is_classvar = kind(ann) == "Subscript"
                             && self.syms.only(child(ann, "value"), "typing.ClassVar");
-                        if !is_classvar {
+                        // `InitVar[...]` is an `__init__`/`__post_init__` parameter, not a field.
+                        let ann_head = if kind(ann) == "Subscript" {
+                            child(ann, "value")
+                        } else {
+                            ann
+                        };
+                        let is_initvar = self.syms.only(ann_head, "dataclasses.InitVar")
+                            || (kind(ann_head) == "Name" && s(ann_head, "id") == "InitVar")
+                            || (kind(ann_head) == "Attribute" && s(ann_head, "attr") == "InitVar");
+                        if !is_classvar && !is_initvar {
                             let (fline, fcol) = stmt.position().unwrap_or((line, col));
                             let fty = self.resolve_annotation_types(ann, Some(name));
                             let fid = self.alloc_id();
@@ -2535,6 +2932,77 @@ impl<'a> Extractor<'a> {
                 }
             }
         }
+        self.type_param_bounds.pop();
+    }
+}
+
+fn narrow_env<'n>(
+    env: &mut HashMap<&'n str, LocalTypeInfo>,
+    narrowed: Vec<(&'n str, LocalTypeInfo)>,
+) {
+    for (name, ty) in narrowed {
+        let entry = env.entry(name).or_default();
+        for t in ty.direct {
+            if !entry.direct.contains(&t) {
+                entry.direct.push(t);
+            }
+        }
+    }
+}
+
+/// `model_config = ConfigDict(from_attributes=True)` (or a dict literal with that key).
+fn is_from_attributes_config(stmt: &Node) -> bool {
+    let (target, value) = match kind(stmt) {
+        "Assign" => match items(stmt, "targets") {
+            [t] => (t, child(stmt, "value")),
+            _ => return false,
+        },
+        "AnnAssign" => (child(stmt, "target"), child(stmt, "value")),
+        _ => return false,
+    };
+    if kind(target) != "Name" || s(target, "id") != "model_config" {
+        return false;
+    }
+    let is_true = |v: &Node| kind(v) == "Constant" && v["value"].as_bool() == Some(true);
+    match kind(value) {
+        "Call" => items(value, "keywords")
+            .iter()
+            .any(|kw| s(kw, "arg") == "from_attributes" && is_true(child(kw, "value"))),
+        "Dict" => items(value, "keys")
+            .iter()
+            .zip(items(value, "values"))
+            .any(|(k, v)| k["value"].as_str() == Some("from_attributes") && is_true(v)),
+        _ => false,
+    }
+}
+
+fn mentions_name(node: &Node, id: &str) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    if kind(node) == "Name" && s(node, "id") == id {
+        return true;
+    }
+    let mut found = false;
+    for_each_child(node, |c| found = found || mentions_name(c, id));
+    found
+}
+
+/// Types of one element of a value: its known element types, or `[t]` (resolved later to the
+/// element types of whatever `t` names, such as a call's `list[T]` return).
+fn element_types(value: &LocalTypeInfo) -> LocalTypeInfo {
+    let direct = if value.elem.is_empty() {
+        value
+            .direct
+            .iter()
+            .map(|t| format!("[{t}]").into())
+            .collect()
+    } else {
+        value.elem.clone()
+    };
+    LocalTypeInfo {
+        direct,
+        elem: vec![],
     }
 }
 
@@ -2689,7 +3157,48 @@ fn extract_summary(
         top_level_names,
         module_imports,
         class_field_types: HashMap::new(),
+        type_param_bounds: Vec::new(),
+        module_typevar_bounds: HashMap::new(),
+        marker_imports: HashSet::new(),
+        reflective_reads: Vec::new(),
+        any_casts: BTreeSet::new(),
     };
+    if file.path.file_name().is_some_and(|n| n == "__init__.py") {
+        for stmt in body {
+            if kind(stmt) == "ImportFrom" {
+                for alias in items(stmt, "names") {
+                    let asname = s(alias, "asname");
+                    let local = if asname.is_empty() {
+                        s(alias, "name")
+                    } else {
+                        asname
+                    };
+                    if local != "*" {
+                        ex.marker_imports.insert(local);
+                    }
+                }
+            }
+        }
+    }
+    for stmt in body {
+        if kind(stmt) != "Assign" {
+            continue;
+        }
+        let value = child(stmt, "value");
+        if let [target] = items(stmt, "targets")
+            && kind(target) == "Name"
+            && kind(value) == "Call"
+            && syms.any(child(value, "func"), |v| {
+                v == "typing.TypeVar" || v == "typing_extensions.TypeVar"
+            })
+            && let Some(bound) = items(value, "keywords")
+                .iter()
+                .find(|kw| s(kw, "arg") == "bound")
+        {
+            let ty = ex.resolve_annotation_types(child(bound, "value"), None);
+            ex.module_typevar_bounds.insert(s(target, "id"), ty);
+        }
+    }
 
     let is_marker = file.path.file_name().is_some_and(|n| n == "__init__.py");
     let mut has_main_guard = false;
@@ -2762,7 +3271,11 @@ fn extract_summary(
                         kind: DeadDefKind::Variable,
                         line: line as u32,
                         column: col as u32,
-                        flags: 0,
+                        flags: if registers_in_metadata(val) {
+                            def_flags::IN_ORM_METADATA
+                        } else {
+                            0
+                        },
                         reexport_target: None,
                         return_types: Box::new([]),
                         value_types: direct.clone().into_boxed_slice(),
@@ -2776,6 +3289,9 @@ fn extract_summary(
                     }
                 } else {
                     ex.visit_expr(0, val, &module_env, &[], &empty_params, false);
+                    for target in targets {
+                        ex.visit_expr(0, target, &module_env, &[], &empty_params, false);
+                    }
                 }
             }
             "AnnAssign" => {
@@ -2830,6 +3346,12 @@ fn extract_summary(
                     }
                     if !direct.is_empty() || !elem.is_empty() {
                         module_env.insert(vname, LocalTypeInfo { direct, elem });
+                    }
+                } else {
+                    ex.record_annotation_refs(0, ann);
+                    ex.visit_expr(0, target, &module_env, &[], &empty_params, false);
+                    if !val.is_null() {
+                        ex.visit_expr(0, val, &module_env, &[], &empty_params, false);
                     }
                 }
             }
@@ -2890,6 +3412,12 @@ fn extract_summary(
     }
 
     let is_conftest = file.path.file_name().is_some_and(|n| n == "conftest.py");
+    let reads_module_namespace = file.nodes.iter().any(|&n| {
+        kind(n) == "Call"
+            && (file.symbols.only(child(n, "func"), "builtins.globals")
+                || (file.symbols.only(child(n, "func"), "builtins.vars")
+                    && items(n, "args").is_empty()))
+    });
 
     DeadCodeSummary {
         defs: ex.defs.into_boxed_slice(),
@@ -2903,5 +3431,182 @@ fn extract_summary(
         pytest_plugins: pytest_plugins.into_boxed_slice(),
         has_main_guard,
         is_conftest,
+        is_generated: false,
+        reads_module_namespace,
+        verified_defs: Box::new([]),
+        reflective_reads: ex.reflective_reads.into_boxed_slice(),
+        any_casts: ex.any_casts.into_iter().collect(),
+    }
+}
+
+/// Lines from each `# @ verify` (or `#@ verify`) marker through the `def` it annotates.
+fn verify_contract_lines(source: &str) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let mut start: Option<u32> = None;
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = idx as u32 + 1;
+        let line = raw.trim_start();
+        if let Some(rest) = line.strip_prefix('#') {
+            let directive = rest.trim_start().strip_prefix('@').map(str::trim_start);
+            if directive.is_some_and(|d| d == "verify" || d.starts_with("verify ")) {
+                start = Some(line_no);
+            }
+            continue;
+        }
+        let Some(first) = start else {
+            continue;
+        };
+        if line.starts_with('@') {
+            continue;
+        }
+        if line.starts_with("def ") || line.starts_with("async def ") {
+            out.extend(first..=line_no);
+        }
+        start = None;
+    }
+    out
+}
+
+/// Marks definitions with a `# @ verify` contract, or named as a whole word in the
+/// `sidecar` (`.verify.dfy`) text, as verified.
+pub fn mark_verified_defs(summary: &mut DeadCodeSummary, source: &str, sidecar: Option<&str>) {
+    let lines = verify_contract_lines(source);
+    let words: HashSet<&str> = sidecar
+        .map(|text| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.is_empty() && words.is_empty() {
+        return;
+    }
+    summary.verified_defs = summary
+        .defs
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.kind,
+                DeadDefKind::Function | DeadDefKind::Method | DeadDefKind::Property
+            ) && (lines.contains(&d.line) || words.contains(&*d.name))
+        })
+        .map(|d| d.local_id)
+        .collect();
+}
+
+/// `Table(name, Base.metadata, ...)` / `Sequence(name, metadata=Base.metadata)`: a call that
+/// registers its result in SQLAlchemy metadata (for schema creation and migrations).
+fn registers_in_metadata(value: &Node) -> bool {
+    kind(value) == "Call"
+        && (items(value, "args")
+            .iter()
+            .any(|a| kind(a) == "Attribute" && s(a, "attr") == "metadata")
+            || items(value, "keywords")
+                .iter()
+                .any(|kw| s(kw, "arg") == "metadata"))
+}
+
+/// True if the leading comment block or module docstring of `source` marks it as generated
+/// (`@generated`, `do not edit`, `auto-generated`, or a line starting `Generated by`).
+pub fn has_generated_marker(source: &str) -> bool {
+    let mut in_docstring: Option<&str> = None;
+    for raw in source.lines().take(40) {
+        let line = raw.trim();
+        let text = if let Some(quote) = in_docstring {
+            if line.contains(quote) {
+                in_docstring = None;
+            }
+            line.trim_end_matches(quote)
+        } else if line.is_empty() || line.starts_with("#!") {
+            continue;
+        } else if let Some(rest) = line.strip_prefix('#') {
+            rest
+        } else if let Some(quote) = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|q| line.trim_start_matches(['r', 'R', 'u', 'U']).starts_with(q))
+        {
+            let rest = &line.trim_start_matches(['r', 'R', 'u', 'U'])[3..];
+            if !rest.contains(quote) {
+                in_docstring = Some(quote);
+            }
+            rest.trim_end_matches(quote)
+        } else {
+            break;
+        };
+        let lower = text.trim().to_ascii_lowercase();
+        if lower.starts_with("generated by")
+            || [
+                "@generated",
+                "do not edit",
+                "auto-generated",
+                "autogenerated",
+            ]
+            .iter()
+            .any(|m| lower.contains(m))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    fn lit513_lines(src: &str) -> Vec<usize> {
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("app.mod"));
+        let cls = Classification {
+            package: 0,
+            layer: "shell".into(),
+            name: "shell".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("mod.py"),
+            filename: "mod.py",
+            owner: 0,
+            module: Some("app.mod"),
+            package: Some("app"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let mut out = Vec::new();
+        check_unreachable_block(&file, items(&tree, "body"), &mut out);
+        out.into_iter()
+            .filter(|f| f.code == "LIT513")
+            .map(|f| f.line)
+            .collect()
+    }
+
+    #[test]
+    fn while_true_else_unreachable_and_inner_loop_orelse_break_breaks_outer() {
+        let src = "\
+def f(xs):
+    while True:
+        for x in xs:
+            pass
+        else:
+            break
+    return 1
+
+def g(flag):
+    while True:
+        if flag:
+            break
+    else:
+        return 0
+    return 1
+";
+        // Line 7 (`return 1`) IS reachable because inner `for ... else: break` breaks `while True:`.
+        // Line 14 (`return 0`) IS unreachable because `while True:` never exits via falsy condition.
+        assert_eq!(lit513_lines(src), vec![14]);
     }
 }

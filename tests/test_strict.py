@@ -31,8 +31,8 @@ def test_lit101_forbids_core_importing_port_by_default(project: Project) -> None
 def test_lit105_detects_module_import_cycles(project: Project) -> None:
     project.write(
         {
-            CORE: "from example.domains.orders.model import Order\n",
-            MODEL: "from example.domains.orders.core import calculate\n",
+            CORE: "from example.domains.orders.model import ORDER\nVALUE = 1\n",
+            MODEL: "from example.domains.orders.core import VALUE\nORDER = 1\n",
         }
     )
     assert project.codes(CORE) == ["LIT105"]

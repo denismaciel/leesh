@@ -714,15 +714,13 @@ impl<'a, 'r> Resolver<'a, 'r> {
         }
     }
 
-    fn branches(&mut self, branches: Vec<Vec<&'a Node>>) {
+    fn run_branches(&mut self, count: usize, mut run: impl FnMut(&mut Self, usize)) {
         self.record_depth += 1;
-        let mut deltas: Vec<HashMap<&'a str, SymSet>> = Vec::with_capacity(branches.len());
+        let mut deltas: Vec<HashMap<&'a str, SymSet>> = Vec::with_capacity(count);
         let mut changed_keys: Vec<&'a str> = Vec::new();
-        for body in branches {
+        for idx in 0..count {
             let mark = self.undo.len();
-            for statement in body {
-                self.visit(statement);
-            }
+            run(self, idx);
             let mut delta = HashMap::new();
             for &(k, _) in &self.undo[mark..] {
                 if !delta.contains_key(k) {
@@ -780,6 +778,89 @@ impl<'a, 'r> Resolver<'a, 'r> {
         }
     }
 
+    fn branches(&mut self, branches: Vec<Vec<&'a Node>>) {
+        self.run_branches(branches.len(), |this, idx| {
+            for &statement in &branches[idx] {
+                this.visit(statement);
+            }
+        });
+    }
+
+    fn summarize_body(&mut self, body: &'a [Node]) {
+        for statement in body {
+            self.summarize_stmt(statement);
+        }
+    }
+
+    fn summarize_stmt(&mut self, statement: &'a Node) {
+        match kind(statement) {
+            "Import" | "ImportFrom" => self.visit(statement),
+            "Assign" => {
+                let names = self.names(child(statement, "value"));
+                for target in items(statement, "targets") {
+                    self.bind(target, names.clone());
+                }
+            }
+            "AnnAssign" => {
+                let names = self.names(child(statement, "value"));
+                self.bind(child(statement, "target"), names);
+            }
+            "FunctionDef" | "AsyncFunctionDef" | "ClassDef" => {
+                self.set_binding(s(statement, "name"), SymSet::Unknown);
+            }
+            "If" => {
+                let body = items(statement, "body");
+                let orelse = items(statement, "orelse");
+                self.run_branches(2, |this, idx| {
+                    if idx == 0 {
+                        this.summarize_body(body);
+                    } else {
+                        this.summarize_body(orelse);
+                    }
+                });
+            }
+            "Try" | "TryStar" => {
+                let body = items(statement, "body");
+                let orelse = items(statement, "orelse");
+                let handlers = items(statement, "handlers");
+                let mut locals_in_body = Vec::new();
+                for stmt in body {
+                    for_each_local(stmt, &mut |name| locals_in_body.push(name));
+                }
+                self.run_branches(1 + handlers.len(), |this, idx| {
+                    if idx == 0 {
+                        this.summarize_body(body);
+                        this.summarize_body(orelse);
+                    } else {
+                        let handler = &handlers[idx - 1];
+                        for &name in &locals_in_body {
+                            this.set_binding(name, SymSet::Unknown);
+                        }
+                        if !child(handler, "name").is_null() {
+                            this.set_binding(s(handler, "name"), SymSet::Unknown);
+                        }
+                        this.summarize_body(items(handler, "body"));
+                    }
+                });
+                self.summarize_body(items(statement, "finalbody"));
+            }
+            "With" | "AsyncWith" => {
+                for item in items(statement, "items") {
+                    let opt = child(item, "optional_vars");
+                    if !opt.is_null() {
+                        self.bind(opt, SymSet::Unknown);
+                    }
+                }
+                self.summarize_body(items(statement, "body"));
+            }
+            _ => {
+                for_each_local(statement, &mut |name| {
+                    self.set_binding(name, SymSet::Unknown);
+                });
+            }
+        }
+    }
+
     fn comprehension(&mut self, node: &'a Node) {
         self.record_depth += 1;
         let mark = self.undo.len();
@@ -827,31 +908,7 @@ impl<'a, 'r> Resolver<'a, 'r> {
             "Module" => {
                 let mut discard = Vec::new();
                 let mut summary = Resolver::new(None, &mut discard, self.package);
-                for statement in items(node, "body") {
-                    match kind(statement) {
-                        "Import" | "ImportFrom" => summary.visit(statement),
-                        "Assign" => {
-                            let names = summary.names(child(statement, "value"));
-                            for target in items(statement, "targets") {
-                                summary.bind(target, names.clone());
-                            }
-                        }
-                        "AnnAssign" => {
-                            let names = summary.names(child(statement, "value"));
-                            summary.bind(child(statement, "target"), names);
-                        }
-                        "FunctionDef" | "AsyncFunctionDef" | "ClassDef" => {
-                            summary
-                                .bindings
-                                .insert(s(statement, "name"), SymSet::Unknown);
-                        }
-                        _ => {
-                            for_each_local(statement, &mut |name| {
-                                summary.bindings.insert(name, SymSet::Unknown);
-                            });
-                        }
-                    }
-                }
+                summary.summarize_body(items(node, "body"));
                 self.function_parent = Some(Rc::new(summary.bindings));
                 self.visit_body(items(node, "body"));
             }
@@ -977,52 +1034,64 @@ impl<'a, 'r> Resolver<'a, 'r> {
                 self.branches(vec![vec![], items(node, "body").iter().collect()]);
                 self.visit_body(items(node, "orelse"));
             }
-            "Try" | "TryStar" => {
-                let mut locals_in_body = Vec::new();
-                for stmt in items(node, "body") {
-                    for_each_local(stmt, &mut |name| locals_in_body.push(name));
-                }
-                for name in locals_in_body {
-                    self.set_binding(name, SymSet::Unknown);
-                }
-                for handler in items(node, "handlers") {
-                    if !child(handler, "name").is_null() {
-                        self.set_binding(s(handler, "name"), SymSet::Unknown);
+            "With" | "AsyncWith" => {
+                for item in items(node, "items") {
+                    self.visit(child(item, "context_expr"));
+                    let opt = child(item, "optional_vars");
+                    if !opt.is_null() {
+                        self.bind(opt, SymSet::Unknown);
+                        if kind(opt) != "Name" {
+                            self.visit(opt);
+                        }
                     }
                 }
-                let mut branches = vec![
-                    items(node, "body")
-                        .iter()
-                        .chain(items(node, "orelse"))
-                        .collect(),
-                ];
-                branches.extend(
-                    items(node, "handlers")
-                        .iter()
-                        .map(|h| items(h, "body").iter().collect()),
-                );
-                self.branches(branches);
+                self.visit_body(items(node, "body"));
+            }
+            "Try" | "TryStar" => {
+                let body_stmts = items(node, "body");
+                let orelse_stmts = items(node, "orelse");
+                let handlers = items(node, "handlers");
+                let mut locals_in_body = Vec::new();
+                for stmt in body_stmts {
+                    for_each_local(stmt, &mut |name| locals_in_body.push(name));
+                }
+                self.run_branches(1 + handlers.len(), |this, idx| {
+                    if idx == 0 {
+                        this.visit_body(body_stmts);
+                        this.visit_body(orelse_stmts);
+                    } else {
+                        let handler = &handlers[idx - 1];
+                        for &name in &locals_in_body {
+                            this.set_binding(name, SymSet::Unknown);
+                        }
+                        this.visit(child(handler, "type"));
+                        if !child(handler, "name").is_null() {
+                            this.set_binding(s(handler, "name"), SymSet::Unknown);
+                        }
+                        this.visit_body(items(handler, "body"));
+                    }
+                });
                 self.visit_body(items(node, "finalbody"));
             }
             "Match" => {
                 self.visit(child(node, "subject"));
-                for case in items(node, "cases") {
+                let cases = items(node, "cases");
+                self.run_branches(1 + cases.len(), |this, idx| {
+                    if idx == 0 {
+                        return;
+                    }
+                    let case = &cases[idx - 1];
+                    this.visit(child(case, "pattern"));
                     let mut captures = Vec::new();
                     for_each_match_capture(child(case, "pattern"), &mut |name| {
                         captures.push(name);
                     });
                     for name in captures {
-                        self.set_binding(name, SymSet::Unknown);
+                        this.set_binding(name, SymSet::Unknown);
                     }
-                    self.visit(child(case, "guard"));
-                }
-                let mut branches = vec![vec![]];
-                branches.extend(
-                    items(node, "cases")
-                        .iter()
-                        .map(|c| items(c, "body").iter().collect()),
-                );
-                self.branches(branches);
+                    this.visit(child(case, "guard"));
+                    this.visit_body(items(case, "body"));
+                });
             }
             "ListComp" | "SetComp" | "DictComp" | "GeneratorExp" => self.comprehension(node),
             _ => self.generic(node),
@@ -1243,6 +1312,64 @@ mod tests {
         assert_eq!(
             calls("from .clock import now\nnow()\n"),
             vec![singleton("example.domain.clock.now")]
+        );
+    }
+    #[test]
+    fn except_type_match_pattern_with_var_conditional_import_and_try_body() {
+        // ExceptHandler.type is resolved.
+        let tree = ast::parse("import httpx\ntry:\n    pass\nexcept httpx.HTTPError:\n    pass\n")
+            .unwrap();
+        let syms = resolve(&tree, Some("example.domain"));
+        let nodes = ast::walk(&tree);
+        let handler = nodes.iter().find(|n| kind(n) == "ExceptHandler").unwrap();
+        assert_eq!(
+            names(&syms, child(handler, "type")),
+            singleton("httpx.HTTPError")
+        );
+
+        // Match pattern expressions (MatchValue / MatchClass) are resolved.
+        let tree =
+            ast::parse("import http\nmatch code:\n    case http.HTTPStatus.OK:\n        pass\n")
+                .unwrap();
+        let syms = resolve(&tree, Some("example.domain"));
+        let nodes = ast::walk(&tree);
+        let mv = nodes.iter().find(|n| kind(n) == "MatchValue").unwrap();
+        assert_eq!(
+            names(&syms, child(mv, "value")),
+            singleton("http.HTTPStatus.OK")
+        );
+
+        // With / AsyncWith binds optional_vars to Unknown after visiting context_expr.
+        assert_eq!(
+            calls("import time\nwith time.time() as time:\n    time.time()\n"),
+            vec![singleton("time.time"), unknown()]
+        );
+
+        // Conditional module-level imports are preserved in function_parent summary.
+        assert_eq!(
+            calls("if cond:\n    import time\ndef f():\n    time.time()\n"),
+            vec![BTreeSet::from(["?".into(), "time.time".into()])]
+        );
+        assert_eq!(
+            calls(
+                "try:\n    import tomllib\nexcept ImportError:\n    import tomli as tomllib\ndef f():\n    tomllib.loads('a=1')\n"
+            ),
+            vec![BTreeSet::from([
+                "tomli.loads".into(),
+                "tomllib.loads".into()
+            ])]
+        );
+        assert_eq!(
+            calls("with ctx():\n    import httpx\ndef f():\n    httpx.get('u')\n"),
+            vec![unknown(), singleton("httpx.get")]
+        );
+
+        // Try body is visited before clobbering locals_in_body for handlers.
+        assert_eq!(
+            calls(
+                "import time\nx = time\ntry:\n    x.sleep(1)\n    x = other\nexcept Exception:\n    x.sleep(2)\n"
+            ),
+            vec![singleton("time.sleep"), unknown()]
         );
     }
 }

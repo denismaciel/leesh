@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Publish wheels and source distributions directly to PyPI from version tags. Git and source installs compile the locked Rust sources.
+- Enable individual checks by code or name under `[rules]`. Existing workspace checks stay enabled.
+- Detect missing imports from workspace modules (LIT107), shared persisted and API shapes (LIT108) and unread constructor attributes (LIT515).
+- Improve dead-code analysis, mutation tracking and alias handling in lint rules.
+
 ## 0.32.0
 
 - Keep the original Dafny diagnostics and totals when a counterexample retry reports different failures. Skip retries for timeouts without proof errors.

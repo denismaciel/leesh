@@ -28,6 +28,8 @@ pub(crate) fn check(root: &Path, sources: &[&Source]) -> Vec<Finding> {
                             code: code.into(),
                             message,
                             target: None,
+                            test_only: None,
+                            reason: None,
                         })
                     };
                     let Ok(text) = std::fs::read_to_string(&s.path) else {

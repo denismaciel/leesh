@@ -155,6 +155,7 @@ fn signature<'a>(
     let mut mutable = false;
     aliases.visit_data(ann, syms, &mut |n| {
         if kind(n) != "Subscript" {
+            mutable |= simple::mutable(syms, n);
             return;
         }
         let base = child(n, "value");
@@ -232,13 +233,32 @@ fn keyword<'a>(call: &'a Node, name: &str) -> Option<&'a Node> {
 }
 
 fn optional(ann: &Node, syms: &symbols::Symbols) -> bool {
-    (kind(ann) == "BinOp"
-        && kind(child(ann, "op")) == "BitOr"
-        && ["left", "right"].iter().any(|k| {
-            let v = child(ann, k);
-            kind(v) == "Constant" && child(v, "value").is_null()
-        }))
-        || (kind(ann) == "Subscript" && syms.only(child(ann, "value"), "typing.Optional"))
+    match kind(ann) {
+        "Constant" => child(ann, "value").is_null(),
+        "BinOp" if kind(child(ann, "op")) == "BitOr" => {
+            optional(child(ann, "left"), syms) || optional(child(ann, "right"), syms)
+        }
+        "Subscript" => {
+            let base = child(ann, "value");
+            if syms.any(base, |v| {
+                matches!(v, "typing.Optional" | "typing_extensions.Optional")
+            }) {
+                true
+            } else if syms.any(base, |v| {
+                matches!(v, "typing.Union" | "typing_extensions.Union")
+            }) {
+                let slice = child(ann, "slice");
+                if kind(slice) == "Tuple" {
+                    items(slice, "elts").iter().any(|e| optional(e, syms))
+                } else {
+                    optional(slice, syms)
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 fn record(
@@ -248,15 +268,19 @@ fn record(
     syms: &symbols::Symbols,
     out: &mut Vec<Finding>,
 ) {
+    let mut is_record = false;
     let Some(dec) = items(cls, "decorator_list").iter().find(|d| {
-        syms.only(
-            if kind(d) == "Call" {
-                child(d, "func")
-            } else {
-                d
-            },
-            "dataclasses.dataclass",
-        )
+        let target = if kind(d) == "Call" {
+            child(d, "func")
+        } else {
+            d
+        };
+        if syms.only(target, "leesh_core.record") {
+            is_record = true;
+            true
+        } else {
+            syms.only(target, "dataclasses.dataclass")
+        }
     }) else {
         return;
     };
@@ -282,6 +306,9 @@ fn record(
             continue;
         }
         let name = s(child(field, "target"), "id");
+        if name == "__slots__" {
+            continue;
+        }
         success |=
             matches!(name, "success" | "ok" | "succeeded") && syms.only(ann, "builtins.bool");
         failure |= matches!(name, "error" | "failure" | "error_message") && optional(ann, syms);
@@ -307,11 +334,20 @@ fn record(
                 "declare keyword-only dataclass fields with kw_only=True",
             );
         }
-        if flag("slots") != Some(true)
+        if !is_record
+            && flag("slots") != Some(true)
             && !items(cls, "body").iter().any(|n| {
-                items(n, "targets")
+                // functools.cached_property writes to the instance dictionary.
+                items(n, "decorator_list")
                     .iter()
-                    .any(|t| s(t, "id") == "__slots__")
+                    .any(|d| syms.only(d, "functools.cached_property"))
+                    || (kind(n) == "Assign"
+                        && items(n, "targets")
+                            .iter()
+                            .any(|t| s(t, "id") == "__slots__"))
+                    || (kind(n) == "AnnAssign"
+                        && s(child(n, "target"), "id") == "__slots__"
+                        && !child(n, "value").is_null())
             })
         {
             add(out, file, cls, "LIT410", "use slots=True for core records");
@@ -328,6 +364,77 @@ fn record(
     }
 }
 
+fn check_decision_test(
+    file: &FileContext<'_>,
+    tree: &Node,
+    args: &[&Node],
+    test: &Node,
+    syms: &symbols::Symbols,
+    core: bool,
+    out: &mut Vec<Finding>,
+) {
+    if core {
+        if kind(test) != "Compare"
+            || !matches!(items(test, "ops").first().map(kind), Some("Eq" | "NotEq"))
+        {
+            return;
+        }
+        let [right] = items(test, "comparators") else {
+            return;
+        };
+        let left = child(test, "left");
+        let (param, string) = if kind(left) == "Name" {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if kind(string) != "Constant" || !string["value"].is_string() {
+            return;
+        }
+        let Some(a) = args.iter().find(|a| s(a, "arg") == s(param, "id")) else {
+            return;
+        };
+        let name = s(child(a, "annotation"), "id");
+        if items(tree, "body").iter().any(|cls| {
+            kind(cls) == "ClassDef"
+                && s(cls, "name") == name
+                && items(cls, "bases")
+                    .iter()
+                    .any(|b| syms.any(b, |v| matches!(v, "enum.StrEnum" | "enum.Enum")))
+        }) {
+            add(
+                out,
+                file,
+                test,
+                "LIT411",
+                format!("compare against a {name} member instead of a string"),
+            );
+        }
+    } else {
+        let flag = if kind(child(test, "op")) == "Not" {
+            child(test, "operand")
+        } else {
+            test
+        };
+        if kind(flag) == "Name"
+            && args.iter().any(|a| {
+                s(a, "arg") == s(flag, "id") && syms.only(child(a, "annotation"), "builtins.bool")
+            })
+        {
+            add(
+                out,
+                file,
+                test,
+                "LIT412",
+                format!(
+                    "replace branching flag '{}' with an explicit policy or separate actions",
+                    s(flag, "id")
+                ),
+            );
+        }
+    }
+}
+
 // Restrict decisions to direct tests of parameters. Nested functions and
 // reassigned variables require their own scope and narrowing information.
 fn decisions(
@@ -340,69 +447,14 @@ fn decisions(
 ) {
     let args = parameters(def);
     for stmt in items(def, "body") {
-        if kind(stmt) != "If" {
-            continue;
-        }
-        let test = child(stmt, "test");
-        if core {
-            if kind(test) != "Compare"
-                || !matches!(items(test, "ops").first().map(kind), Some("Eq" | "NotEq"))
-            {
-                continue;
-            }
-            let [right] = items(test, "comparators") else {
-                continue;
-            };
-            let left = child(test, "left");
-            let (param, string) = if kind(left) == "Name" {
-                (left, right)
+        let mut cur = stmt;
+        while kind(cur) == "If" {
+            check_decision_test(file, tree, &args, child(cur, "test"), syms, core, out);
+            let orelse = items(cur, "orelse");
+            if orelse.len() == 1 && kind(&orelse[0]) == "If" {
+                cur = &orelse[0];
             } else {
-                (right, left)
-            };
-            if kind(string) != "Constant" || !string["value"].is_string() {
-                continue;
-            }
-            let Some(a) = args.iter().find(|a| s(a, "arg") == s(param, "id")) else {
-                continue;
-            };
-            let name = s(child(a, "annotation"), "id");
-            if items(tree, "body").iter().any(|cls| {
-                kind(cls) == "ClassDef"
-                    && s(cls, "name") == name
-                    && items(cls, "bases")
-                        .iter()
-                        .any(|b| syms.any(b, |v| matches!(v, "enum.StrEnum" | "enum.Enum")))
-            }) {
-                add(
-                    out,
-                    file,
-                    test,
-                    "LIT411",
-                    format!("compare against a {name} member instead of a string"),
-                );
-            }
-        } else {
-            let flag = if kind(child(test, "op")) == "Not" {
-                child(test, "operand")
-            } else {
-                test
-            };
-            if kind(flag) == "Name"
-                && args.iter().any(|a| {
-                    s(a, "arg") == s(flag, "id")
-                        && syms.only(child(a, "annotation"), "builtins.bool")
-                })
-            {
-                add(
-                    out,
-                    file,
-                    test,
-                    "LIT412",
-                    format!(
-                        "replace branching flag '{}' with an explicit policy or separate actions",
-                        s(flag, "id")
-                    ),
-                );
+                break;
             }
         }
     }
@@ -440,7 +492,11 @@ fn union_matches<'a>(
             }
         } else if kind(n) == "BinOp" && kind(child(n, "op")) == "BitOr" {
             pending.extend([child(n, "left"), child(n, "right")]);
-        } else if kind(n) == "Subscript" && syms.only(child(n, "value"), "typing.Union") {
+        } else if kind(n) == "Subscript"
+            && syms.any(child(n, "value"), |v| {
+                matches!(v, "typing.Union" | "typing_extensions.Union")
+            })
+        {
             pending.extend(items(child(n, "slice"), "elts"));
         } else if kind(n) == "Name"
             && items(tree, "body")
@@ -511,5 +567,124 @@ fn union_matches<'a>(
             "LIT216",
             format!("closed union match: {detail}"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    fn run(layer: &str, src: &str) -> Vec<(String, usize)> {
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: layer.into(),
+            name: layer.into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("mod.py"),
+            filename: "mod.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let policy = Policy {
+            typing: true,
+            domain_modeling: true,
+            immutable_signatures: true,
+            record_style: true,
+            ..Policy::default()
+        };
+        let view = annotations::View {
+            tree: &tree,
+            nodes: &nodes,
+            syms: &syms,
+            aliases: annotations::Aliases::new(&tree),
+        };
+        let mut out = Vec::new();
+        check(&file, &policy, &view, &mut out);
+        out.into_iter().map(|f| (f.code, f.line)).collect()
+    }
+
+    #[test]
+    fn elif_slots_annassign_bytearray_optionals_and_leesh_record() {
+        let core_src = "\
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Union
+from typing_extensions import Optional as ExtOpt
+from leesh_core import record
+
+class Mode(StrEnum):
+    A = 'a'
+    B = 'b'
+
+def check_mode(m: Mode) -> int:
+    if m == Mode.A:
+        return 1
+    elif m == 'b':
+        return 2
+    return 0
+
+def accept_buf(b: bytearray) -> bytearray:
+    return b
+
+def bool_opt_1() -> tuple[bool, None | int | str]:
+    return True, None
+
+def bool_opt_2() -> tuple[bool, Union[int, None]]:
+    return True, None
+
+def bool_opt_3() -> tuple[bool, ExtOpt[int]]:
+    return True, None
+
+@dataclass(frozen=True, kw_only=True)
+class WithAnnSlots:
+    __slots__: tuple[str, ...] = ('x',)
+    x: int
+
+@record
+class Outcome:
+    ok: bool
+    error: str | None
+";
+        let got = run("core", core_src);
+        assert!(got.contains(&("LIT411".into(), 14)), "{got:?}");
+        assert!(got.contains(&("LIT214".into(), 18)), "{got:?}");
+        assert!(got.contains(&("LIT215".into(), 18)), "{got:?}");
+        assert!(got.contains(&("LIT409".into(), 21)), "{got:?}");
+        assert!(got.contains(&("LIT409".into(), 24)), "{got:?}");
+        assert!(got.contains(&("LIT409".into(), 27)), "{got:?}");
+        // WithAnnSlots has annotated __slots__, so no LIT410!
+        assert!(
+            !got.iter().any(|(c, l)| c == "LIT410" && *l == 31),
+            "{got:?}"
+        );
+        // Outcome is @leesh_core.record: reports LIT413, does NOT false-positive LIT410.
+        assert!(got.contains(&("LIT413".into(), 36)), "{got:?}");
+        assert!(
+            !got.iter().any(|(c, l)| c == "LIT410" && *l == 36),
+            "{got:?}"
+        );
+
+        let shell_src = "\
+def act(x: int, fast: bool) -> int:
+    if x > 0:
+        return 1
+    elif fast:
+        return 2
+    return 0
+";
+        assert_eq!(run("shell", shell_src), vec![("LIT412".into(), 4)]);
     }
 }

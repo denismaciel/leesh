@@ -56,6 +56,18 @@ fn collect_locals<'a>(n: &'a Node, result: &mut HashSet<&'a str>) {
         "Name" if kind(child(n, "ctx")) == "Store" => {
             result.insert(s(n, "id"));
         }
+        "ExceptHandler" | "MatchAs" | "MatchStar" => {
+            let name = s(n, "name");
+            if !name.is_empty() {
+                result.insert(name);
+            }
+        }
+        "MatchMapping" => {
+            let rest = s(n, "rest");
+            if !rest.is_empty() {
+                result.insert(rest);
+            }
+        }
         "FunctionDef" | "AsyncFunctionDef" | "ClassDef" => {
             result.insert(s(n, "name"));
             return;
@@ -79,6 +91,121 @@ fn collect_locals<'a>(n: &'a Node, result: &mut HashSet<&'a str>) {
         _ => (),
     }
     for_each_child(n, |c| collect_locals(c, result));
+}
+
+fn collect_stored<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
+    if kind(n) == "Name" {
+        if kind(child(n, "ctx")) == "Store" {
+            out.push(s(n, "id"));
+        }
+        return;
+    }
+    for_each_child(n, |c| collect_stored(c, out));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_scope_names<'a>(
+    node: &'a Node,
+    file: &FileContext<'_>,
+    external: &HashSet<&'a str>,
+    globals: &HashSet<&'a str>,
+    check_globals: bool,
+    shadowed: &mut HashSet<&'a str>,
+    out: &mut Vec<Finding>,
+) {
+    match kind(node) {
+        "FunctionDef" | "AsyncFunctionDef" | "ClassDef" | "Lambda" => return,
+        "ListComp" | "SetComp" | "DictComp" | "GeneratorExp" => {
+            let mut added: Vec<&'a str> = Vec::new();
+            for gen_ in items(node, "generators") {
+                check_scope_names(
+                    child(gen_, "iter"),
+                    file,
+                    external,
+                    globals,
+                    check_globals,
+                    shadowed,
+                    out,
+                );
+                let mut target_names = Vec::new();
+                collect_stored(child(gen_, "target"), &mut target_names);
+                for name in target_names {
+                    if shadowed.insert(name) {
+                        added.push(name);
+                    }
+                }
+                for cond in items(gen_, "ifs") {
+                    check_scope_names(cond, file, external, globals, check_globals, shadowed, out);
+                }
+            }
+            if kind(node) == "DictComp" {
+                check_scope_names(
+                    child(node, "key"),
+                    file,
+                    external,
+                    globals,
+                    check_globals,
+                    shadowed,
+                    out,
+                );
+                check_scope_names(
+                    child(node, "value"),
+                    file,
+                    external,
+                    globals,
+                    check_globals,
+                    shadowed,
+                    out,
+                );
+            } else {
+                check_scope_names(
+                    child(node, "elt"),
+                    file,
+                    external,
+                    globals,
+                    check_globals,
+                    shadowed,
+                    out,
+                );
+            }
+            for name in added {
+                shadowed.remove(name);
+            }
+            return;
+        }
+        "Name" => {
+            let name = s(node, "id");
+            let ctx = kind(child(node, "ctx"));
+            if (ctx == "Store" || ctx == "Del") && external.contains(name) {
+                add(
+                    out,
+                    file,
+                    node,
+                    "LIT203",
+                    format!("write to global/nonlocal '{name}'; return the updated state instead"),
+                );
+            } else if check_globals
+                && ctx == "Load"
+                && globals.contains(name)
+                && !shadowed.contains(name)
+            {
+                add(
+                    out,
+                    file,
+                    node,
+                    "LIT203",
+                    format!(
+                        "mutable module state '{name}'; use an immutable constant or pass a snapshot"
+                    ),
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+    for_each_child(node, |c| {
+        check_scope_names(c, file, external, globals, check_globals, shadowed, out);
+    });
 }
 
 fn locals_in_body<'a>(body: &'a [Node], result: &mut HashSet<&'a str>) {
@@ -161,10 +288,10 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
             ));
         }
         let k = kind(n);
-        if k != "FunctionDef" && k != "AsyncFunctionDef" {
+        if !matches!(k, "FunctionDef" | "AsyncFunctionDef" | "Lambda") {
             continue;
         }
-        if !is_core {
+        if !is_core && k != "Lambda" {
             for dec in items(n, "decorator_list") {
                 let target = if kind(dec) == "Call" {
                     child(dec, "func")
@@ -188,8 +315,12 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
             }
         }
         localnodes.clear();
-        for stmt in items(n, "body") {
-            collect_scope(stmt, &mut localnodes);
+        if k == "Lambda" {
+            collect_scope(child(n, "body"), &mut localnodes);
+        } else {
+            for stmt in items(n, "body") {
+                collect_scope(stmt, &mut localnodes);
+            }
         }
         external.clear();
         for &ln in &localnodes {
@@ -208,7 +339,9 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
         }
         if check_globals {
             shadowed.clear();
-            locals_in_body(items(n, "body"), &mut shadowed);
+            if k != "Lambda" {
+                locals_in_body(items(n, "body"), &mut shadowed);
+            }
             let args = child(n, "args");
             for a in items(args, "posonlyargs")
                 .iter()
@@ -223,7 +356,8 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
                 }
             }
             if let Some(ref parents) = parents {
-                let mut parent = parents.get(&ast::id(n));
+                let mut child_id = ast::id(n);
+                let mut parent = parents.get(&child_id);
                 while let Some(&p) = parent {
                     let pk = kind(p);
                     if matches!(pk, "FunctionDef" | "AsyncFunctionDef" | "Lambda") {
@@ -235,46 +369,119 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
                         {
                             shadowed.insert(s(a, "arg"));
                         }
+                        for variadic in [child(pa, "vararg"), child(pa, "kwarg")] {
+                            if !variadic.is_null() {
+                                shadowed.insert(s(variadic, "arg"));
+                            }
+                        }
                         if pk != "Lambda" {
                             locals_in_body(items(p, "body"), &mut shadowed);
                         }
+                    } else if matches!(pk, "ListComp" | "SetComp" | "DictComp" | "GeneratorExp") {
+                        for gen_ in items(p, "generators") {
+                            let in_iter = ast::walk(child(gen_, "iter"))
+                                .iter()
+                                .any(|m| ast::id(m) == child_id);
+                            if in_iter {
+                                break;
+                            }
+                            let mut target_names = Vec::new();
+                            collect_stored(child(gen_, "target"), &mut target_names);
+                            shadowed.extend(target_names);
+                        }
                     }
-                    parent = parents.get(&ast::id(p));
+                    child_id = ast::id(p);
+                    parent = parents.get(&child_id);
                 }
             }
             if !external.is_empty() {
                 shadowed.retain(|name| !external.contains(name));
             }
         }
-        for &c in &localnodes {
-            if kind(c) != "Name" {
-                continue;
-            }
-            let name = s(c, "id");
-            let ctx = kind(child(c, "ctx"));
-            if (ctx == "Store" || ctx == "Del") && external.contains(name) {
-                add(
-                    out,
+        if k == "Lambda" {
+            check_scope_names(
+                child(n, "body"),
+                file,
+                &external,
+                &globals,
+                check_globals,
+                &mut shadowed,
+                out,
+            );
+        } else {
+            for stmt in items(n, "body") {
+                check_scope_names(
+                    stmt,
                     file,
-                    c,
-                    "LIT203",
-                    format!("write to global/nonlocal '{name}'; return the updated state instead"),
-                );
-            } else if check_globals
-                && ctx == "Load"
-                && globals.contains(name)
-                && !shadowed.contains(name)
-            {
-                add(
+                    &external,
+                    &globals,
+                    check_globals,
+                    &mut shadowed,
                     out,
-                    file,
-                    c,
-                    "LIT203",
-                    format!(
-                        "mutable module state '{name}'; use an immutable constant or pass a snapshot"
-                    ),
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    fn lines(src: &str) -> Vec<usize> {
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: "core".into(),
+            name: "core".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("core.py"),
+            filename: "core.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let mut out = Vec::new();
+        check(&file, &mut out);
+        out.into_iter().map(|f| f.line).collect()
+    }
+
+    #[test]
+    fn respects_comp_targets_except_match_enclosing_varargs_and_visits_lambdas() {
+        let src = "\
+CACHE = []
+
+def shadowed_cases(items):
+    a = [CACHE for CACHE in items]
+    try:
+        work()
+    except Exception as CACHE:
+        use(CACHE)
+    match items:
+        case [CACHE]:
+            use(CACHE)
+    return a
+
+def outer(*CACHE):
+    def inner():
+        return CACHE
+    return inner
+
+def uses_lambda():
+    return lambda: CACHE
+";
+        // Only line 20 (`lambda: CACHE`) reads the mutable module global `CACHE`.
+        assert_eq!(lines(src), vec![20]);
     }
 }

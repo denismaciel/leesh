@@ -13,6 +13,8 @@
 | [LIT104](#lit104) | `cross-domain-import` | A domain imports another domain it does not declare, or that domain's internals. |
 | [LIT105](#lit105) | `import-cycle` | A workspace module participates in a circular import chain. |
 | [LIT106](#lit106) | `deferred-import` | Code hides an import inside a function or a `TYPE_CHECKING` block. |
+| [LIT107](#lit107) | `unresolved-import` | `from M import X` names something the workspace module `M` does not provide. |
+| [LIT108](#lit108) | `persisted-api-shape` | A class is both a persisted shape and an API shape (opt-in via `[shape_boundaries]`). |
 | [LIT201](#lit201) | `nondeterminism` | Code reads the clock, randomness, or fresh IDs directly. |
 | [LIT202](#lit202) | `io-in-core` | Core or port code performs I/O. |
 | [LIT203](#lit203) | `ambient-state` | Code reads or writes state it was not given. |
@@ -65,6 +67,7 @@
 | [LIT512](#lit512) | `dead-member` | A class method, property, Protocol method, or pure core dataclass field is unused (opt-in via `workspace.dead_code`). |
 | [LIT513](#lit513) | `unreachable-code` | Statements or branches can never execute (opt-in via `workspace.dead_code`). |
 | [LIT514](#lit514) | `unused-parameter` | A function or method parameter is never read in its body (opt-in via `workspace.dead_code`). |
+| [LIT515](#lit515) | `unread-attribute` | A constructor parameter is stored on a private attribute that nothing reads (opt-in via `workspace.dead_code`). |
 | [LIT601](#lit601) | `verified-immutable` | Verified core code uses mutable containers or state. Use immutable values and compute a new value for each update. |
 | [LIT602](#lit602) | `verified-declaration` | Verified core code needs static declarations, typed synchronous functions and explicit outcomes. Move effects and dynamic setup to a boundary. |
 | [LIT603](#lit603) | `verified-translation` | The automatic Python proof translator cannot model this function without assumptions. Run leesh verify check --auto for proof obligations. |
@@ -172,6 +175,66 @@ Outside boundary and test modules, imports belong at module top level;
 function-body imports obscure dependencies and paper over import cycles.
 In core and port modules, `if TYPE_CHECKING:` blocks are also reported:
 restructure shared types instead of hiding circular or cross-layer edges.
+
+### LIT107
+
+`unresolved-import`: `from M import X` names something the workspace module `M` does not provide.
+
+Python raises `ImportError: cannot import name X from M` when the import
+runs, so a rename or deletion that misses an importer breaks every module
+that imports it. `X` resolves when `M` binds it at module level in any
+branch (`def`, `class`, assignment, annotated assignment with a value,
+`for`, `with`, walrus, `global`, `type`, `match` captures, `import` and
+`from ... import`, `lazy` imports included, `TYPE_CHECKING` and `try`
+blocks included), when `M` is a package with a submodule or subpackage `X`
+(any importable file or directory next to its `__init__.py`), or when a
+star import in `M` provides it (respecting a literal `__all__`). Modules
+whose namespace is dynamic are never reported: a module-level `__getattr__`
+(PEP 562), `globals()`, `sys.modules`, `exec`, module-level
+`vars()`/`locals()`, or a star import from a module outside the workspace.
+Imports guarded by an `ImportError` handler or `contextlib.suppress`,
+modules outside the workspace, namespace packages and module names defined
+by more than one file are skipped.
+
+### LIT108
+
+`persisted-api-shape`: A class is both a persisted shape and an API shape (opt-in via `[shape_boundaries]`).
+
+A stored document must read every row ever written, while an API schema is a
+client contract that gains fields and tighter validation. One class forces
+every change onto both, so a persisted shape (a JSON column document, a stored
+payload, a replayed workflow payload) and an HTTP or MCP schema stay separate
+classes that translate through a domain value.
+
+Configure the roots in `leesh.toml`:
+
+```toml
+[shape_boundaries]
+persisted = ["src/app/db/**/documents.py", "app.jobs.manifest:Manifest"]
+api = ["src/app/entrypoints/schemas/**", "src/app/entrypoints/api/**"]
+imports = ["src/app/db/**"]           # root modules whose imported shapes are roots
+signatures = ["src/app/jobs/**"]      # every function signature is a root, not only decorated ones
+seed_exclude = ["src/app/models/**"]  # domain values: reachable, never roots by import
+exempt = ["app.shared.pagination:Page"]
+```
+
+Entries are file globs relative to the workspace root or `module:Class`. A
+root module contributes the public shape classes it defines, the types in the
+signatures of its decorated module-level functions (routes, tasks; FastAPI
+`Depends`/`Security` parameters excluded), the values of `keywords` arguments
+(default `response_model`, `input_model`, `output_model`, `payload`, `model`)
+and `TypeAdapter(...)` arguments. Modules matching `signatures` contribute
+every module-level function signature (workflow steps registered by a call),
+and modules matching `imports` the shape classes they import, except those
+defined in `seed_exclude` files. A shape class is a Pydantic model, `TypedDict`, `NamedTuple`,
+`msgspec.Struct` or dataclass, directly or through workspace bases. Reachability
+follows base classes and class-level field annotations (unions, generic
+arguments, `Annotated`, string annotations, module-level and `type` aliases),
+resolved through imports and re-exports; `ClassVar`, method signatures and
+bases without fields are not followed. Each finding names one persisted path and one API path. Enums are
+skipped unless `include_enums = true`; type aliases are never reported. Static
+roots miss a shape stored indirectly (a dump kept in a local dict, or returned to
+a caller that stores it) and a `TypeAdapter` built from a variable.
 
 ## Core purity
 
@@ -558,7 +621,7 @@ Opt in with `workspace.domain_modeling`. Replace tuple[bool, T | None] with dist
 
 `unslotted-record`: A core dataclass omits slots.
 
-Opt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary.
+Opt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary. Leesh skips classes with a method decorated by `functools.cached_property`, which stores its result in that dictionary.
 
 ### LIT411
 
@@ -604,19 +667,19 @@ Enabled with `workspace.dead_code = true` (or `--dead-code`). In `shell`, `adapt
 
 `dead-module`: A workspace module is unreachable from any entrypoint (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Production modules must be reachable from production entrypoints (`pyproject.toml` scripts/entry-points, executable `boundary` entrypoints, `migrations/`, `scripts/`, `[dead_code].entrypoints`, or top-level package `__init__.py` for `library`/`client` packages). Test imports do not keep production modules alive; modules imported only by tests are reported explicitly. Unreferenced test helper modules are also reported.
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Production modules must be reachable from production entrypoints (`pyproject.toml` scripts/entry-points, executable `boundary` entrypoints, `migrations/`, `scripts/`, `[dead_code].entrypoints`, or top-level package `__init__.py` for `library`/`client` packages), or named in a `[dead_code].text_references` file (Makefile, YAML, scripts outside the workspace). Test imports do not keep production modules alive; modules imported only by tests are reported explicitly. Unreferenced test helper modules are also reported.
 
 ### LIT511
 
 `dead-symbol`: A top-level function, class, type alias, constant, or internal re-export is unreachable (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported inside reachable modules for definitions that have no path from any entrypoint, including mutually recursive dead islands, unused re-exports in internal `server` `__init__.py` files, and production symbols only referenced by tests.
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported inside reachable modules for definitions that have no path from any entrypoint, including mutually recursive dead islands, unused re-exports in internal `server` `__init__.py` files, and production symbols only referenced by tests. An import in an `__init__.py` that the file itself uses is not an unused re-export. A module that reads its own namespace (`globals()`, or `vars()` without an argument) keeps every module-level binding and import it has. SQLAlchemy mapped classes and tables or sequences registered in `Base.metadata` define the schema and are kept with their module.
 
 ### LIT512
 
 `dead-member`: A class method, property, Protocol method, or pure core dataclass field is unused (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports unreferenced methods and properties on live classes, unused `Protocol` methods (and their adapter implementations), and write-only fields on internal `core` dataclasses that do not escape to serialization. Dunder hooks, Pydantic model fields/validators, SQLAlchemy mapped columns/relationships, registration-decorated methods, and public overrides of third-party base classes are exempt.
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports unreferenced methods and properties on live classes, unused `Protocol` methods (and their adapter implementations), and write-only fields on internal `core` dataclasses that do not escape to serialization. Dunder hooks, Pydantic model fields/validators, SQLAlchemy mapped columns/relationships, registration-decorated methods, public overrides of third-party base classes, and `@override` methods that override no workspace base (third-party hooks, even private or classmethod ones) are exempt. Member use follows receiver types from annotations, TypeVar and PEP 695 bounds, both arms of `a if c else b` and `a or b`, `isinstance` narrowing, and loop or tuple-unpacked elements of typed values. A class that structurally provides a used Protocol's members keeps them; another Protocol does so only when a value typed by it flows where the used Protocol is expected. A class that explicitly subclasses a Protocol is a concrete implementation. `Model.model_validate(obj, from_attributes=True)` (or a model whose `model_config` sets `from_attributes=True`, or `from_orm`) reads every field of the model and of its nested models from `obj`: from `obj`'s class when its type is known, by name on every class otherwise. Dataclass fields are never reported when instances are serialized (`asdict`, `astuple`, `fields`, `TypeAdapter`, `vars(obj)`, `obj.__dict__`), hashed or compared as keys (`dict`/`set` keys in annotations or literals, subscripts, `in`, `.get`/`.add`/`.discard`/`.setdefault` arguments), or listed in `[dead_code].serialized`. `InitVar` pseudo-fields are `__post_init__` parameters, not fields. Attribute names read in `[dead_code].text_references` files (Jinja templates by default) count as reads of unknown receiver type. Calling an instance of a class with `__call__` (a callable Protocol) yields `__call__`'s return type, and `def f[T](x: T | None) -> T` returns its argument's type. A class whose values flow where another class is expected stands in for it, and a value passed through `cast(Any, value)` (a duck-typed fake) keeps all its members. A subscripted generic alias (`FieldUpdate[T] = T | Unset`) may hold its arguments. A read on a receiver of unknown type keeps same-named members of every concrete class, and of the Protocols the reading module defines or refers to.
 
 ### LIT513
 
@@ -629,6 +692,23 @@ Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports statements
 `unused-parameter`: A function or method parameter is never read in its body (opt-in via `workspace.dead_code`).
 
 Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported only when the function's signature is not constrained by an external contract: `self`/`cls`, `_`-prefixed names, `*args`/`**kwargs`, abstract/stub bodies, `Protocol` definitions and implementations, overrides, third-party base subclasses, registration-decorated handlers, and functions passed as callback values are exempt.
+
+### LIT515
+
+`unread-attribute`: A constructor parameter is stored on a private attribute that nothing reads (opt-in via `workspace.dead_code`).
+
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports
+`self._x = x` in `__init__`, where `x` is a parameter and `_x` a private
+(underscore, non-dunder) attribute, when no method of the class, of its
+workspace base classes or of its subclasses reads `self._x` (attribute
+loads, `self._x += ...`, `getattr`/`hasattr` with that literal name) and no
+production module reads an attribute or names a string `_x` on any other
+receiver. Classes that read their instance generically (`vars(self)`,
+`self.__dict__`, `getattr` with a computed name, `__getattr__`) and
+dataclasses are skipped, as are test modules and public attributes. A
+finding whose attribute only tests read by name carries `test_only` and a
+`reason`. Typical cause: a repository or service injected with a clock or
+client it never uses; drop the parameter and its wiring.
 
 ## Verified profile
 
