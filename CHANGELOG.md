@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.0
+
+- Keep the original Dafny diagnostics and totals when a counterexample retry reports different failures. Skip retries for timeouts without proof errors.
+- Add [`leesh verify check --proof-stats`](docs/verify.md#proof-statistics) to collect per-proof timing and solver resource counts in CSV files.
+
 ## 0.31.0
 
 - [Infer Python transition paths](docs/inference.md), explore finite actions, prove inductive invariants, and check stale writes.

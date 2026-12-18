@@ -113,10 +113,14 @@ def test_verify_ruff_spaced_pythonic_dsl_sidecar_and_summary(project: Project) -
     if not dafny:
         return
 
-    checked = project.run("verify", "check", "--dafny", dafny, "--summary")
+    checked = project.run("verify", "check", "--dafny", dafny, "--summary", "--proof-stats")
     assert checked.returncode == 0, checked.stdout + checked.stderr
     assert "PASS" in checked.stdout
     assert "Trust summary:" in checked.stdout
+    stats = project.root / ".leesh-cache/verify/example/domains/orders/core.dfy.csv"
+    header, *rows = stats.read_text(encoding="utf-8").splitlines()
+    assert "TestResult.Duration" in header and "TestResult.ResourceCount" in header
+    assert any("clamp_to_limit" in row for row in rows)
 
 
 def test_verify_check_emits_pythonic_counterexample_on_failure(project: Project) -> None:
@@ -165,3 +169,69 @@ def test_verify_check_runs_dafny_when_available(project: Project) -> None:
     result = project.run("verify", "check", "--dafny", dafny)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses an executable shell fixture")
+@pytest.mark.parametrize(
+    ("errors", "retry", "expect_model"),
+    [
+        (0, "model", False),
+        (1, "model", True),
+        (1, "failed", False),
+        (1, "different", False),
+    ],
+)
+def test_verify_retries_only_proof_errors_and_preserves_original_diagnostics(
+    project: Project, errors: int, retry: str, expect_model: bool
+) -> None:
+    source = "# @ verify\n# @ ensures result == x\ndef identity(x: int) -> int:\n    return x\n"
+    project.write({CORE: source})
+    log = project.root / "invocations"
+    dafny = project.root / "dafny"
+    dafny.write_text(
+        f"""#!/bin/sh
+cat >/dev/null
+echo "$@" >> "{log}"
+case "$*" in
+  *--extract-counterexample*)
+    if [ "{retry}" = failed ]; then exit 2; fi
+    echo '<stdin>(7,2): Error: retry-only failure'
+    if [ "{retry}" = model ]; then
+      echo '<stdin>(9,1): Error: assertion might not hold'
+      echo ' Related counterexample:'
+      echo ' <stdin>(9,1): initial state:'
+      echo ' assume 42 == x;'
+    fi
+    echo 'Dafny program verifier finished with 1 verified, 2 errors'
+    ;;
+  *)
+    echo '<stdin>(3,2): Error: Verification of Foo timed out after 30 seconds.'
+    if [ {errors} = 1 ]; then
+      echo '<stdin>(9,1): Error: assertion might not hold'
+      echo '<stdin>(5,2): Related location: original context'
+    fi
+    echo 'Dafny program verifier finished with 3 verified, {errors} errors, 1 time out'
+    ;;
+esac
+exit 1
+""",
+        encoding="utf-8",
+    )
+    dafny.chmod(0o755)
+    result = project.run(
+        "verify", "check", "--dafny", str(dafny), "--proof-stats", "--timeout", "30"
+    )
+    assert result.returncode == 1
+    calls = log.read_text().splitlines()
+    assert len(calls) == 1 + errors
+    assert "--verification-time-limit 30" in calls[0]
+    assert "--log-format csv;LogFileName=" in calls[0]
+    if errors:
+        assert "--verification-time-limit 15" in calls[1]
+        assert "--log-format" not in calls[1]
+        assert "original context" in result.stderr
+        assert "assertion might not hold" in result.stderr
+    assert "timed out after 30 seconds" in result.stderr
+    assert "retry-only failure" not in result.stderr
+    assert f"3 verified, {errors} errors, 1 time out" in result.stderr
+    assert ("inputs: x = 42" in result.stderr) == expect_model

@@ -206,6 +206,9 @@ enum VerifyCommand {
         /// Run Dafny proof analysis (`--analyze-proofs`) to warn on vacuous proofs and redundant preconditions.
         #[arg(long)]
         analyze_proofs: bool,
+        /// Save Dafny timing and solver resource counts as CSV next to each generated file.
+        #[arg(long)]
+        proof_stats: bool,
     },
     /// Inspect every top-level function and class method independently (READY vs BLOCKED).
     Inspect {
@@ -654,6 +657,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 counterexamples: None,
                 summary: false,
                 analyze_proofs: false,
+                proof_stats: false,
             }),
             VerifyCommand::Check {
                 auto,
@@ -673,6 +677,7 @@ fn execute(command: Command) -> Result<u8, String> {
                 no_counterexamples,
                 summary,
                 analyze_proofs,
+                proof_stats,
             } => verify::run_selected_check(
                 &verify::VerifyOptions {
                     paths,
@@ -692,6 +697,7 @@ fn execute(command: Command) -> Result<u8, String> {
                     },
                     summary,
                     analyze_proofs,
+                    proof_stats,
                 },
                 if python_tests {
                     verify::lower::Selection::PythonTests

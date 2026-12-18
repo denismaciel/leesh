@@ -323,6 +323,7 @@ pub struct RunDafnyOptions {
     pub timeout_seconds: Option<u64>,
     pub extract_counterexamples: bool,
     pub analyze_proofs: bool,
+    pub proof_stats: bool,
 }
 
 /// Run `dafny verify --stdin` directly on in-memory Dafny source code.
@@ -365,25 +366,33 @@ pub fn run_dafny_stdin(
 fn invoke_dafny(
     dafny_bin: &Path,
     unit: &GeneratedUnit,
-    timeout_seconds: Option<u64>,
+    opts: RunDafnyOptions,
     extract_counterexample: bool,
-    analyze_proofs: bool,
 ) -> Result<(PathBuf, std::process::Output), VerifyError> {
+    let mut cmd = Command::new(dafny_bin);
+    cmd.arg("verify");
+    if let Some(secs) = opts.timeout_seconds {
+        cmd.arg("--verification-time-limit").arg(secs.to_string());
+    }
+    if opts.analyze_proofs {
+        cmd.arg("--analyze-proofs");
+    }
+    if extract_counterexample {
+        cmd.arg("--extract-counterexample")
+            .arg("--show-snippets:false");
+    } else if opts.proof_stats {
+        // Only record the original run. A diagnostic retry has a different budget.
+        let path = std::path::absolute(unit.gen_path.with_extension("csv")).map_err(|e| {
+            VerifyError::new(format!("failed to resolve proof statistics path: {e}"))
+        })?;
+        let name = path.to_str().filter(|s| !s.contains(';')).ok_or_else(|| {
+            VerifyError::new("Dafny CSV log paths must be UTF-8 and cannot contain ';'")
+        })?;
+        cmd.arg("--log-format")
+            .arg(format!("csv;LogFileName={name}"));
+    }
     if let Some(companion) = unit.companion_path.clone() {
-        let mut cmd = Command::new(dafny_bin);
-        cmd.arg("verify");
-        // Ensure included `.dfy.gen` function/method bodies are verified alongside the companion!
         cmd.arg("--verify-included-files");
-        if let Some(secs) = timeout_seconds {
-            cmd.arg("--verification-time-limit").arg(secs.to_string());
-        }
-        if analyze_proofs {
-            cmd.arg("--analyze-proofs");
-        }
-        if extract_counterexample {
-            cmd.arg("--extract-counterexample")
-                .arg("--show-snippets:false");
-        }
         cmd.arg(&companion);
         let out = cmd.output().map_err(|e| {
             VerifyError::new(format!(
@@ -403,18 +412,6 @@ fn invoke_dafny(
         let source = std::fs::read(&unit.gen_path).map_err(|e| {
             VerifyError::new(format!("failed to read {}: {e}", unit.gen_path.display()))
         })?;
-        let mut cmd = Command::new(dafny_bin);
-        cmd.arg("verify");
-        if let Some(secs) = timeout_seconds {
-            cmd.arg("--verification-time-limit").arg(secs.to_string());
-        }
-        if analyze_proofs {
-            cmd.arg("--analyze-proofs");
-        }
-        if extract_counterexample {
-            cmd.arg("--extract-counterexample")
-                .arg("--show-snippets:false");
-        }
         let mut child = cmd
             .arg("--stdin")
             .stdin(Stdio::piped())
@@ -465,7 +462,7 @@ pub fn verify_unit(
         RunDafnyOptions {
             timeout_seconds,
             extract_counterexamples: false,
-            analyze_proofs: false,
+            ..Default::default()
         },
     )
 }
@@ -484,9 +481,58 @@ pub fn verify_unit_with_options(
         RunDafnyOptions {
             timeout_seconds,
             extract_counterexamples,
-            analyze_proofs: false,
+            ..Default::default()
         },
     )
+}
+
+fn has_proof_errors(summary: &str) -> bool {
+    summary.starts_with("Dafny program verifier finished with ")
+        && super::parse_dafny_counts(summary).1 > 0
+}
+
+fn attach_counterexamples(original: &str, retry: &str, source_map: &[Option<SourceLoc>]) -> String {
+    use std::collections::HashMap;
+
+    let mut models = HashMap::new();
+    let mut lines = retry.lines().peekable();
+    while let Some(error) = lines.next() {
+        if !error.contains("): Error: ")
+            || !lines
+                .peek()
+                .is_some_and(|line| line.trim() == "Related counterexample:")
+        {
+            continue;
+        }
+        let mut block = String::new();
+        while let Some(line) =
+            lines.next_if(|line| line.starts_with([' ', '\t']) && !line.trim().is_empty())
+        {
+            block.push_str(line);
+            block.push('\n');
+        }
+        // Identical diagnostics can refer to distinct postconditions.
+        models
+            .entry(error)
+            .and_modify(|model| *model = None)
+            .or_insert(Some(block));
+    }
+    let mut result = String::with_capacity(original.len());
+    for line in original.split_inclusive('\n') {
+        result.push_str(line);
+        let diagnostic = line.trim_end();
+        if let Some(Some(model)) = models.remove(diagnostic)
+            && original.lines().filter(|l| *l == diagnostic).count() == 1
+        {
+            if !line.ends_with('\n') {
+                result.push('\n');
+            }
+            result.push_str(&super::counterexample::format_counterexamples_in_output(
+                &model, source_map,
+            ));
+        }
+    }
+    result
 }
 
 /// Run `dafny verify` on a generated unit with full `RunDafnyOptions`
@@ -496,42 +542,32 @@ pub fn verify_unit_with_run_options(
     unit: GeneratedUnit,
     opts: RunDafnyOptions,
 ) -> Result<CheckOutcome, VerifyError> {
-    let (verified_path, output) = invoke_dafny(
-        dafny_bin,
-        &unit,
-        opts.timeout_seconds,
-        false,
-        opts.analyze_proofs,
-    )?;
+    let (verified_path, output) = invoke_dafny(dafny_bin, &unit, opts, false)?;
     let raw_combined = combine_output(&output);
     let passed = output.status.success();
 
-    let is_syntax_or_type_error = raw_combined.contains("parse errors detected")
-        || raw_combined.contains("resolution/type errors detected");
-    let is_warning_only = raw_combined.contains("Compilation failed because warnings were found");
-    let effective_raw = if !passed
-        && opts.extract_counterexamples
-        && !is_syntax_or_type_error
-        && !is_warning_only
-    {
-        let ce_timeout = Some(opts.timeout_seconds.unwrap_or(15).min(15));
-        match invoke_dafny(dafny_bin, &unit, ce_timeout, true, opts.analyze_proofs) {
-            Ok((_, ce_out)) => {
-                let ce_raw = combine_output(&ce_out);
-                if ce_raw.contains("Related counterexample:") {
-                    crate::verify::counterexample::format_counterexamples_in_output(
-                        &ce_raw,
-                        &unit.source_map,
-                    )
-                } else {
-                    raw_combined
-                }
-            }
-            Err(_) => raw_combined,
+    let summary = raw_combined
+        .lines()
+        .rev()
+        .find(|l| l.contains("Dafny program verifier finished"))
+        .or_else(|| raw_combined.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    // A counterexample run has a shorter budget and may fail on different
+    // obligations. Only take models for errors seen in the original run.
+    let mut effective_raw = raw_combined;
+    if !passed && opts.extract_counterexamples && has_proof_errors(&summary) {
+        let retry_opts = RunDafnyOptions {
+            timeout_seconds: Some(opts.timeout_seconds.unwrap_or(15).min(15)),
+            ..opts
+        };
+        if let Ok((_, retry)) = invoke_dafny(dafny_bin, &unit, retry_opts, true) {
+            effective_raw =
+                attach_counterexamples(&effective_raw, &combine_output(&retry), &unit.source_map);
         }
-    } else {
-        raw_combined
-    };
+    }
 
     let mut combined = rewrite_dafny_diagnostics(&effective_raw, &unit.gen_path, &unit.source_map);
     if let (Some(staged), Some(display)) = (&unit.companion_path, &unit.companion_display_path)
@@ -542,15 +578,6 @@ pub fn verify_unit_with_run_options(
             &display.display().to_string(),
         );
     }
-
-    let summary = combined
-        .lines()
-        .rev()
-        .find(|l| l.contains("Dafny program verifier finished"))
-        .or_else(|| combined.lines().rev().find(|l| !l.trim().is_empty()))
-        .unwrap_or("")
-        .trim()
-        .to_string();
 
     Ok(CheckOutcome {
         unit,
