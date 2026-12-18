@@ -67,10 +67,16 @@ set to false still allows individual opt-ins. Rule selection cannot turn off
 existing checks. Unknown rules are manifest errors. LIT108 needs configured
 shape boundaries, and LIT601–603 require the verified profile.
 
-LIT501, LIT502, LIT503 and LIT513 check each file independently. LIT510,
+LIT501, LIT502 and LIT503 check each file independently. LIT513 also uses
+small per-module summaries of functions returning falsy constants. LIT510,
 LIT511, LIT512 and LIT514 build a workspace reachability graph. LIT514
 uses this graph to recognize callbacks and interface implementations.
 LIT515 uses a separate attribute analysis.
+
+LIT218, LIT315 and LIT316 are individually opt-in. Enable LIT218 to require
+narrowing instead of unchecked casts to Literal types in application code.
+In tests, LIT315 detects casts that disguise a missing dependency and LIT316
+detects direct allocation of workspace classes with `__new__`.
 
 ## Choosing stricter Python checks
 

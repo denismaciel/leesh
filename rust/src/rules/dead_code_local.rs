@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::{
-    AttrRead, DeadCodeSummary, DeadDef, DeadDefKind, DeadRef, InitFieldType, ParamTypeEntry,
-    ReflectiveRead, TypeFlow, def_flags,
+    AttrRead, CallShape, DeadCodeSummary, DeadDef, DeadDefKind, DeadRef, InitFieldType,
+    MethodShape, ParamTypeEntry, ReflectiveRead, TypeFlow, def_flags,
 };
 
 const OPAQUE_DISPATCH: &[&str] = &[
@@ -525,6 +525,17 @@ enum ConstBool {
 
 fn eval_const_bool(node: &Node) -> ConstBool {
     match kind(node) {
+        "List" | "Tuple" | "Set" => {
+            let elements = items(node, "elts");
+            if elements.is_empty() {
+                ConstBool::False
+            } else if elements.iter().any(|e| kind(e) != "Starred") {
+                ConstBool::True
+            } else {
+                ConstBool::Unknown
+            }
+        }
+        "Dict" if items(node, "keys").is_empty() => ConstBool::False,
         "Constant" => match &node["value"] {
             Node::Bool(true) => ConstBool::True,
             Node::Bool(false) | Node::Null => ConstBool::False,
@@ -852,10 +863,14 @@ struct Extractor<'a> {
     defs: Vec<DeadDef>,
     refs: Vec<DeadRef>,
     attr_reads: Vec<AttrRead>,
+    method_shapes: HashMap<u32, MethodShape>,
     type_flows: Vec<TypeFlow>,
     init_fields: Vec<InitFieldType>,
     escaped_types: BTreeSet<Box<str>>,
     read_params: BTreeSet<u32>,
+    // Defer simple assignments to _ until we know whether the function reads it.
+    discarded_params: Vec<u32>,
+    reads_underscore: bool,
     top_level_names: HashSet<&'a str>,
     /// Fallback map of module-scope imports (including inside top-level `with`/`if`/`try` blocks
     /// such as Temporal's `with workflow.unsafe.imports_passed_through():`).
@@ -1614,8 +1629,11 @@ impl<'a> Extractor<'a> {
                 let ctx = kind(child(node, "ctx"));
                 if matches!(ctx, "Load" | "Del") {
                     let id = s(node, "id");
-                    if let Some(&pid) = param_map.get(id) {
-                        self.read_params.insert(pid);
+                    if ctx == "Load" {
+                        self.reads_underscore |= id == "_";
+                        if let Some(&pid) = param_map.get(id) {
+                            self.read_params.insert(pid);
+                        }
                     }
                     let shadowed = local_scopes.iter().any(|sc| sc.contains(id));
                     if !shadowed && self.marker_imports.contains(id) {
@@ -1691,6 +1709,7 @@ impl<'a> Extractor<'a> {
                             receiver_types: recv,
                             attr: attr.into(),
                             is_super: true,
+                            call: None,
                         });
                     } else {
                         let recv_info = self.resolve_expr_types(val, env);
@@ -1699,6 +1718,7 @@ impl<'a> Extractor<'a> {
                             receiver_types: recv_info.direct.into_boxed_slice(),
                             attr: attr.into(),
                             is_super: false,
+                            call: None,
                         });
                     }
                 }
@@ -1706,7 +1726,27 @@ impl<'a> Extractor<'a> {
             }
             "Call" => {
                 let func = child(node, "func");
+                let before = self.attr_reads.len();
                 self.visit_expr(owner_id, func, env, local_scopes, param_map, true);
+                // The outermost attribute is recorded after visiting its receiver.
+                if kind(func) == "Attribute"
+                    && self.attr_reads.len() > before
+                    && let Some(read) = self.attr_reads.last_mut()
+                    && !read.receiver_types.is_empty()
+                    && !read.is_super
+                    && !items(node, "args").iter().any(|v| kind(v) == "Starred")
+                    && items(node, "keywords")
+                        .iter()
+                        .all(|kw| !s(kw, "arg").is_empty())
+                {
+                    read.call = Some(Box::new(CallShape {
+                        positional: items(node, "args").len(),
+                        keywords: items(node, "keywords")
+                            .iter()
+                            .map(|kw| s(kw, "arg").into())
+                            .collect(),
+                    }));
+                }
 
                 // Check literal getattr(obj, "attr") as an attribute read.
                 if self.syms.only(func, "builtins.getattr")
@@ -1720,6 +1760,7 @@ impl<'a> Extractor<'a> {
                         receiver_types: recv.direct.into_boxed_slice(),
                         attr: attr.into(),
                         is_super: false,
+                        call: None,
                     });
                 }
 
@@ -2025,7 +2066,25 @@ impl<'a> Extractor<'a> {
             match kind(stmt) {
                 "Assign" => {
                     let val = child(stmt, "value");
-                    self.visit_expr(owner_id, val, env, local_scopes, param_map, false);
+                    if let [target] = items(stmt, "targets")
+                        && kind(target) == "Name"
+                        && s(target, "id") == "_"
+                        && !param_map.is_empty()
+                        && simple_discard(val)
+                    {
+                        // Retain ordinary references (e.g. globals) while deferring
+                        // only the decision about whether parameters were consumed.
+                        for name in walk(val) {
+                            if kind(name) == "Name"
+                                && let Some(&pid) = param_map.get(s(name, "id"))
+                            {
+                                self.discarded_params.push(pid);
+                            }
+                        }
+                        self.visit_expr(owner_id, val, env, local_scopes, &HashMap::new(), false);
+                    } else {
+                        self.visit_expr(owner_id, val, env, local_scopes, param_map, false);
+                    }
                     let val_ty = self.resolve_expr_types(val, env);
                     for target in items(stmt, "targets") {
                         self.visit_expr(owner_id, target, env, local_scopes, param_map, false);
@@ -2493,6 +2552,7 @@ impl<'a> Extractor<'a> {
                             receiver_types: cls_ty.clone().into_boxed_slice(),
                             attr: attr.into(),
                             is_super: false,
+                            call: None,
                         });
                     }
                 }
@@ -2631,6 +2691,11 @@ impl<'a> Extractor<'a> {
         };
 
         let def_id = self.alloc_id();
+        if def_kind == DeadDefKind::Method
+            && let Some(shape) = method_shape(node)
+        {
+            self.method_shapes.insert(def_id, shape);
+        }
 
         // Decorators execute at definition time (when enclosing module/class runs).
         let empty_env = HashMap::new();
@@ -2749,6 +2814,8 @@ impl<'a> Extractor<'a> {
             param_types: param_types.into_boxed_slice(),
         });
 
+        self.discarded_params.clear();
+        self.reads_underscore = false;
         let mut local_scopes = vec![local_names];
         self.visit_stmts(
             def_id,
@@ -2758,6 +2825,9 @@ impl<'a> Extractor<'a> {
             &param_map,
             in_boundary_return,
         );
+        if self.reads_underscore {
+            self.read_params.extend(&self.discarded_params);
+        }
         self.type_param_bounds.pop();
     }
 
@@ -3006,6 +3076,47 @@ fn is_from_attributes_config(stmt: &Node) -> bool {
     }
 }
 
+/// Keep decorated, variadic and nonstandard methods conservative.
+fn method_shape(node: &Node) -> Option<MethodShape> {
+    let args = child(node, "args");
+    let posonly = items(args, "posonlyargs").len();
+    let positional = posonly + items(args, "args").len();
+    if positional == 0
+        || !items(node, "decorator_list").is_empty()
+        || !child(args, "vararg").is_null()
+        || !child(args, "kwarg").is_null()
+    {
+        return None;
+    }
+    let params = parameters(node);
+    if s(params[0], "arg") != "self"
+        || params[1..]
+            .iter()
+            .any(|p| matches!(s(p, "arg"), "self" | "cls"))
+    {
+        return None;
+    }
+    Some(MethodShape {
+        positional_only: posonly.saturating_sub(1),
+        positional: positional - 1,
+        required_positional: (positional - 1).saturating_sub(items(args, "defaults").len()),
+        required_keywords: items(args, "kw_defaults")
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_null())
+            .map(|(i, _)| positional - 1 + i)
+            .collect(),
+    })
+}
+
+fn simple_discard(node: &Node) -> bool {
+    match kind(node) {
+        "Name" => true,
+        "Tuple" | "List" => items(node, "elts").iter().all(simple_discard),
+        _ => false,
+    }
+}
+
 fn mentions_name(node: &Node, id: &str) -> bool {
     if node.is_null() {
         return false;
@@ -3180,10 +3291,13 @@ fn extract_summary(
         defs: Vec::new(),
         refs: Vec::new(),
         attr_reads: Vec::new(),
+        method_shapes: HashMap::new(),
         type_flows: Vec::new(),
         init_fields: Vec::new(),
         escaped_types: BTreeSet::new(),
         read_params: BTreeSet::new(),
+        discarded_params: Vec::new(),
+        reads_underscore: false,
         top_level_names,
         module_imports,
         class_field_types: HashMap::new(),
@@ -3459,6 +3573,7 @@ fn extract_summary(
         defs: ex.defs.into_boxed_slice(),
         refs: ex.refs.into_boxed_slice(),
         attr_reads: ex.attr_reads.into_boxed_slice(),
+        method_shapes: ex.method_shapes,
         type_flows: ex.type_flows.into_boxed_slice(),
         init_fields: ex.init_fields.into_boxed_slice(),
         escaped_types: ex.escaped_types.into_iter().collect(),

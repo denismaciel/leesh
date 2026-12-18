@@ -151,3 +151,48 @@ def test_unused_parameters_keep_cross_file_callback_exemptions(project: Project)
         }
     )
     assert project.codes(SERVICE) == ["LIT514", "LIT513"]
+
+
+def test_contract_escape_checks_are_individually_opt_in(project: Project) -> None:
+    project.write(
+        {
+            CORE: """
+from typing import Literal
+Region = Literal["us","eu"]
+class Client: pass
+""",
+            SERVICE: """
+from typing import cast as narrow, Literal
+from example.domains.orders.core import Region as Market
+
+def read(value: str):
+    return narrow("Market", value), narrow(Literal["us"],value), narrow(str,value)
+""",
+            "tests/test_orders.py": """
+from typing import Any, cast
+from example.domains.orders.core import Client
+class Value:
+    def __new__(cls):
+        return object.__new__(cls)
+
+def test_factory():
+    cast("Any", None)
+    cast(Client,None)
+    cast(Client | None,None)
+    cast(Any,Client())
+    Client.__new__(Client)
+    object.__new__(Client)
+    object.__new__(object)
+""",
+        }
+    )
+    path = "tests/test_orders.py"
+    assert project.codes(path) == []
+    assert project.codes(SERVICE) == []
+    for code, expected in (("LIT315", ["Any", "Client"]), ("LIT316", ["Client", "Client"])):
+        project.manifest(f'[rules]\nenable = ["{code}"]\n')
+        assert [f.target for f in project.findings(path)] == expected
+        assert project.codes(SERVICE) == []
+    project.manifest('[rules]\nenable = ["LIT218"]\n')
+    assert [f.target for f in project.findings(SERVICE)] == ["Region", "Literal"]
+    assert project.codes(path) == []
