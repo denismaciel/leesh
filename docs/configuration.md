@@ -49,6 +49,24 @@ Kinds:
   modules (LIT103).
 - `library`: anything else.
 
+## Enabling individual checks
+
+Use rule codes or names to add checks to the defaults and enabled workspace
+groups. For example, to require keyword-only calls for ambiguous arguments
+and dataclass fields and detect unread private attributes, use
+
+```toml
+[rules]
+enable = ["LIT407", "positional-record", "LIT515"]
+```
+
+This leaves slots and the rest of the dead-code analysis optional.
+`--dead-code` still enables the entire dead-code group. Selecting LIT307,
+LIT309 or LIT404 also enables that rule's optional stricter checks. A group
+set to false still allows individual opt-ins. Rule selection cannot turn off
+existing checks. Unknown rules are manifest errors. LIT108 needs configured
+shape boundaries, and LIT601–603 require the verified profile.
+
 ## Choosing stricter Python checks
 
 The five switches below are independent. Each works with either value of

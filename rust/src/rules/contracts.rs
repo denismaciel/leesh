@@ -337,10 +337,14 @@ fn record(
         if !is_record
             && flag("slots") != Some(true)
             && !items(cls, "body").iter().any(|n| {
-                (kind(n) == "Assign"
-                    && items(n, "targets")
-                        .iter()
-                        .any(|t| s(t, "id") == "__slots__"))
+                // functools.cached_property writes to the instance dictionary.
+                items(n, "decorator_list")
+                    .iter()
+                    .any(|d| syms.only(d, "functools.cached_property"))
+                    || (kind(n) == "Assign"
+                        && items(n, "targets")
+                            .iter()
+                            .any(|t| s(t, "id") == "__slots__"))
                     || (kind(n) == "AnnAssign"
                         && s(child(n, "target"), "id") == "__slots__"
                         && !child(n, "value").is_null())

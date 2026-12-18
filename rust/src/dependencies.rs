@@ -317,7 +317,8 @@ pub fn check(source_idx: usize, file: &Source, ws: &Workspace) -> Vec<Finding> {
         && file.package.is_some()
         && !(allowed.is_none() && file.layer() == "test");
     let owner = file.module.as_deref().and_then(domain);
-    let check_unit_test = ws.strict && file.layer_name() == "test";
+    let check_unit_test =
+        (ws.strict || ws.policy.extra_rules.contains("LIT309")) && file.layer_name() == "test";
 
     if check_layer || owner.is_some() || check_unit_test {
         let mut checked_targets: HashSet<usize> = HashSet::new();

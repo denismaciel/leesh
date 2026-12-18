@@ -135,7 +135,7 @@ pub(super) fn check(
     let check_broad_except = !file.has_layer(&["boundary", "router", "test", "marker"]);
     let check_duck_typing = file.has_layer(&["core", "shell"]);
     let check_test_sleep = file.has_layer(&["test"]);
-    let check_core_raises = strict_mode && core;
+    let check_core_raises = (strict_mode || policy.extra_rules.contains("LIT405")) && core;
 
     let mut post_init: Option<HashSet<usize>> = None;
 
@@ -159,7 +159,7 @@ pub(super) fn check(
                 );
             }
 
-            if check_broad_except && policy.python_quality && k == "withitem" {
+            if check_broad_except && policy.broad_suppress && k == "withitem" {
                 let call = child(n, "context_expr");
                 if kind(call) == "Call"
                     && file
@@ -244,7 +244,7 @@ pub(super) fn check(
                             s(n, "name")
                         ),
                     );
-                } else if strict_mode
+                } else if (strict_mode || policy.extra_rules.contains("LIT404"))
                     && (is_dataclass(n, file.symbols) || is_named_tuple(n, file.symbols))
                 {
                     for stmt in items(n, "body") {
@@ -290,7 +290,7 @@ pub(super) fn check(
     }
 
     // LIT406: explicit-arguments (opt-in via workspace.strict)
-    if strict_mode && inner {
+    if (strict_mode || policy.extra_rules.contains("LIT406")) && inner {
         visit_explicit(file, file.tree, false, false, out);
     }
 }

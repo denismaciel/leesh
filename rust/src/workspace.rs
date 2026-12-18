@@ -58,10 +58,15 @@ pub struct AllowedDependency {
 }
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
+    pub extra_rules: BTreeSet<String>,
+    // Some passes produce several diagnostics. Suppress unrequested siblings
+    // before applying ignores or the baseline, never default rules.
+    pub inactive_rules: BTreeSet<&'static str>,
     pub verified: bool,
     pub typing: bool,
     pub domain_modeling: bool,
     pub python_quality: bool,
+    pub broad_suppress: bool,
     pub immutable_signatures: bool,
     pub record_style: bool,
 
@@ -179,6 +184,7 @@ pub struct Workspace {
     pub dependency_override_budget: usize,
     pub strict: bool,
     pub dead_code: bool,
+    pub unread: bool,
     pub dead_code_entrypoints: Vec<String>,
     pub dead_code_keep: Vec<DeadCodeKeep>,
     /// Globs (relative to the workspace root) of generated modules, besides marked headers.
@@ -466,6 +472,23 @@ fn today_utc() -> String {
 fn default<'a>(v: &'a Value, key: &str, d: &'a Value) -> &'a Value {
     v.get(key).unwrap_or(d)
 }
+fn enable_selected(
+    selected: &BTreeSet<String>,
+    group: &[&'static str],
+    inactive: &mut BTreeSet<&'static str>,
+) -> bool {
+    if !group.iter().any(|code| selected.contains(*code)) {
+        return false;
+    }
+    inactive.extend(
+        group
+            .iter()
+            .copied()
+            .filter(|code| !selected.contains(*code)),
+    );
+    true
+}
+
 fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
     let mut custom = BTreeMap::from([(
         "integration_test".into(),
@@ -679,7 +702,24 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
         Some(v) if v.as_str() == Some("verified") => true,
         Some(_) => return Err("workspace.profile must be \"verified\"".into()),
     };
-    let enabled = |key: &str| {
+    keys(&raw["rules"], &["enable"], "rules")?;
+    let mut extra_rules = BTreeSet::new();
+    for name in list(&raw["rules"]["enable"], "rules.enable")? {
+        let rule = crate::reporting::rule(&name)
+            .ok_or_else(|| format!("rules.enable names unknown rule {name}"))?;
+        match rule.code.as_str() {
+            "LIT108" if raw["shape_boundaries"].is_null() => {
+                return Err("LIT108 requires [shape_boundaries]".into());
+            }
+            "LIT601" | "LIT602" | "LIT603" if !verified => {
+                return Err(format!("{} requires the verified profile", rule.code));
+            }
+            _ => {}
+        }
+        extra_rules.insert(rule.code.clone());
+    }
+    let mut inactive_rules = BTreeSet::new();
+    let mut enabled = |key: &str, codes: &[&'static str]| {
         if verified && key != "record_style" {
             if w.get(key).is_some_and(|v| v.as_bool() != Some(true)) {
                 return Err(format!(
@@ -688,18 +728,38 @@ fn policy(raw: &Value, w: &Value, d: &Value) -> Result<Policy, String> {
             }
             return Ok(true);
         }
-        w.get(key).map_or(Ok(false), |v| {
+        let group = w.get(key).map_or(Ok(false), |v| {
             v.as_bool()
                 .ok_or_else(|| format!("workspace.{key} must be true or false"))
-        })
+        })?;
+        Ok::<bool, String>(group || enable_selected(&extra_rules, codes, &mut inactive_rules))
     };
+    let typing = enabled(
+        "strict_typing",
+        &["LIT210", "LIT211", "LIT212", "LIT216", "LIT217"],
+    )?;
+    let domain_modeling = enabled(
+        "domain_modeling",
+        &["LIT407", "LIT409", "LIT411", "LIT412", "LIT413"],
+    )?;
+    let immutable_signatures = enabled("immutable_signatures", &["LIT213", "LIT214", "LIT215"])?;
+    let record_style = enabled("record_style", &["LIT408", "LIT410"])?;
+    let python_quality = enabled(
+        "python_quality",
+        &["LIT310", "LIT311", "LIT312", "LIT313", "LIT314"],
+    )?;
     Ok(Policy {
         verified,
-        typing: enabled("strict_typing")?,
-        domain_modeling: enabled("domain_modeling")?,
-        python_quality: enabled("python_quality")?,
-        immutable_signatures: enabled("immutable_signatures")?,
-        record_style: enabled("record_style")?,
+        typing,
+        domain_modeling,
+        python_quality,
+        immutable_signatures,
+        record_style,
+        broad_suppress: verified
+            || w["python_quality"].as_bool().unwrap_or(false)
+            || extra_rules.contains("LIT307"),
+        extra_rules,
+        inactive_rules,
 
         layer_dependencies: maps.remove(0),
         forbidden_imports: maps.remove(0),
@@ -1605,6 +1665,7 @@ fn load_impl(
             "dead_code",
             "verify",
             "shape_boundaries",
+            "rules",
         ],
         "manifest",
     )?;
@@ -1640,7 +1701,18 @@ fn load_impl(
         v.as_bool()
             .ok_or_else(|| "workspace.dead_code must be true or false".to_owned())
     })?;
-    let dead_code = dead_code_override.unwrap_or(manifest_dead_code);
+    let d: Value = serde_json::from_str(DEFAULTS).unwrap();
+    let mut policy = policy(&raw, w, &d)?;
+    let dead_code = dead_code_override.unwrap_or(manifest_dead_code)
+        || enable_selected(
+            &policy.extra_rules,
+            &[
+                "LIT501", "LIT502", "LIT503", "LIT510", "LIT511", "LIT512", "LIT513", "LIT514",
+            ],
+            &mut policy.inactive_rules,
+        );
+    let unread =
+        dead_code_override.unwrap_or(manifest_dead_code) || policy.extra_rules.contains("LIT515");
     let dc = &raw["dead_code"];
     keys(
         dc,
@@ -1714,8 +1786,6 @@ fn load_impl(
     if projects.is_empty() {
         return Err(format!("no pyproject.toml found under {}", root.display()));
     }
-    let d: Value = serde_json::from_str(DEFAULTS).unwrap();
-    let policy = policy(&raw, w, &d)?;
     let names: Vec<String> = LAYERS
         .iter()
         .map(|s| s.to_string())
@@ -2059,6 +2129,7 @@ fn load_impl(
         )?,
         strict,
         dead_code,
+        unread,
         dead_code_entrypoints,
         dead_code_keep,
         dead_code_generated,
@@ -2146,9 +2217,7 @@ fn load_impl(
             let init_imports = extract_init_imports(&tree, package.as_deref());
             let all_imports = extract_all_imports(&nodes, package.as_deref());
             let module_names = Box::new(crate::members::extract(&tree, &nodes, package.as_deref()));
-            let unread = ws
-                .dead_code
-                .then(|| Box::new(crate::unread::extract(&tree)));
+            let unread = ws.unread.then(|| Box::new(crate::unread::extract(&tree)));
             let shapes = match (&ws.shape_boundaries, module.as_deref()) {
                 (Some(cfg), Some(m)) => Some(Box::new(crate::shapes::extract(
                     &tree,

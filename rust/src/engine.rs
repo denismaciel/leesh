@@ -84,14 +84,20 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
         found.append(&mut chunk);
     }
     if w.dead_code {
-        let (mut dc_findings, dc_manifest_problems) = crate::dead_code::check(w);
-        dc_findings.extend(crate::unread::check(w));
+        let (dc_findings, dc_manifest_problems) = crate::dead_code::check(w);
         problems.extend(dc_manifest_problems);
         for f in dc_findings {
             if selected_path(&w.root.join(&f.filename)) {
                 found.push(f);
             }
         }
+    }
+    if w.unread {
+        found.extend(
+            crate::unread::check(w)
+                .into_iter()
+                .filter(|f| selected_path(&w.root.join(&f.filename))),
+        );
     }
     for f in crate::shapes::check(w) {
         if selected_path(&w.root.join(&f.filename)) {
@@ -105,6 +111,9 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
             .filter(|s| s.layer() == "core" && selected_path(&s.path))
             .collect::<Vec<_>>();
         found.extend(crate::verify::profile::check(&w.root, &sources));
+    }
+    if !w.policy.inactive_rules.is_empty() {
+        found.retain(|f| !w.policy.inactive_rules.contains(f.code.as_str()));
     }
     sort(&mut found);
     let mut ignores = Vec::new();

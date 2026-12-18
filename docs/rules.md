@@ -621,7 +621,7 @@ Opt in with `workspace.domain_modeling`. Replace tuple[bool, T | None] with dist
 
 `unslotted-record`: A core dataclass omits slots.
 
-Opt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary.
+Opt in with `workspace.record_style`. Use dataclass(slots=True) for records that do not need an instance dictionary. Leesh skips classes with a method decorated by `functools.cached_property`, which stores its result in that dictionary.
 
 ### LIT411
 
