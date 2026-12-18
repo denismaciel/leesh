@@ -738,9 +738,14 @@ fn visit_explicit(
                         continue;
                     }
                     let ann = child(stmt, "annotation");
-                    if kind(ann) == "Subscript"
-                        && file.symbols.only(child(ann, "value"), "typing.ClassVar")
-                    {
+                    let class_var_target = if kind(ann) == "Subscript" {
+                        child(ann, "value")
+                    } else {
+                        ann
+                    };
+                    if file.symbols.any(class_var_target, |v| {
+                        matches!(v, "typing.ClassVar" | "typing_extensions.ClassVar")
+                    }) {
                         continue;
                     }
                     if field_has_default(child(stmt, "value"), file.symbols) {
@@ -814,5 +819,55 @@ fn visit_explicit(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    #[test]
+    fn lit406_exempts_unsubscripted_classvar() {
+        let src = "\
+from dataclasses import dataclass
+from typing import ClassVar
+
+@dataclass(frozen=True)
+class Rec:
+    TAG: ClassVar = 'v1'
+    COUNT: ClassVar[int] = 1
+    bad: int = 2
+";
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: "core".into(),
+            name: "core".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("core.py"),
+            filename: "core.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let mut out = Vec::new();
+        visit_explicit(&file, &tree, false, false, &mut out);
+        assert_eq!(
+            out.into_iter()
+                .map(|f| (f.code, f.line))
+                .collect::<Vec<_>>(),
+            vec![("LIT406".into(), 8)]
+        );
     }
 }

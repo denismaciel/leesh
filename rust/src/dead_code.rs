@@ -91,6 +91,7 @@ struct NodeMeta {
     def_idx: Option<usize>,
 }
 
+type FieldCache = HashMap<usize, std::rc::Rc<Vec<(String, Vec<usize>)>>>;
 type InitFieldMap = HashMap<String, (Vec<Box<str>>, Vec<Box<str>>)>;
 
 #[derive(Default)]
@@ -405,9 +406,9 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                 };
                 let b_pyd = base_info.is_pydantic;
                 let b_orm = base_info.is_orm;
-                let b_proto = base_info.is_protocol;
                 let b_enum = base_info.is_enum;
                 let b_exc = base_info.is_exception;
+                let b_td = base_info.is_typed_dict;
                 let b_3p = base_info.has_third_party_base;
                 let b_methods: Vec<String> = base_info.all_method_names.iter().cloned().collect();
                 let b_members: Vec<String> = base_info.all_member_names.iter().cloned().collect();
@@ -422,16 +423,16 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                     cinfo.is_orm = true;
                     changed = true;
                 }
-                if b_proto && !cinfo.is_protocol {
-                    cinfo.is_protocol = true;
-                    changed = true;
-                }
                 if b_enum && !cinfo.is_enum {
                     cinfo.is_enum = true;
                     changed = true;
                 }
                 if b_exc && !cinfo.is_exception {
                     cinfo.is_exception = true;
+                    changed = true;
+                }
+                if b_td && !cinfo.is_typed_dict {
+                    cinfo.is_typed_dict = true;
                     changed = true;
                 }
                 if b_3p && !cinfo.has_third_party_base {
@@ -497,6 +498,8 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     let mut escaped_classes: HashSet<usize> = HashSet::new();
     let mut wired_protocols: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut owner_unknown_attrs: HashMap<usize, Vec<String>> = HashMap::new();
+    // Workspace classes each source refers to by name (imports, annotations, calls).
+    let mut src_class_refs: Vec<HashSet<usize>> = vec![HashSet::new(); w.sources.len()];
 
     for (src_idx, src) in w.sources.iter().enumerate() {
         let Some(sum) = summary_of(src) else {
@@ -562,13 +565,34 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             }
         }
 
+        // A module that reads its own namespace may use every name it imports.
+        if sum.reads_module_namespace {
+            for imp in &src.top_imports {
+                let target = match imp.member.as_deref() {
+                    Some(member) if imp.is_from => format!("{}.{member}", imp.module),
+                    _ => imp.module.to_string(),
+                };
+                for tid in resolve_symbol(src_idx, &target) {
+                    adj[init_nid].push(tid);
+                }
+            }
+        }
+
         let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
         for def in &sum.defs {
             if def.parent_id == 0 {
                 let nid = local_to_node[src_idx][&def.local_id];
                 by_name.entry(&def.name).or_default().push(nid);
 
-                if (def.flags & def_flags::HAS_REG_DECORATOR) != 0 {
+                // Mapped classes and metadata-registered tables/sequences define the schema
+                // (`Base.metadata`), which migrations and `create_all` read.
+                let in_metadata = (def.flags & def_flags::IN_ORM_METADATA) != 0
+                    || (def.kind == DeadDefKind::Class
+                        && classes.get(&nid).is_some_and(|c| c.is_orm));
+                if (def.flags & def_flags::HAS_REG_DECORATOR) != 0
+                    || sum.reads_module_namespace
+                    || in_metadata
+                {
                     adj[init_nid].push(nid);
                 }
                 if def.kind == DeadDefKind::Reexport
@@ -602,7 +626,14 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                         || (cinfo.is_enum && def.kind == DeadDefKind::Field)
                         || (cinfo.has_third_party_base
                             && matches!(def.kind, DeadDefKind::Method | DeadDefKind::Property)
-                            && !def.name.starts_with('_'));
+                            && !def.name.starts_with('_'))
+                        // `@override` of a method no workspace base defines overrides a
+                        // third-party hook (even a private or classmethod one), which that
+                        // library calls.
+                        || ((def.flags & def_flags::IS_OVERRIDE) != 0
+                            && cinfo.workspace_bases.iter().all(|&bid| {
+                                lookup_class_member(&classes, bid, &def.name).is_empty()
+                            }));
                     if keep_with_class {
                         adj[parent_nid].push(nid);
                     }
@@ -643,6 +674,9 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             let owner_nid = local_to_node[src_idx][&r.owner_id];
             let targets = resolve_symbol(src_idx, &r.target);
             for tid in targets {
+                if classes.contains_key(&tid) {
+                    src_class_refs[src_idx].insert(tid);
+                }
                 if tid != owner_nid {
                     adj[owner_nid].push(tid);
                     link_target_module(
@@ -710,6 +744,16 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             }
         }
 
+        for raw_ty in &sum.any_casts {
+            for cid in resolve_type_to_classes(src_idx, raw_ty) {
+                if let Some(cinfo) = classes.get(&cid) {
+                    for mids in cinfo.members.values() {
+                        adj[cid].extend(mids.iter().copied());
+                    }
+                }
+            }
+        }
+
         for raw_ty in &sum.escaped_types {
             for cid in resolve_type_to_classes(src_idx, raw_ty) {
                 escaped_classes.insert(cid);
@@ -760,12 +804,206 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             } else {
                 resolve_type_to_classes(src_idx, &tf.to_type)
             };
+            // A value of class F flowing where T is expected: F's members stand in for T's,
+            // whether T is a Protocol or a concrete class (duck-typed fakes and adapters).
             for &tcid in &to_cids {
-                if classes.get(&tcid).is_some_and(|c| c.is_protocol) {
+                if classes.contains_key(&tcid) {
                     for &fcid in &from_cids {
-                        if fcid != tcid && classes.get(&fcid).is_some_and(|c| !c.is_protocol) {
+                        if fcid != tcid && classes.contains_key(&fcid) {
                             wired_protocols.entry(tcid).or_default().insert(fcid);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // `Model.model_validate(obj, from_attributes=True)` reads, by name, every field of `Model`
+    // and of the models nested in it on `obj` (whose type is often unknown here): record those
+    // names as attribute reads of unknown receiver type in the calling definition.
+    let from_attributes_class = |cid: usize| -> bool {
+        let mut stack = vec![cid];
+        let mut seen = HashSet::new();
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            if get_def(c).is_some_and(|d| (d.flags & def_flags::FROM_ATTRIBUTES) != 0) {
+                return true;
+            }
+            if let Some(info) = classes.get(&c) {
+                stack.extend(&info.workspace_bases);
+            }
+        }
+        false
+    };
+    // Model field `(name, nested model classes)` pairs, own and inherited.
+    let model_fields_cache: std::cell::RefCell<FieldCache> = Default::default();
+    let model_fields = |cid: usize| -> std::rc::Rc<Vec<(String, Vec<usize>)>> {
+        if let Some(hit) = model_fields_cache.borrow().get(&cid) {
+            return hit.clone();
+        }
+        let mut out = Vec::new();
+        let mut hierarchy = vec![cid];
+        let mut seen = HashSet::new();
+        while let Some(c) = hierarchy.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            let Some(info) = classes.get(&c) else {
+                continue;
+            };
+            hierarchy.extend(&info.workspace_bases);
+            for mids in info.members.values() {
+                for &mid in mids {
+                    let Some(def) = get_def(mid).filter(|d| d.kind == DeadDefKind::Field) else {
+                        continue;
+                    };
+                    let nested: Vec<usize> = def
+                        .value_types
+                        .iter()
+                        .chain(&def.elem_types)
+                        .flat_map(|t| resolve_type_to_classes(info.source_idx, t))
+                        .filter(|n| classes.get(n).is_some_and(|ci| ci.is_pydantic))
+                        .collect();
+                    let mut nested = nested;
+                    nested.sort_unstable();
+                    nested.dedup();
+                    out.push((def.name.to_string(), nested));
+                }
+            }
+        }
+        let out = std::rc::Rc::new(out);
+        model_fields_cache.borrow_mut().insert(cid, out.clone());
+        out
+    };
+    // Classes a source member's value may have (field annotation, property/method return).
+    let member_value_classes = |cid: usize, name: &str| -> Vec<usize> {
+        let mut out = Vec::new();
+        for mid in lookup_class_member(&classes, cid, name) {
+            if let Some(def) = get_def(mid) {
+                let src = nodes[mid].source_idx;
+                for t in def
+                    .value_types
+                    .iter()
+                    .chain(&def.elem_types)
+                    .chain(&def.return_types)
+                {
+                    out.extend(resolve_type_to_classes(src, t));
+                }
+            }
+        }
+        for (fsrc, t, _) in lookup_init_field_types(&classes, cid, name) {
+            out.extend(resolve_type_to_classes(fsrc, &t));
+        }
+        out
+    };
+    for (src_idx, src) in w.sources.iter().enumerate() {
+        let Some(sum) = summary_of(src) else {
+            continue;
+        };
+        for rr in &sum.reflective_reads {
+            let owner_nid = local_to_node[src_idx][&rr.owner_id];
+            let source_cids: Vec<usize> = rr
+                .source_types
+                .iter()
+                .flat_map(|t| resolve_type_to_classes(src_idx, t))
+                .collect();
+            // Work list of (model class, classes of the value it is built from; empty = unknown).
+            let models: Vec<usize> = rr
+                .model_types
+                .iter()
+                .flat_map(|t| resolve_type_to_classes(src_idx, t))
+                .collect();
+            if !models
+                .iter()
+                .any(|c| classes.get(c).is_some_and(|ci| ci.is_pydantic))
+            {
+                // Not a workspace Pydantic model: any field of the source may be read.
+                escaped_classes.extend(source_cids.iter().copied());
+            }
+            let mut work: Vec<(usize, Vec<usize>)> = models
+                .into_iter()
+                .filter(|&c| {
+                    classes.get(&c).is_some_and(|ci| ci.is_pydantic)
+                        && (rr.explicit || from_attributes_class(c))
+                })
+                .map(|c| (c, source_cids.clone()))
+                .collect();
+            // Fixpoint over (model, source classes): a model is re-processed only for source
+            // classes it has not seen, so recursive models terminate.
+            let mut seen_sources: HashMap<usize, HashSet<usize>> = HashMap::new();
+            let mut unknown_models: HashSet<usize> = HashSet::new();
+            let mut by_name: Vec<String> = Vec::new();
+            while let Some((model, sources)) = work.pop() {
+                let fresh: Vec<usize> = if sources.is_empty() {
+                    if !unknown_models.insert(model) {
+                        continue;
+                    }
+                    Vec::new()
+                } else {
+                    let seen = seen_sources.entry(model).or_default();
+                    let fresh: Vec<usize> =
+                        sources.into_iter().filter(|&c| seen.insert(c)).collect();
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    fresh
+                };
+                for (name, nested) in model_fields(model).iter() {
+                    if fresh.is_empty() {
+                        by_name.push(name.clone());
+                        for &n in nested {
+                            work.push((n, Vec::new()));
+                        }
+                        continue;
+                    }
+                    let mut next_sources = Vec::new();
+                    for &sc in &fresh {
+                        link_class_member(&classes, owner_nid, sc, name, &mut adj);
+                        if !nested.is_empty() {
+                            next_sources.extend(member_value_classes(sc, name));
+                        }
+                    }
+                    next_sources.sort_unstable();
+                    next_sources.dedup();
+                    for &n in nested {
+                        work.push((n, next_sources.clone()));
+                    }
+                }
+            }
+            if !by_name.is_empty() {
+                owner_unknown_attrs
+                    .entry(owner_nid)
+                    .or_default()
+                    .extend(by_name);
+            }
+        }
+    }
+
+    // `[dead_code].serialized`: classes (or every class of the modules) that are serialized or
+    // public contracts, so their fields escape.
+    for spec in &w.dead_code_serialized {
+        let matched =
+            resolve_entrypoint_spec(w, &mod_lookup, &mod_init_node, &top_defs, &classes, spec);
+        if matched.is_empty() {
+            manifest_problems.push(finding_at(
+                &manifest_name,
+                1,
+                0,
+                "LIT003",
+                format!("dead_code.serialized matches no workspace class or module: {spec}"),
+                None,
+            ));
+        }
+        for nid in matched {
+            if classes.contains_key(&nid) {
+                escaped_classes.insert(nid);
+            } else if get_def(nid).is_none() && !spec.contains(':') {
+                let src = nodes[nid].source_idx;
+                for (&cid, info) in &classes {
+                    if info.source_idx == src {
+                        escaped_classes.insert(cid);
                     }
                 }
             }
@@ -790,6 +1028,12 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             let Some(cinfo) = classes.get(&cid) else {
                 continue;
             };
+            for &bid in &cinfo.workspace_bases {
+                escaped_classes.insert(bid);
+                if !expanded.contains(&bid) {
+                    escape_queue.push_back(bid);
+                }
+            }
             let c_src = cinfo.source_idx;
             for mids in cinfo.members.values() {
                 for &mid in mids {
@@ -833,11 +1077,34 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         }
     }
 
+    let generated: Vec<bool> = w
+        .sources
+        .iter()
+        .map(|src| {
+            summary_of(src).is_some_and(|s| s.is_generated)
+                || w.dead_code_generated
+                    .iter()
+                    .any(|g| crate::workspace::matches_glob(&src.filename, g))
+        })
+        .collect();
+
     for (src_idx, src) in w.sources.iter().enumerate() {
         let Some(sum) = summary_of(src) else {
             continue;
         };
         let init_nid = mod_init_node[src_idx];
+
+        // Generated modules are regenerated, not edited: everything they define is a root, so
+        // what they use stays live and nothing inside them is reported.
+        if generated[src_idx] && !is_test_source(src) {
+            prod_roots.push(init_nid);
+            for def in &sum.defs {
+                if def.kind != DeadDefKind::Param {
+                    prod_roots.push(local_to_node[src_idx][&def.local_id]);
+                }
+            }
+            continue;
+        }
 
         if is_test_source(src) {
             let is_plugin = pytest_plugin_srcs.contains(&src_idx);
@@ -945,6 +1212,51 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         }
     }
 
+    // Dotted names and `module:attr` specs in text references (Makefiles, YAML, scripts outside
+    // the workspace) are production roots when they name a workspace module or symbol.
+    for path in &w.dead_code_text_refs.paths {
+        let spec = if path.contains(':') {
+            path.clone()
+        } else {
+            let parts: Vec<&str> = path.split('.').collect();
+            let Some(split) = (1..=parts.len())
+                .rev()
+                .find(|&n| mod_lookup.contains_key(&parts[..n].join(".")))
+            else {
+                continue;
+            };
+            let module = parts[..split].join(".");
+            match (parts.get(split), parts.get(split + 1)) {
+                (Some(attr), Some(member)) => {
+                    let member_spec = format!("{module}:{attr}.{member}");
+                    let found = resolve_entrypoint_spec(
+                        w,
+                        &mod_lookup,
+                        &mod_init_node,
+                        &top_defs,
+                        &classes,
+                        &member_spec,
+                    );
+                    if !found.is_empty() {
+                        prod_roots.extend(found);
+                        continue;
+                    }
+                    format!("{module}:{attr}")
+                }
+                (Some(attr), None) => format!("{module}:{attr}"),
+                _ => module,
+            }
+        };
+        prod_roots.extend(resolve_entrypoint_spec(
+            w,
+            &mod_lookup,
+            &mod_init_node,
+            &top_defs,
+            &classes,
+            &spec,
+        ));
+    }
+
     for k in &w.dead_code_keep {
         for sym in &k.symbols {
             let matched =
@@ -968,7 +1280,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     }
 
     // 5. Run Two-Pass Reachability with dynamic Protocol & Subclass dispatch fixed-point.
-    let (prod_live, prod_proto_constrained) = run_reachability(
+    let prod_reach = run_reachability(
         w,
         &nodes,
         &mod_init_node,
@@ -977,13 +1289,14 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &subclasses_of,
         &wired_protocols,
         &owner_unknown_attrs,
+        &src_class_refs,
         &prod_roots,
         true,
     );
 
     let mut all_roots = prod_roots.clone();
     all_roots.extend(&test_roots);
-    let (all_live, all_proto_constrained) = run_reachability(
+    let all_reach = run_reachability(
         w,
         &nodes,
         &mod_init_node,
@@ -992,11 +1305,103 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &subclasses_of,
         &wired_protocols,
         &owner_unknown_attrs,
+        &src_class_refs,
         &all_roots,
         false,
     );
+    let prod_live = &prod_reach.live;
+    let all_live = &all_reach.live;
 
-    let mut unknown_attr_reads: HashSet<String> = HashSet::new();
+    // Dead referrers of dead nodes, to name the dead code that still uses a finding.
+    let mut dead_referrers: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (u, targets) in adj.iter().enumerate() {
+        if prod_live[u] {
+            continue;
+        }
+        for &v in targets {
+            if v != u && !prod_live[v] {
+                dead_referrers.entry(v).or_default().push(u);
+            }
+        }
+    }
+    let describe = |nid: usize| -> String {
+        let src = &w.sources[nodes[nid].source_idx];
+        match get_def(nid) {
+            None => format!(
+                "module '{}'",
+                source_mod_names[nodes[nid].source_idx]
+                    .as_deref()
+                    .unwrap_or(&src.filename)
+            ),
+            Some(d) => {
+                let parent = (d.parent_id != 0)
+                    .then(|| local_to_node[nodes[nid].source_idx].get(&d.parent_id))
+                    .flatten()
+                    .and_then(|&p| get_def(p));
+                match parent {
+                    Some(p) => format!("'{}.{}' ({}:{})", p.name, d.name, src.filename, d.line),
+                    None => format!("'{}' ({}:{})", d.name, src.filename, d.line),
+                }
+            }
+        }
+    };
+    // Why a reported production definition is dead: the test code that reaches it, or the dead
+    // code that still refers to it.
+    let explain = |nid: usize| -> Option<String> {
+        if all_live[nid] {
+            let mut cur = nid;
+            let mut by_name: Option<usize> = None;
+            for _ in 0..512 {
+                let (Pred::Node(p) | Pred::ByName(p)) = all_reach.pred[cur] else {
+                    break;
+                };
+                if matches!(all_reach.pred[cur], Pred::ByName(_)) && by_name.is_none() {
+                    by_name = Some(p);
+                }
+                if is_test_source(&w.sources[nodes[p].source_idx]) {
+                    let mut reason = format!("reached from test code {}", describe(p));
+                    if let Some(reader) = by_name {
+                        reason.push_str(&format!(
+                            " through a by-name match: {} reads an attribute of that name on a value of unknown type",
+                            describe(reader)
+                        ));
+                    }
+                    return Some(reason);
+                }
+                cur = p;
+            }
+            return None;
+        }
+        let meta = nodes[nid];
+        let own_local = get_def(nid).map(|d| d.local_id);
+        let inside = |r: usize| {
+            nodes[r].source_idx == meta.source_idx
+                && get_def(r).is_some_and(|d| Some(d.parent_id) == own_local)
+        };
+        let referrers = dead_referrers.get(&nid)?;
+        let pick = referrers
+            .iter()
+            .copied()
+            .filter(|&r| !inside(r))
+            .min_by_key(|&r| is_test_source(&w.sources[nodes[r].source_idx]))?;
+        Some(format!("only used by dead code: {}", describe(pick)))
+    };
+    let annotate = |mut f: Finding, nid: usize, src: &Source, verified: bool| -> Finding {
+        if !is_test_source(src) {
+            f.test_only = Some(all_live[nid]);
+            f.reason = explain(nid);
+        }
+        if verified {
+            let note = "carries a verification contract (`# @ verify` or `.verify.dfy`)";
+            f.reason = Some(match f.reason.take() {
+                Some(r) => format!("{r}; {note}"),
+                None => note.to_owned(),
+            });
+        }
+        f
+    };
+
+    let mut unknown_attr_reads: HashSet<String> = w.dead_code_text_refs.attributes.clone();
     for (&owner, attrs) in &owner_unknown_attrs {
         if all_live[owner] {
             unknown_attr_reads.extend(attrs.iter().cloned());
@@ -1010,7 +1415,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         let Some(sum) = summary_of(src) else {
             continue;
         };
-        if src.layer().is_empty() {
+        if src.layer().is_empty() || generated[src_idx] {
             continue;
         }
         let init_nid = mod_init_node[src_idx];
@@ -1029,13 +1434,18 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                     } else {
                         format!("module '{mod_label}' is unreachable from production entrypoints")
                     };
-                    findings.push(finding_at(
-                        &src.filename,
-                        1,
-                        0,
-                        "LIT510",
-                        msg,
-                        Some(mod_label.to_owned()),
+                    findings.push(annotate(
+                        finding_at(
+                            &src.filename,
+                            1,
+                            0,
+                            "LIT510",
+                            msg,
+                            Some(mod_label.to_owned()),
+                        ),
+                        init_nid,
+                        src,
+                        false,
                     ));
                     continue;
                 }
@@ -1056,12 +1466,13 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         }
 
         let read_params_set: HashSet<u32> = sum.read_params.iter().copied().collect();
-        let live_slice = if is_test { &all_live } else { &prod_live };
+        let live_slice = if is_test { all_live } else { prod_live };
         let proto_constrained = if is_test {
-            &all_proto_constrained
+            &all_reach.proto_constrained
         } else {
-            &prod_proto_constrained
+            &prod_reach.proto_constrained
         };
+        let verified: HashSet<u32> = sum.verified_defs.iter().copied().collect();
 
         for def in &sum.defs {
             let nid = local_to_node[src_idx][&def.local_id];
@@ -1097,13 +1508,18 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                         } else {
                             ""
                         };
-                        findings.push(finding_at(
-                            &src.filename,
-                            def.line as usize,
-                            def.column as usize,
-                            "LIT511",
-                            format!("unused {kind_label} '{}'{}", def.name, suffix),
-                            Some(def.name.to_string()),
+                        findings.push(annotate(
+                            finding_at(
+                                &src.filename,
+                                def.line as usize,
+                                def.column as usize,
+                                "LIT511",
+                                format!("unused {kind_label} '{}'{}", def.name, suffix),
+                                Some(def.name.to_string()),
+                            ),
+                            nid,
+                            src,
+                            verified.contains(&def.local_id),
                         ));
                     }
                 }
@@ -1144,13 +1560,18 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                         } else {
                             ""
                         };
-                        findings.push(finding_at(
-                            &src.filename,
-                            def.line as usize,
-                            def.column as usize,
-                            "LIT512",
-                            format!("unused {kind_label} '{cls_name}.{}'{}", def.name, suffix),
-                            Some(format!("{cls_name}.{}", def.name)),
+                        findings.push(annotate(
+                            finding_at(
+                                &src.filename,
+                                def.line as usize,
+                                def.column as usize,
+                                "LIT512",
+                                format!("unused {kind_label} '{cls_name}.{}'{}", def.name, suffix),
+                                Some(format!("{cls_name}.{}", def.name)),
+                            ),
+                            nid,
+                            src,
+                            verified.contains(&def.local_id),
                         ));
                     }
                 }
@@ -1232,16 +1653,19 @@ fn run_reachability(
     subclasses_of: &HashMap<usize, Vec<usize>>,
     wired_protocols: &HashMap<usize, HashSet<usize>>,
     owner_unknown_attrs: &HashMap<usize, Vec<String>>,
+    src_class_refs: &[HashSet<usize>],
     roots: &[usize],
     prod_only: bool,
-) -> (Vec<bool>, HashSet<usize>) {
+) -> Reachability {
     let mut live = vec![false; nodes.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut proto_constrained: HashSet<usize> = HashSet::new();
+    let mut pred: Vec<Pred> = vec![Pred::Root; nodes.len()];
 
-    let enqueue = |nid: usize, live: &mut [bool], queue: &mut VecDeque<usize>| {
+    let mut enqueue = |nid: usize, from: Pred, live: &mut [bool], queue: &mut VecDeque<usize>| {
         if nid < live.len() && !live[nid] {
             live[nid] = true;
+            pred[nid] = from;
             queue.push_back(nid);
         }
     };
@@ -1250,16 +1674,23 @@ fn run_reachability(
         if prod_only && is_test_source(&w.sources[nodes[r].source_idx]) {
             continue;
         }
-        enqueue(r, &mut live, &mut queue);
+        enqueue(r, Pred::Root, &mut live, &mut queue);
     }
 
     let protocols: Vec<usize> = classes
         .iter()
-        .filter(|(_, c)| c.is_protocol && !c.protocol_members.is_empty())
+        .filter(|&(cid, c)| {
+            (c.is_protocol && !c.protocol_members.is_empty())
+                || (!c.is_protocol && wired_protocols.contains_key(cid))
+        })
         .map(|(&cid, _)| cid)
         .collect();
 
-    let mut expanded_unknown_attrs: HashSet<String> = HashSet::new();
+    let mut expanded_unknown_attrs: HashSet<String> = w.dead_code_text_refs.attributes.clone();
+    // attr -> sources whose live code reads it on a receiver of unknown type.
+    let mut unknown_attr_srcs: HashMap<String, HashSet<usize>> = HashMap::new();
+    // (attr, source) -> first live reader there, for explaining by-name matches.
+    let mut unknown_attr_reader: HashMap<(String, usize), usize> = HashMap::new();
     loop {
         let mut progress = false;
         while let Some(u) = queue.pop_front() {
@@ -1269,44 +1700,74 @@ fn run_reachability(
             }
             let m_init = mod_init_node[u_src];
             if !live[m_init] {
-                enqueue(m_init, &mut live, &mut queue);
+                enqueue(m_init, Pred::Node(u), &mut live, &mut queue);
                 progress = true;
             }
             for &v in &adj[u] {
                 if !live[v] {
-                    enqueue(v, &mut live, &mut queue);
+                    enqueue(v, Pred::Node(u), &mut live, &mut queue);
                     progress = true;
                 }
             }
             if let Some(attrs) = owner_unknown_attrs.get(&u) {
                 for attr in attrs {
+                    unknown_attr_reader
+                        .entry((attr.clone(), u_src))
+                        .or_insert(u);
                     if expanded_unknown_attrs.insert(attr.clone()) {
+                        progress = true;
+                    }
+                    if unknown_attr_srcs
+                        .entry(attr.clone())
+                        .or_default()
+                        .insert(u_src)
+                    {
                         progress = true;
                     }
                 }
             }
         }
 
-        // Propagate workspace base -> live subclass overrides.
-        for (&base_cid, children) in subclasses_of {
+        // Propagate workspace base -> live subclass overrides (including transitive subclasses).
+        for (&base_cid, direct_children) in subclasses_of {
             let Some(base_info) = classes.get(&base_cid) else {
                 continue;
             };
-            for (mname, base_mids) in &base_info.members {
-                if base_mids.iter().any(|&mid| live[mid]) {
-                    for &child_cid in children {
-                        if !live[child_cid] {
-                            continue;
-                        }
-                        if prod_only && is_test_source(&w.sources[nodes[child_cid].source_idx]) {
-                            continue;
-                        }
-                        if let Some(child_mids) = classes[&child_cid].members.get(mname) {
-                            for &cmid in child_mids {
-                                if !live[cmid] {
-                                    enqueue(cmid, &mut live, &mut queue);
-                                    progress = true;
-                                }
+            let live_methods: Vec<(&str, usize)> = base_info
+                .members
+                .iter()
+                .filter_map(|(mname, base_mids)| {
+                    base_mids
+                        .iter()
+                        .copied()
+                        .find(|&mid| live[mid])
+                        .map(|from| (mname.as_str(), from))
+                })
+                .collect();
+            if live_methods.is_empty() {
+                continue;
+            }
+            let mut desc_queue: VecDeque<usize> = direct_children.iter().copied().collect();
+            let mut desc_seen: HashSet<usize> = HashSet::new();
+            while let Some(child_cid) = desc_queue.pop_front() {
+                if !desc_seen.insert(child_cid) {
+                    continue;
+                }
+                if let Some(grandchildren) = subclasses_of.get(&child_cid) {
+                    desc_queue.extend(grandchildren.iter().copied());
+                }
+                if !live[child_cid] {
+                    continue;
+                }
+                if prod_only && is_test_source(&w.sources[nodes[child_cid].source_idx]) {
+                    continue;
+                }
+                for &(mname, from) in &live_methods {
+                    if let Some(child_mids) = classes[&child_cid].members.get(mname) {
+                        for &cmid in child_mids {
+                            if !live[cmid] {
+                                enqueue(cmid, Pred::Node(from), &mut live, &mut queue);
+                                progress = true;
                             }
                         }
                     }
@@ -1320,8 +1781,12 @@ fn run_reachability(
                 continue;
             }
             let pinfo = &classes[&pid];
-            let live_proto_members: Vec<&str> = pinfo
-                .protocol_members
+            let required = if pinfo.is_protocol {
+                &pinfo.protocol_members
+            } else {
+                &pinfo.all_member_names
+            };
+            let live_proto_members: Vec<&str> = required
                 .iter()
                 .filter(|m| is_member_live_in_hierarchy(classes, &live, pid, m))
                 .map(String::as_str)
@@ -1330,26 +1795,41 @@ fn run_reachability(
                 continue;
             }
             let wired = wired_protocols.get(&pid);
+            // A structurally compatible Protocol counts as a conforming class too: a value typed
+            // by Protocol A may be passed where Protocol B is expected, which uses A's members
+            // (and therefore its implementations') through B.
             for (&cid, cinfo) in classes {
-                if cinfo.is_protocol || !live[cid] {
+                if cid == pid || !live[cid] {
                     continue;
                 }
                 if prod_only && is_test_source(&w.sources[cinfo.source_idx]) {
                     continue;
                 }
-                let conforms = wired.is_some_and(|s| s.contains(&cid))
-                    || pinfo
+                let structural = || {
+                    pinfo
                         .protocol_members
                         .iter()
-                        .all(|req| cinfo.all_member_names.contains(req));
+                        .all(|req| cinfo.all_member_names.contains(req))
+                };
+                // Protocols conform only through an observed flow; concrete classes structurally.
+                let conforms = wired.is_some_and(|s| s.contains(&cid))
+                    || (pinfo.is_protocol && !cinfo.is_protocol && structural());
                 if !conforms {
                     continue;
                 }
                 for mname in &live_proto_members {
+                    let from = lookup_class_member(classes, pid, mname)
+                        .into_iter()
+                        .find(|&m| live[m]);
                     for cmid in lookup_class_member(classes, cid, mname) {
                         proto_constrained.insert(cmid);
                         if !live[cmid] {
-                            enqueue(cmid, &mut live, &mut queue);
+                            enqueue(
+                                cmid,
+                                from.map_or(Pred::Root, Pred::Node),
+                                &mut live,
+                                &mut queue,
+                            );
                             progress = true;
                         }
                     }
@@ -1359,17 +1839,43 @@ fn run_reachability(
 
         if !expanded_unknown_attrs.is_empty() {
             for (&cid, cinfo) in classes {
-                if !live[cid] || cinfo.is_protocol {
+                if !live[cid] {
                     continue;
                 }
                 if prod_only && is_test_source(&w.sources[cinfo.source_idx]) {
                     continue;
                 }
                 for (mname, mids) in &cinfo.members {
-                    if expanded_unknown_attrs.contains(mname) {
+                    // A read of unknown receiver type matches every concrete class's member by
+                    // name, but a Protocol's member only when the reading module defines or
+                    // refers to that Protocol (values typed by a TypeVar bound, an unresolved
+                    // generic, or an unpacked tuple element usually come from such code).
+                    let reader_src = if cinfo.is_protocol {
+                        unknown_attr_srcs
+                            .get(mname)
+                            .and_then(|srcs| {
+                                srcs.iter().copied().find(|&s| {
+                                    s == cinfo.source_idx || src_class_refs[s].contains(&cid)
+                                })
+                            })
+                            .map(Some)
+                    } else if expanded_unknown_attrs.contains(mname) {
+                        // `None` inside: a text reference (template, script), not a reader.
+                        Some(
+                            unknown_attr_srcs
+                                .get(mname)
+                                .and_then(|srcs| srcs.iter().copied().min()),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(rs) = reader_src {
+                        let from = rs
+                            .and_then(|rs| unknown_attr_reader.get(&(mname.clone(), rs)))
+                            .map_or(Pred::Root, |&r| Pred::ByName(r));
                         for &mid in mids {
                             if !live[mid] {
-                                enqueue(mid, &mut live, &mut queue);
+                                enqueue(mid, from, &mut live, &mut queue);
                                 progress = true;
                             }
                         }
@@ -1383,7 +1889,26 @@ fn run_reachability(
         }
     }
 
-    (live, proto_constrained)
+    Reachability {
+        live,
+        proto_constrained,
+        pred,
+    }
+}
+
+/// Why a node became live: a root, an edge from another node, or a by-name match of an
+/// attribute read on a receiver of unknown type in that node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pred {
+    Root,
+    Node(usize),
+    ByName(usize),
+}
+
+struct Reachability {
+    live: Vec<bool>,
+    proto_constrained: HashSet<usize>,
+    pred: Vec<Pred>,
 }
 
 fn is_member_live_in_hierarchy(
@@ -1606,11 +2131,109 @@ fn resolve_type_rec(
     visited: &mut HashSet<(usize, String)>,
     out: &mut Vec<usize>,
 ) {
-    if depth > 8 || !visited.insert((from_src, raw.to_owned())) {
+    if depth > 8 {
         return;
     }
+    let key = (from_src, raw.to_owned());
+    if !visited.insert(key.clone()) {
+        return;
+    }
+    resolve_type_rec_inner(
+        w,
+        mod_lookup,
+        nodes,
+        mod_init_node,
+        top_defs,
+        classes,
+        from_src,
+        raw,
+        depth,
+        visited,
+        out,
+    );
+    visited.remove(&key);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_type_rec_inner(
+    w: &Workspace,
+    mod_lookup: &HashMap<String, usize>,
+    nodes: &[NodeMeta],
+    mod_init_node: &[usize],
+    top_defs: &HashMap<(usize, String), Vec<usize>>,
+    classes: &HashMap<usize, ClassInfo>,
+    from_src: usize,
+    raw: &str,
+    depth: usize,
+    visited: &mut HashSet<(usize, String)>,
+    out: &mut Vec<usize>,
+) {
     // 1. Subscript element extraction: `[expr]` -> elem_types of the target variable/field/function.
     if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // Element of a call result: `[>callee]` -> element types of the callee's return.
+        if let Some(callee) = inner.strip_prefix('>') {
+            let mut fn_nids = Vec::new();
+            if let Some(rest) = callee.strip_prefix('.')
+                && let Some((recv_raw, method_name)) = rest.rsplit_once('.')
+            {
+                let mut recv_classes = Vec::new();
+                resolve_type_rec(
+                    w,
+                    mod_lookup,
+                    nodes,
+                    mod_init_node,
+                    top_defs,
+                    classes,
+                    from_src,
+                    recv_raw,
+                    depth + 1,
+                    visited,
+                    &mut recv_classes,
+                );
+                for rcid in recv_classes {
+                    fn_nids.extend(lookup_class_member(classes, rcid, method_name));
+                }
+            } else {
+                let mut sym_seen = HashSet::new();
+                resolve_symbol_rec(
+                    w,
+                    mod_lookup,
+                    mod_init_node,
+                    top_defs,
+                    from_src,
+                    callee,
+                    &mut sym_seen,
+                    &mut fn_nids,
+                );
+            }
+            for fnid in fn_nids {
+                let meta = nodes[fnid];
+                if let Some(d_idx) = meta.def_idx
+                    && let Some(sum) = summary_of(&w.sources[meta.source_idx])
+                    && matches!(
+                        sum.defs[d_idx].kind,
+                        DeadDefKind::Function | DeadDefKind::Method | DeadDefKind::Property
+                    )
+                {
+                    for et in &sum.defs[d_idx].elem_types {
+                        resolve_type_rec(
+                            w,
+                            mod_lookup,
+                            nodes,
+                            mod_init_node,
+                            top_defs,
+                            classes,
+                            meta.source_idx,
+                            et,
+                            depth + 1,
+                            visited,
+                            out,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         // Check `.base.attr` field/property elem_types first.
         if let Some(attr_expr) = inner.strip_prefix('.')
             && let Some((base_raw, attr)) = attr_expr.rsplit_once('.')
@@ -1816,6 +2439,70 @@ fn resolve_type_rec(
 
     // 3. Call result: `><callee>` (class constructor, function/method return type, or `[container]()`).
     if let Some(callee) = raw.strip_prefix('>') {
+        // `>callee$i=T`: a generic callee returning the type of its `i`-th argument.
+        if let Some((callee_part, rest)) = callee.split_once('$') {
+            let Some((idx, arg_ty)) = rest.split_once('=') else {
+                return;
+            };
+            let marker = format!("$arg{idx}");
+            let mut fn_nids = Vec::new();
+            if let Some(r) = callee_part.strip_prefix('.')
+                && let Some((recv_raw, method_name)) = r.rsplit_once('.')
+            {
+                let mut recv_classes = Vec::new();
+                resolve_type_rec(
+                    w,
+                    mod_lookup,
+                    nodes,
+                    mod_init_node,
+                    top_defs,
+                    classes,
+                    from_src,
+                    recv_raw,
+                    depth + 1,
+                    visited,
+                    &mut recv_classes,
+                );
+                for rcid in recv_classes {
+                    fn_nids.extend(lookup_class_member(classes, rcid, method_name));
+                }
+            } else {
+                let mut sym_seen = HashSet::new();
+                resolve_symbol_rec(
+                    w,
+                    mod_lookup,
+                    mod_init_node,
+                    top_defs,
+                    from_src,
+                    callee_part,
+                    &mut sym_seen,
+                    &mut fn_nids,
+                );
+            }
+            let returns_arg = fn_nids.iter().any(|&f| {
+                let meta = nodes[f];
+                meta.def_idx.is_some_and(|d| {
+                    summary_of(&w.sources[meta.source_idx])
+                        .is_some_and(|sum| sum.defs[d].return_types.iter().any(|t| **t == *marker))
+                })
+            });
+            if returns_arg {
+                resolve_type_rec(
+                    w,
+                    mod_lookup,
+                    nodes,
+                    mod_init_node,
+                    top_defs,
+                    classes,
+                    from_src,
+                    arg_ty,
+                    depth + 1,
+                    visited,
+                    out,
+                );
+            }
+            return;
+        }
         // Call on a subscripted class map: `>[WORKBOOK_FORM_SERVICES]` -> resolve `[WORKBOOK_FORM_SERVICES]`.
         if callee.starts_with('[') {
             resolve_type_rec(
@@ -1928,8 +2615,34 @@ fn resolve_type_rec(
             }
         }
         for tid in targets {
-            if classes.contains_key(&tid) {
-                out.push(tid);
+            if let Some(cinfo) = classes.get(&tid) {
+                // Calling an instance of a class with `__call__` (a callable Protocol, a factory
+                // object) yields `__call__`'s return; a Protocol is never constructed.
+                for mid in lookup_class_member(classes, tid, "__call__") {
+                    let meta = nodes[mid];
+                    if let Some(d_idx) = meta.def_idx
+                        && let Some(sum) = summary_of(&w.sources[meta.source_idx])
+                    {
+                        for ret in &sum.defs[d_idx].return_types {
+                            resolve_type_rec(
+                                w,
+                                mod_lookup,
+                                nodes,
+                                mod_init_node,
+                                top_defs,
+                                classes,
+                                meta.source_idx,
+                                ret,
+                                depth + 1,
+                                visited,
+                                out,
+                            );
+                        }
+                    }
+                }
+                if !cinfo.is_protocol {
+                    out.push(tid);
+                }
                 continue;
             }
             let meta = nodes[tid];
@@ -2064,24 +2777,69 @@ fn resolve_callee_param_classes(
     pos: Option<usize>,
     kw_name: Option<&str>,
 ) -> Vec<usize> {
-    let mut sym_seen = HashSet::new();
-    let mut targets = Vec::new();
-    resolve_symbol_rec(
-        w,
-        mod_lookup,
-        mod_init_node,
-        top_defs,
-        from_src,
-        callee_raw,
-        &mut sym_seen,
-        &mut targets,
-    );
     let mut fn_nids = Vec::new();
-    for tid in targets {
-        if classes.contains_key(&tid) {
-            fn_nids.extend(lookup_class_member(classes, tid, "__init__"));
-        } else {
-            fn_nids.push(tid);
+    if let Some(rest) = callee_raw.strip_prefix('.')
+        && let Some((recv_raw, method_name)) = rest.rsplit_once('.')
+    {
+        let mut recv_classes = Vec::new();
+        let mut visited = HashSet::new();
+        resolve_type_rec(
+            w,
+            mod_lookup,
+            nodes,
+            mod_init_node,
+            top_defs,
+            classes,
+            from_src,
+            recv_raw,
+            0,
+            &mut visited,
+            &mut recv_classes,
+        );
+        for rcid in recv_classes {
+            fn_nids.extend(lookup_class_member(classes, rcid, method_name));
+        }
+        if !recv_raw.starts_with(['.', '>', '[', '@']) {
+            let mut sym_seen = HashSet::new();
+            let mut targets = Vec::new();
+            let qualified = format!("{recv_raw}.{method_name}");
+            resolve_symbol_rec(
+                w,
+                mod_lookup,
+                mod_init_node,
+                top_defs,
+                from_src,
+                &qualified,
+                &mut sym_seen,
+                &mut targets,
+            );
+            for tid in targets {
+                if classes.contains_key(&tid) {
+                    fn_nids.extend(lookup_class_member(classes, tid, "__init__"));
+                } else {
+                    fn_nids.push(tid);
+                }
+            }
+        }
+    } else {
+        let mut sym_seen = HashSet::new();
+        let mut targets = Vec::new();
+        resolve_symbol_rec(
+            w,
+            mod_lookup,
+            mod_init_node,
+            top_defs,
+            from_src,
+            callee_raw,
+            &mut sym_seen,
+            &mut targets,
+        );
+        for tid in targets {
+            if classes.contains_key(&tid) {
+                fn_nids.extend(lookup_class_member(classes, tid, "__init__"));
+            } else {
+                fn_nids.push(tid);
+            }
         }
     }
     let mut out = Vec::new();
@@ -2223,5 +2981,182 @@ fn resolve_attr_in_module(
             out.push(mod_init_node[src_idx]);
             out.extend(resolved);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn run_dead_code(files: &[(&str, &str)]) -> Vec<(String, String, String)> {
+        let dir = std::env::temp_dir().join(format!(
+            "leesh_dc_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        fs::write(
+            dir.join("leesh.toml"),
+            "[workspace]\nkind = \"server\"\n\n[dead_code]\nentrypoints = [\"app.domains.orders.service:run\"]\n",
+        )
+        .unwrap();
+        for (rel, body) in files {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, body).unwrap();
+        }
+        let ws = crate::workspace::load_with_options(&dir, Some(true), &[]).unwrap();
+        let (findings, manifest_problems) = check(&ws);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(manifest_problems, Vec::<Finding>::new());
+        findings
+            .into_iter()
+            .map(|f| (f.code, f.filename, f.message))
+            .collect()
+    }
+
+    #[test]
+    fn transitive_subclasses_typed_dict_escape_method_wiring_and_local_fixes() {
+        let findings = run_dead_code(&[
+            ("src/app/__init__.py", ""),
+            ("src/app/domains/__init__.py", ""),
+            ("src/app/domains/orders/__init__.py", ""),
+            (
+                "src/app/domains/orders/service.py",
+                "\
+from dataclasses import dataclass, asdict
+from typing import Protocol, TypedDict
+
+class Base:
+    def compute(self) -> int:
+        return 1
+
+class Mid(Base):
+    pass
+
+class Leaf(Mid):
+    def compute(self) -> int:
+        return 2
+
+class BaseTD(TypedDict):
+    a: int
+
+class SubTD(BaseTD):
+    b: int
+
+@dataclass(frozen=True)
+class Nested:
+    val: int
+
+@dataclass(frozen=True)
+class BaseRec:
+    nested: Nested
+
+@dataclass(frozen=True)
+class ChildRec(BaseRec):
+    extra: str
+
+class Handler(Protocol):
+    def handle(self) -> int: ...
+
+class Impl:
+    def handle(self) -> int:
+        return 3
+
+class Runner:
+    def accept(self, h: Handler) -> int:
+        return h.handle()
+
+class CustomItem:
+    def ping(self) -> int:
+        return 4
+
+class CustomRepo:
+    def get(self, key: str) -> CustomItem:
+        _ = key
+        return CustomItem()
+
+class SvcA:
+    def work(self) -> int:
+        return 5
+
+class SvcB:
+    def work(self) -> int:
+        return 6
+
+@dataclass(frozen=True)
+class KeyObj:
+    k: int
+
+def run(flag: bool, b: Base, td: SubTD) -> int:
+    _ = Leaf()
+    x = b.compute()
+    r = Runner()
+    x += r.accept(Impl())
+    item = CustomRepo().get('a')
+    x += item.ping()
+    if flag:
+        svc = SvcA()
+    else:
+        svc = SvcB()
+    x += svc.work()
+    _ = asdict(ChildRec(nested=Nested(val=1), extra='ok'))
+    _ = {KeyObj(k=i) for i in range(2)}
+    _ = td
+    return x
+",
+            ),
+        ]);
+        assert_eq!(findings, Vec::<(String, String, String)>::new());
+    }
+
+    #[test]
+    fn local_import_shadows_dead_top_level_and_module_targets_are_visited() {
+        let findings = run_dead_code(&[
+            ("src/app/__init__.py", ""),
+            ("src/app/domains/__init__.py", ""),
+            ("src/app/domains/orders/__init__.py", ""),
+            (
+                "src/app/domains/orders/core.py",
+                "def helper() -> int:\n    return 1\n",
+            ),
+            (
+                "src/app/domains/orders/service.py",
+                "\
+class Key:
+    pass
+
+REGISTRY: dict[object, int] = {}
+REGISTRY[Key] = 1
+
+def helper() -> int:
+    return 0
+
+def run() -> int:
+    from app.domains.orders.core import helper
+    return helper() + len(REGISTRY)
+",
+            ),
+        ]);
+        // `service.helper` is dead because `run` shadowed it with `from ...core import helper`,
+        // while `Key` is live because module-level `REGISTRY[Key] = 1` visits its target.
+        assert!(
+            findings
+                .iter()
+                .any(|(code, _, msg)| code == "LIT511" && msg.contains("helper")),
+            "expected service.helper to be dead, got: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|(_, _, msg)| msg.contains("Key")),
+            "Key should be live via module-level subscript target, got: {findings:?}"
+        );
     }
 }

@@ -81,6 +81,9 @@ fn mutators(k: &str) -> &'static [&'static str] {
         "builtins.list" => &[
             "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse",
         ],
+        "builtins.bytearray" => &[
+            "append", "clear", "extend", "insert", "pop", "remove", "reverse",
+        ],
         "builtins.dict" => &["clear", "pop", "popitem", "setdefault", "update"],
         "builtins.set" => &[
             "add",
@@ -113,6 +116,7 @@ fn mutators(k: &str) -> &'static [&'static str] {
 fn any_mutator(attr: &str) -> bool {
     [
         "builtins.list",
+        "builtins.bytearray",
         "builtins.dict",
         "builtins.set",
         "collections.deque",
@@ -186,6 +190,49 @@ fn for_each_stored<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
         return;
     }
     for_each_child(n, |c| for_each_stored(c, f));
+}
+
+fn for_each_match_capture<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
+    let name = match kind(n) {
+        "MatchAs" | "MatchStar" => s(n, "name"),
+        "MatchMapping" => s(n, "rest"),
+        _ => "",
+    };
+    if !name.is_empty() {
+        f(name);
+    }
+    for_each_child(n, |c| for_each_match_capture(c, f));
+}
+
+fn join_origin<'a>(a: Origin<'a>, b: Origin<'a>) -> Origin<'a> {
+    if a == b {
+        return a;
+    }
+    let borrowed = a.borrowed.or(b.borrowed);
+    let members = a.members.or(b.members);
+    let a_tainted = a.borrowed.is_some() || a.members.is_some();
+    let b_tainted = b.borrowed.is_some() || b.members.is_some();
+    let kind = if a.kind == b.kind || (a_tainted && !b_tainted) {
+        a.kind
+    } else if b_tainted && !a_tainted {
+        b.kind
+    } else {
+        None
+    };
+    let member_annotation =
+        if a.member_annotation == b.member_annotation || (a_tainted && !b_tainted) {
+            a.member_annotation
+        } else if b_tainted && !a_tainted {
+            b.member_annotation
+        } else {
+            None
+        };
+    Origin {
+        borrowed,
+        members,
+        kind,
+        member_annotation,
+    }
 }
 
 struct Visitor<'a, 'f> {
@@ -363,6 +410,7 @@ impl<'a> Visitor<'a, '_> {
                     self.write(e);
                 }
             }
+            "Starred" => self.write(child(n, "value")),
             _ => (),
         }
     }
@@ -391,15 +439,13 @@ impl<'a> Visitor<'a, '_> {
         }
     }
 
-    fn branches(&mut self, branches: Vec<Vec<&'a Node>>) {
+    fn run_branches(&mut self, count: usize, mut run: impl FnMut(&mut Self, usize)) {
         self.record_depth += 1;
-        let mut deltas: Vec<HashMap<&'a str, Origin<'a>>> = Vec::with_capacity(branches.len());
+        let mut deltas: Vec<HashMap<&'a str, Origin<'a>>> = Vec::with_capacity(count);
         let mut changed_keys: Vec<&'a str> = Vec::new();
-        for body in branches {
+        for idx in 0..count {
             let mark = self.undo.len();
-            for n in body {
-                self.visit(n);
-            }
+            run(self, idx);
             let mut delta = HashMap::new();
             for &(k, _) in &self.undo[mark..] {
                 if !delta.contains_key(k) {
@@ -428,17 +474,20 @@ impl<'a> Visitor<'a, '_> {
 
         for name in changed_keys {
             let pre = self.aliases.get(name).copied().unwrap_or_default();
-            let first = deltas[0].get(name).copied().unwrap_or(pre);
-            let merged = if deltas[1..]
-                .iter()
-                .all(|d| d.get(name).copied().unwrap_or(pre) == first)
-            {
-                first
-            } else {
-                Origin::default()
-            };
+            let mut merged = deltas[0].get(name).copied().unwrap_or(pre);
+            for d in &deltas[1..] {
+                merged = join_origin(merged, d.get(name).copied().unwrap_or(pre));
+            }
             self.set_alias(name, merged);
         }
+    }
+
+    fn branches(&mut self, branches: Vec<Vec<&'a Node>>) {
+        self.run_branches(branches.len(), |this, idx| {
+            for &n in &branches[idx] {
+                this.visit(n);
+            }
+        });
     }
 
     fn visit(&mut self, n: &'a Node) {
@@ -506,12 +555,25 @@ impl<'a> Visitor<'a, '_> {
                 }
                 for_each_child(n, |c| self.visit(c));
             }
-            "For" => {
+            "For" | "AsyncFor" => {
                 self.visit(child(n, "iter"));
                 let source = self.origin(child(n, "iter"));
-                self.bind(child(n, "target"), self.member(source.iterated()));
+                let target = child(n, "target");
+                self.write(target);
+                self.bind(target, self.member(source.iterated()));
                 self.branches(vec![vec![], items(n, "body").iter().collect()]);
                 self.body(items(n, "orelse"));
+            }
+            "With" | "AsyncWith" => {
+                for item in items(n, "items") {
+                    self.visit(child(item, "context_expr"));
+                    let opt = child(item, "optional_vars");
+                    if !opt.is_null() {
+                        self.write(opt);
+                        self.bind(opt, Origin::default());
+                    }
+                }
+                self.body(items(n, "body"));
             }
             "If" => {
                 self.visit(child(n, "test"));
@@ -525,16 +587,54 @@ impl<'a> Visitor<'a, '_> {
                 self.branches(vec![vec![], items(n, "body").iter().collect()]);
                 self.body(items(n, "orelse"));
             }
-            "Try" => {
-                let mut branches =
-                    vec![items(n, "body").iter().chain(items(n, "orelse")).collect()];
-                branches.extend(
-                    items(n, "handlers")
-                        .iter()
-                        .map(|h| items(h, "body").iter().collect()),
-                );
-                self.branches(branches);
+            "Try" | "TryStar" => {
+                let body_stmts = items(n, "body");
+                let orelse_stmts = items(n, "orelse");
+                let handlers = items(n, "handlers");
+                self.run_branches(1 + handlers.len(), |this, idx| {
+                    if idx == 0 {
+                        this.body(body_stmts);
+                        this.body(orelse_stmts);
+                    } else {
+                        let h = &handlers[idx - 1];
+                        this.visit(child(h, "type"));
+                        let hname = s(h, "name");
+                        if !hname.is_empty() {
+                            this.set_alias(hname, Origin::default());
+                        }
+                        this.body(items(h, "body"));
+                    }
+                });
                 self.body(items(n, "finalbody"));
+            }
+            "Match" => {
+                self.visit(child(n, "subject"));
+                let subject_origin = self.origin(child(n, "subject"));
+                let cases = items(n, "cases");
+                self.run_branches(1 + cases.len(), |this, idx| {
+                    if idx == 0 {
+                        return;
+                    }
+                    let case = &cases[idx - 1];
+                    let pattern = child(case, "pattern");
+                    this.visit(pattern);
+                    let capture_origin =
+                        if kind(pattern) == "MatchAs" && child(pattern, "pattern").is_null() {
+                            subject_origin
+                        } else {
+                            Origin {
+                                borrowed: subject_origin.borrowed.or(subject_origin.members),
+                                ..Origin::default()
+                            }
+                        };
+                    let mut captures = Vec::new();
+                    for_each_match_capture(pattern, &mut |name| captures.push(name));
+                    for name in captures {
+                        this.set_alias(name, capture_origin);
+                    }
+                    this.visit(child(case, "guard"));
+                    this.body(items(case, "body"));
+                });
             }
             "ListComp" | "SetComp" | "DictComp" | "GeneratorExp" => {
                 self.record_depth += 1;
@@ -606,5 +706,94 @@ pub(super) fn check(file: &FileContext<'_>, out: &mut Vec<Finding>) {
             out,
         };
         v.body(items(n, "body"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Classification;
+    use std::path::Path;
+
+    fn lines(src: &str) -> Vec<usize> {
+        let tree = ast::parse(src).unwrap();
+        let nodes = ast::walk(&tree);
+        let syms = symbols::resolve(&tree, Some("example.core"));
+        let cls = Classification {
+            package: 0,
+            layer: "core".into(),
+            name: "core".into(),
+            origin: String::new(),
+            glob: String::new(),
+        };
+        let file = FileContext {
+            path: Path::new("core.py"),
+            filename: "core.py",
+            owner: 0,
+            module: Some("example.core"),
+            package: Some("example"),
+            classification: Some(&cls),
+            tree: &tree,
+            nodes: &nodes,
+            symbols: &syms,
+        };
+        let mut out = Vec::new();
+        check(&file, &mut out);
+        out.into_iter().map(|f| f.line).collect()
+    }
+
+    #[test]
+    fn branch_join_preserves_borrowed_alias() {
+        let src = "\
+def f(xs: list[int], cond: bool):
+    if cond:
+        y = xs
+    else:
+        y = []
+    y.append(1)
+";
+        assert_eq!(lines(src), vec![6]);
+    }
+
+    #[test]
+    fn with_except_async_for_trystar_match_starred_and_bytearray() {
+        // with optional_vars and except name clear borrowed alias.
+        let safe = "\
+def f(xs: list[int], ctx):
+    with ctx as xs:
+        xs.append(1)
+def g(xs: list[int]):
+    try:
+        work()
+    except Exception as xs:
+        xs.append(1)
+";
+        assert_eq!(lines(safe), Vec::<usize>::new());
+
+        // AsyncFor, TryStar, Match branches, Starred target, bytearray mutators.
+        let bad = "\
+async def af(xs: list[list[int]]):
+    async for row in xs:
+        row.append(1)
+def ts(xs: list[int]):
+    try:
+        y = xs
+    except* ValueError:
+        y = []
+    y.append(1)
+def m(xs: list[int], flag: bool):
+    match flag:
+        case True:
+            y = xs
+        case False:
+            y = []
+    y.append(1)
+def star(obj):
+    *obj.items, last = [1, 2, 3]
+def ba(buf: bytearray):
+    buf.append(1)
+    buf += b'x'
+";
+        assert_eq!(lines(bad), vec![3, 9, 16, 18, 20, 21]);
     }
 }

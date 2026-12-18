@@ -14,6 +14,7 @@ mod annotations;
 mod capabilities;
 mod contracts;
 mod dead_code_local;
+pub use dead_code_local::{has_generated_marker, mark_verified_defs};
 mod defaults;
 mod effects;
 mod flow;

@@ -6,21 +6,24 @@ use super::*;
 struct Exits {
     next: bool,
     returns: bool,
-    jumps: bool,
+    breaks: bool,
+    continues: bool,
 }
 
 impl Exits {
     const NEXT: Self = Self {
         next: true,
         returns: false,
-        jumps: false,
+        breaks: false,
+        continues: false,
     };
 
     fn union(self, other: Self) -> Self {
         Self {
             next: self.next || other.next,
             returns: self.returns || other.returns,
-            jumps: self.jumps || other.jumps,
+            breaks: self.breaks || other.breaks,
+            continues: self.continues || other.continues,
         }
     }
 
@@ -39,7 +42,7 @@ impl Exits {
 
 pub(super) fn can_swallow(body: &[Node]) -> bool {
     let exits = block(body);
-    exits.next || exits.returns || exits.jumps
+    exits.next || exits.returns || exits.breaks || exits.continues
 }
 
 fn block(body: &[Node]) -> Exits {
@@ -62,8 +65,12 @@ fn statement(stmt: &Node) -> Exits {
             returns: true,
             ..Exits::default()
         },
-        "Break" | "Continue" => Exits {
-            jumps: true,
+        "Break" => Exits {
+            breaks: true,
+            ..Exits::default()
+        },
+        "Continue" => Exits {
+            continues: true,
             ..Exits::default()
         },
         "If" => match child(stmt, "test")["value"].as_bool() {
@@ -96,12 +103,17 @@ fn statement(stmt: &Node) -> Exits {
         }
         "For" | "AsyncFor" | "While" => {
             let inner = body();
-            Exits {
-                next: inner.jumps,
+            let broken = Exits {
+                next: inner.breaks,
                 returns: inner.returns,
-                jumps: false,
+                breaks: false,
+                continues: false,
+            };
+            if kind(stmt) == "While" && child(stmt, "test")["value"].as_bool() == Some(true) {
+                broken
+            } else {
+                broken.union(otherwise())
             }
-            .union(otherwise())
         }
         // __exit__ can suppress a raise.
         "With" | "AsyncWith" => body().union(Exits::NEXT),
@@ -384,5 +396,28 @@ fn check_input_assertion(file: &FileContext<'_>, func: &Node, out: &mut Vec<Find
             "LIT314",
             "assertions can be disabled; parse the input or reject it explicitly",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exits_distinguishes_break_from_continue() {
+        let cont_raises =
+            ast::parse("for x in xs:\n    if x:\n        continue\n    raise\nelse:\n    raise\n")
+                .unwrap();
+        assert!(!can_swallow(items(&cont_raises, "body")));
+
+        let while_cont = ast::parse("while True:\n    continue\n").unwrap();
+        assert!(!can_swallow(items(&while_cont, "body")));
+
+        let brk_swallows =
+            ast::parse("for x in xs:\n    if x:\n        break\nelse:\n    raise\n").unwrap();
+        assert!(can_swallow(items(&brk_swallows, "body")));
+
+        let outer_cont = ast::parse("continue\n").unwrap();
+        assert!(can_swallow(items(&outer_cont, "body")));
     }
 }

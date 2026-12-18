@@ -14,6 +14,13 @@ pub struct Finding {
     pub code: String,
     pub message: String,
     pub target: Option<String>,
+    /// Dead-code findings: true when only tests (or test-support code) reach the definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_only: Option<bool>,
+    /// Dead-code findings: what still refers to the definition (a dead caller, or the test
+    /// code that reaches it), so dead chains can be removed top-down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,22 +141,27 @@ pub enum DeadDefKind {
 
 /// Bitflags describing semantic roles of a definition for dead-code analysis.
 pub mod def_flags {
-    pub const HAS_REG_DECORATOR: u16 = 1 << 0;
-    pub const IS_PROTOCOL: u16 = 1 << 1;
-    pub const IS_DATACLASS: u16 = 1 << 2;
-    pub const IS_NAMED_TUPLE: u16 = 1 << 3;
-    pub const IS_ENUM: u16 = 1 << 4;
-    pub const IS_TYPED_DICT: u16 = 1 << 5;
-    pub const IS_PYDANTIC: u16 = 1 << 6;
-    pub const IS_ORM: u16 = 1 << 7;
-    pub const IS_EXCEPTION: u16 = 1 << 8;
-    pub const IS_STUB_BODY: u16 = 1 << 9;
-    pub const IS_OVERRIDE: u16 = 1 << 10;
-    pub const IS_OVERLOAD: u16 = 1 << 11;
-    pub const IS_STATIC_OR_CLASSMETHOD: u16 = 1 << 12;
-    pub const IS_PYTEST_FIXTURE: u16 = 1 << 13;
-    pub const IS_PYDANTIC_HOOK: u16 = 1 << 14;
-    pub const IS_ORM_HOOK: u16 = 1 << 15;
+    pub const HAS_REG_DECORATOR: u32 = 1 << 0;
+    pub const IS_PROTOCOL: u32 = 1 << 1;
+    pub const IS_DATACLASS: u32 = 1 << 2;
+    pub const IS_NAMED_TUPLE: u32 = 1 << 3;
+    pub const IS_ENUM: u32 = 1 << 4;
+    pub const IS_TYPED_DICT: u32 = 1 << 5;
+    pub const IS_PYDANTIC: u32 = 1 << 6;
+    pub const IS_ORM: u32 = 1 << 7;
+    pub const IS_EXCEPTION: u32 = 1 << 8;
+    pub const IS_STUB_BODY: u32 = 1 << 9;
+    pub const IS_OVERRIDE: u32 = 1 << 10;
+    pub const IS_OVERLOAD: u32 = 1 << 11;
+    pub const IS_STATIC_OR_CLASSMETHOD: u32 = 1 << 12;
+    pub const IS_PYTEST_FIXTURE: u32 = 1 << 13;
+    pub const IS_PYDANTIC_HOOK: u32 = 1 << 14;
+    pub const IS_ORM_HOOK: u32 = 1 << 15;
+    /// A module-level value registered in SQLAlchemy metadata (`Table(..., Base.metadata)`,
+    /// `Sequence(..., metadata=Base.metadata)`).
+    pub const IN_ORM_METADATA: u32 = 1 << 16;
+    /// A Pydantic model configured with `from_attributes=True` (`model_config`).
+    pub const FROM_ATTRIBUTES: u32 = 1 << 17;
 }
 
 pub type ParamTypeEntry = (Box<str>, Box<[Box<str>]>);
@@ -164,7 +176,7 @@ pub struct DeadDef {
     pub kind: DeadDefKind,
     pub line: u32,
     pub column: u32,
-    pub flags: u16,
+    pub flags: u32,
     /// For `Reexport`, the qualified target `module.symbol` (or `module`).
     pub reexport_target: Option<Box<str>>,
     /// For `Function` / `Method` / `Property`, the resolved return type(s) if annotated.
@@ -217,6 +229,17 @@ pub struct InitFieldType {
     pub elem_types: Box<[Box<str>]>,
 }
 
+/// `Model.model_validate(obj, from_attributes=True)` / `Model.from_orm(obj)` in `owner_id`.
+#[derive(Debug, Clone)]
+pub struct ReflectiveRead {
+    pub owner_id: u32,
+    pub model_types: Box<[Box<str>]>,
+    /// Types of `obj`, empty when unknown.
+    pub source_types: Box<[Box<str>]>,
+    /// `from_attributes=True` was passed (or `from_orm`); otherwise the model's config decides.
+    pub explicit: bool,
+}
+
 /// Compact per-file dead-code summary extracted while AST & Symbols are alive.
 #[derive(Debug, Clone, Default)]
 pub struct DeadCodeSummary {
@@ -237,6 +260,20 @@ pub struct DeadCodeSummary {
     pub has_main_guard: bool,
     /// True if module has any top-level `Import` / `ImportFrom` with `pytest` or fixture usage.
     pub is_conftest: bool,
+    /// True if the file's leading comments or docstring mark it as generated code.
+    pub is_generated: bool,
+    /// True if module-level code reads its own namespace (`globals()`, `vars()` without an
+    /// argument), so every module-level binding may be used.
+    pub reads_module_namespace: bool,
+    /// Local ids of definitions carrying a `# @ verify` contract or named in the module's
+    /// `.verify.dfy` sidecar: the verifier uses them, so they are dead-code roots.
+    pub verified_defs: Box<[u32]>,
+    /// `Model.model_validate(obj, ...)` / `Model.from_orm(obj)` sites: `(owner_id, model type,
+    /// explicit from_attributes)`. Building a model from attributes reads every field name of
+    /// the model (and its nested models) on `obj`.
+    pub reflective_reads: Box<[ReflectiveRead]>,
+    /// Types of values passed through `cast(Any, value)`: untyped code may call any member.
+    pub any_casts: Box<[Box<str>]>,
 }
 
 /// Lightweight per-file summary retained in `Workspace` after dropping full AST & Symbols.
@@ -257,6 +294,12 @@ pub struct Source {
     pub deferred_local: DeferredLocal,
     pub local_findings: Vec<Finding>,
     pub dead_code: Option<Box<DeadCodeSummary>>,
+    /// Module-level bindings for `LIT107`.
+    pub module_names: Box<crate::members::ModuleNames>,
+    /// Constructor-stored attributes for `LIT515` (dead-code mode only).
+    pub unread: Option<Box<crate::unread::UnreadSummary>>,
+    /// Shape classes and references for `LIT108` (only with `[shape_boundaries]`).
+    pub shapes: Option<Box<crate::shapes::ShapeSummary>>,
 }
 
 impl Source {
@@ -332,6 +375,8 @@ pub fn finding_at(
         code: code.to_owned(),
         message: message.into(),
         target,
+        test_only: None,
+        reason: None,
     }
 }
 

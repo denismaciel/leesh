@@ -63,13 +63,15 @@ impl Node {
             _ => None,
         }
     }
-    /// Field values in declaration order; empty for anything but a syntax node.
-    pub fn values(&self) -> impl Iterator<Item = &Node> {
-        let fields: &[(&'static str, Node)] = match self {
+    pub(crate) fn fields(&self) -> &[(&'static str, Node)] {
+        match self {
             Node::Obj(o) => &o.fields,
             _ => &[],
-        };
-        fields.iter().map(|(_, v)| v)
+        }
+    }
+    /// Field values in declaration order; empty for anything but a syntax node.
+    pub fn values(&self) -> impl Iterator<Item = &Node> {
+        self.fields().iter().map(|(_, v)| v)
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Node> {
         let fields: &mut [(&'static str, Node)] = match self {
@@ -383,7 +385,7 @@ pub fn parse(source: &str) -> Result<Node, ParseFailure> {
                 .map(str::trim_start)
                 .and_then(|v| v.strip_prefix("ignore"))
                 && !tail.trim_start().starts_with('[')
-                && !tail.starts_with(char::is_alphanumeric)
+                && !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             {
                 ignores.push(adapter.node("TypeIgnore", token.range(), vec![]));
             }
@@ -913,5 +915,15 @@ mod tests {
             (error.line, error.column, error.message.as_str()),
             (1, 11, "invalid syntax")
         );
+    }
+    #[test]
+    fn type_ignore_requires_word_boundary() {
+        let tree = parse(
+            "a = 1  # type: ignore_me\nb = 2  # type: ignore2\nc = 3  # type: ignore\nd = 4  # type: ignore[arg-type]\n",
+        )
+        .unwrap();
+        let ignores = items(&tree, "type_ignores");
+        assert_eq!(ignores.len(), 1);
+        assert_eq!(ignores[0].position().unwrap().0, 3);
     }
 }

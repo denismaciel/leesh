@@ -34,6 +34,8 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
         code: "LIT003".into(),
         message,
         target: None,
+        test_only: None,
+        reason: None,
     };
     let mut problems: Vec<_> = w.configuration_errors().into_iter().map(&problem).collect();
     for (path, error) in &w.parse_failures {
@@ -45,6 +47,8 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
                 code: "LIT001".into(),
                 message: format!("file cannot be parsed: {}", error.message),
                 target: None,
+                test_only: None,
+                reason: None,
             });
         }
     }
@@ -59,6 +63,7 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
             let mut f = Vec::new();
             crate::rules::check_cross_file(idx, s, w, &mut f);
             f.extend(crate::dependencies::check(idx, s, w));
+            crate::members::check(s, w, &mut f);
             f
         })
         .collect();
@@ -79,12 +84,18 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
         found.append(&mut chunk);
     }
     if w.dead_code {
-        let (dc_findings, dc_manifest_problems) = crate::dead_code::check(w);
+        let (mut dc_findings, dc_manifest_problems) = crate::dead_code::check(w);
+        dc_findings.extend(crate::unread::check(w));
         problems.extend(dc_manifest_problems);
         for f in dc_findings {
             if selected_path(&w.root.join(&f.filename)) {
                 found.push(f);
             }
+        }
+    }
+    for f in crate::shapes::check(w) {
+        if selected_path(&w.root.join(&f.filename)) {
+            found.push(f);
         }
     }
     if w.policy.verified {
@@ -217,6 +228,8 @@ pub fn run(w: &mut Workspace, selected: &[PathBuf], no_baseline: bool) -> Result
                     if stale == 1 { "matches" } else { "match" }
                 ),
                 target: None,
+                test_only: None,
+                reason: None,
             });
         }
     } else if problems.is_empty() {

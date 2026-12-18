@@ -21,9 +21,13 @@ impl CompiledGlob {
     fn new(pattern: &str) -> Self {
         let prefix_end = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
         let suffix_start = pattern.rfind(['*', '?', ']']).map_or(0, |i| i + 1);
+        let mut suffix = &pattern[suffix_start..];
+        if pattern[..suffix_start].ends_with("**") {
+            suffix = suffix.strip_prefix('/').unwrap_or(suffix);
+        }
         Self {
             prefix: pattern[..prefix_end].into(),
-            suffix: pattern[suffix_start..].into(),
+            suffix: suffix.into(),
             regex: compile_glob(pattern),
         }
     }
@@ -52,7 +56,7 @@ pub struct AllowedDependency {
     pub reason: String,
     pub review_by: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Policy {
     pub verified: bool,
     pub typing: bool,
@@ -116,6 +120,32 @@ pub struct DeadCodeKeep {
     pub reason: String,
     pub review_by: Option<String>,
 }
+/// `[shape_boundaries]`: roots of persisted and API shapes for `LIT108`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeBoundaries {
+    /// File globs (relative to the workspace root) or `module:Class` specs.
+    pub persisted: Vec<String>,
+    pub api: Vec<String>,
+    /// Root modules whose imported shape classes are roots too.
+    pub imports: Vec<String>,
+    /// Root modules where every module-level function signature is a root, not only
+    /// decorated ones (workflow steps registered by a call).
+    pub signatures: Vec<String>,
+    /// Files whose classes never become roots by being imported or used (still reachable).
+    pub seed_exclude: Vec<String>,
+    /// Keyword arguments whose value names a root type (`response_model=...`).
+    pub keywords: Vec<String>,
+    pub include_enums: bool,
+    /// `module:Class` specs never reported.
+    pub exempt: Vec<String>,
+}
+const DEFAULT_SHAPE_KEYWORDS: &[&str] = &[
+    "response_model",
+    "input_model",
+    "output_model",
+    "payload",
+    "model",
+];
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyConfig {
     pub dafny: Option<PathBuf>,
@@ -131,6 +161,8 @@ pub struct Workspace {
     scc_cache: OnceLock<Vec<Option<u32>>>,
     server_roots_cache: OnceLock<HashSet<String>>,
     module_index: HashMap<String, usize>,
+    /// Modules defined by more than one source file.
+    ambiguous_modules: HashSet<String>,
     defined_packages: HashSet<String>,
     packages_by_depth: Vec<usize>,
     has_dependency_overrides: bool,
@@ -149,9 +181,19 @@ pub struct Workspace {
     pub dead_code: bool,
     pub dead_code_entrypoints: Vec<String>,
     pub dead_code_keep: Vec<DeadCodeKeep>,
+    /// Globs (relative to the workspace root) of generated modules, besides marked headers.
+    pub dead_code_generated: Vec<String>,
+    /// Names read from non-Python files (`[dead_code].text_references`): attribute names after a
+    /// `.` (templates, scripts) and dotted or `module:attr` references.
+    pub dead_code_text_refs: TextReferences,
+    /// Modules or classes (`module`, `module:Class`, `pkg.*`) whose dataclass fields are a
+    /// serialized or public contract: their fields are never reported.
+    pub dead_code_serialized: Vec<String>,
     pub pyproject_entrypoints: Vec<String>,
     pub pytest_plugins: Vec<String>,
     pub verify: VerifyConfig,
+    /// `LIT108` configuration; the rule runs only when present.
+    pub shape_boundaries: Option<ShapeBoundaries>,
     pub today: String,
 }
 pub fn matches_name<I, S>(name: &str, patterns: I) -> bool
@@ -695,6 +737,127 @@ const IGNORED: &[&str] = &[
 ];
 /// Every virtual environment has a `pyvenv.cfg`, whatever the directory is called
 /// (`.venv314`, `env`, `venv-prod`). Its site-packages is never workspace code.
+/// Templates are read by name from code, so their attribute reads count by default.
+const DEFAULT_TEXT_REFERENCES: &[&str] = &["**/*.j2", "**/*.jinja", "**/*.jinja2"];
+
+/// References found in non-Python files matching `[dead_code].text_references`.
+#[derive(Debug, Clone, Default)]
+pub struct TextReferences {
+    /// Identifiers that follow a `.` (`{{ report.title }}`, `obj.method(`).
+    pub attributes: HashSet<String>,
+    /// Dotted names (`pkg.mod.Symbol`) and `module:attr` specs, from text and `from X import y`.
+    pub paths: BTreeSet<String>,
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn scan_text_references(text: &str, out: &mut TextReferences) {
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == '_')
+            || (i > 0 && (is_ident_char(bytes[i - 1]) || bytes[i - 1] == '.'))
+        {
+            if bytes[i] == '.' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && is_ident_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > start && !bytes[start].is_ascii_digit() {
+                    out.attributes.insert(bytes[start..end].iter().collect());
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // A dotted name `a.b.c` (optionally `:attr`) starting here.
+        let start = i;
+        let mut end = i;
+        while end < bytes.len()
+            && (is_ident_char(bytes[end]) || bytes[end] == '.' || bytes[end] == ':')
+        {
+            end += 1;
+        }
+        let token: String = bytes[start..end].iter().collect();
+        let token = token.trim_end_matches(['.', ':']);
+        if token.contains('.') {
+            out.paths.insert(token.to_owned());
+            for part in token.split(['.', ':']).skip(1) {
+                if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    out.attributes.insert(part.to_owned());
+                }
+            }
+        }
+        i = end.max(i + 1);
+    }
+    // `from pkg.mod import a, b as c` (single line).
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("from ")
+            && let Some((module, names)) = rest.split_once(" import ")
+        {
+            let module = module.trim();
+            for name in names.trim_matches(['(', ')', ' ']).split(',') {
+                let name = name.split_whitespace().next().unwrap_or("");
+                if !name.is_empty() && name.chars().all(is_ident_char) {
+                    out.paths.insert(format!("{module}:{name}"));
+                }
+            }
+        }
+    }
+}
+
+/// Reads files matching `globs` (relative to `root`; leading `..` components are allowed) and
+/// collects the names they reference.
+pub fn collect_text_references(root: &Path, globs: &[String]) -> TextReferences {
+    let mut out = TextReferences::default();
+    for glob in globs {
+        let parts: Vec<&str> = glob.split('/').collect();
+        let fixed = parts
+            .iter()
+            .take_while(|p| !p.contains(['*', '?', '[']))
+            .count();
+        let base = parts[..fixed]
+            .iter()
+            .fold(root.to_path_buf(), |b, p| b.join(p));
+        let rest = parts[fixed..].join("/");
+        if rest.is_empty() {
+            if let Ok(text) = std::fs::read_to_string(&base) {
+                scan_text_references(&text, &mut out);
+            }
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&base)
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !(IGNORED.contains(&e.file_name().to_string_lossy().as_ref())
+                        || is_virtualenv(e))
+            })
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&base) else {
+                continue;
+            };
+            let rel = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if matches_glob(&rel, &rest)
+                && let Ok(text) = std::fs::read_to_string(entry.path())
+            {
+                scan_text_references(&text, &mut out);
+            }
+        }
+    }
+    out
+}
+
 fn is_virtualenv(e: &walkdir::DirEntry) -> bool {
     e.file_type().is_dir() && e.path().join("pyvenv.cfg").is_file()
 }
@@ -937,6 +1100,12 @@ impl Workspace {
     #[inline]
     pub fn module_index(&self, module: &str) -> Option<usize> {
         self.module_index.get(module).copied()
+    }
+    /// More than one source file defines `module`, so which one Python imports depends on
+    /// the path order.
+    #[inline]
+    pub fn ambiguous_module(&self, module: &str) -> bool {
+        self.ambiguous_modules.contains(module)
     }
     #[inline]
     pub fn module_source(&self, module: &str) -> Option<&Source> {
@@ -1320,6 +1489,76 @@ fn parse_verify_config(v: &Value) -> Result<VerifyConfig, String> {
         counterexamples,
     })
 }
+fn parse_shape_boundaries(v: &Value) -> Result<Option<ShapeBoundaries>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    keys(
+        v,
+        &[
+            "persisted",
+            "api",
+            "imports",
+            "signatures",
+            "seed_exclude",
+            "keywords",
+            "include_enums",
+            "exempt",
+        ],
+        "shape_boundaries",
+    )?;
+    let roots = |field: &str| -> Result<Vec<String>, String> {
+        let name = format!("shape_boundaries.{field}");
+        list(&v[field], &name)?
+            .into_iter()
+            .map(|r| {
+                if r.contains(':') {
+                    validate_entrypoint_spec(&r, &name)
+                } else {
+                    Ok(r)
+                }
+            })
+            .collect()
+    };
+    let persisted = roots("persisted")?;
+    let api = roots("api")?;
+    if persisted.is_empty() || api.is_empty() {
+        return Err("shape_boundaries needs both persisted and api roots".into());
+    }
+    let mut exempt = Vec::new();
+    for e in list(&v["exempt"], "shape_boundaries.exempt")? {
+        if !e.contains(':') {
+            return Err(format!(
+                "shape_boundaries.exempt entry '{e}' must be module:Class"
+            ));
+        }
+        exempt.push(validate_entrypoint_spec(&e, "shape_boundaries.exempt")?);
+    }
+    let keywords = if v["keywords"].is_null() {
+        DEFAULT_SHAPE_KEYWORDS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect()
+    } else {
+        list(&v["keywords"], "shape_boundaries.keywords")?
+    };
+    let include_enums = match v.get("include_enums") {
+        None | Some(Value::Null) => false,
+        Some(b) => b
+            .as_bool()
+            .ok_or_else(|| "shape_boundaries.include_enums must be true or false".to_owned())?,
+    };
+    Ok(Some(ShapeBoundaries {
+        persisted,
+        api,
+        imports: list(&v["imports"], "shape_boundaries.imports")?,
+        signatures: list(&v["signatures"], "shape_boundaries.signatures")?,
+        seed_exclude: list(&v["seed_exclude"], "shape_boundaries.seed_exclude")?,
+        keywords,
+        include_enums,
+        exempt,
+    }))
+}
 pub fn load_verify_config(root: &Path) -> Result<VerifyConfig, String> {
     let manifest = root.join("leesh.toml");
     if !manifest.is_file() {
@@ -1365,10 +1604,12 @@ fn load_impl(
             "domains",
             "dead_code",
             "verify",
+            "shape_boundaries",
         ],
         "manifest",
     )?;
     let verify = parse_verify_config(&raw["verify"])?;
+    let shape_boundaries = parse_shape_boundaries(&raw["shape_boundaries"])?;
     let w = &raw["workspace"];
     keys(
         w,
@@ -1401,7 +1642,35 @@ fn load_impl(
     })?;
     let dead_code = dead_code_override.unwrap_or(manifest_dead_code);
     let dc = &raw["dead_code"];
-    keys(dc, &["entrypoints", "keep"], "dead_code")?;
+    keys(
+        dc,
+        &[
+            "entrypoints",
+            "keep",
+            "generated",
+            "serialized",
+            "text_references",
+        ],
+        "dead_code",
+    )?;
+    let text_reference_globs: Vec<String> = if dc["text_references"].is_null() {
+        DEFAULT_TEXT_REFERENCES
+            .iter()
+            .map(|g| (*g).to_owned())
+            .collect()
+    } else {
+        list(&dc["text_references"], "dead_code.text_references")?
+    };
+    let dead_code_text_refs = if dead_code {
+        collect_text_references(&root, &text_reference_globs)
+    } else {
+        TextReferences::default()
+    };
+    let dead_code_generated = list(&dc["generated"], "dead_code.generated")?;
+    let mut dead_code_serialized = Vec::new();
+    for spec in list(&dc["serialized"], "dead_code.serialized")? {
+        dead_code_serialized.push(validate_entrypoint_spec(&spec, "dead_code.serialized")?);
+    }
     let mut dead_code_entrypoints = Vec::new();
     for ep in list(&dc["entrypoints"], "dead_code.entrypoints")? {
         dead_code_entrypoints.push(validate_entrypoint_spec(&ep, "dead_code.entrypoints")?);
@@ -1767,6 +2036,7 @@ fn load_impl(
     };
     let mut ws = Workspace {
         module_index: HashMap::new(),
+        ambiguous_modules: HashSet::new(),
         defined_packages: HashSet::new(),
         init_closures: Box::new([]),
         scc_cache: OnceLock::new(),
@@ -1791,9 +2061,13 @@ fn load_impl(
         dead_code,
         dead_code_entrypoints,
         dead_code_keep,
+        dead_code_generated,
+        dead_code_serialized,
+        dead_code_text_refs,
         pyproject_entrypoints,
         pytest_plugins,
         verify,
+        shape_boundaries,
         today: today_utc(),
     };
     let owned_paths: Vec<(PathBuf, usize)> = paths
@@ -1820,6 +2094,9 @@ fn load_impl(
                 deferred_local: Default::default(),
                 local_findings: Vec::new(),
                 dead_code: None,
+                module_names: Default::default(),
+                unread: None,
+                shapes: None,
             })
             .collect();
         return Ok(ws);
@@ -1836,7 +2113,7 @@ fn load_impl(
                 Ok(tree) => tree,
                 Err(error) => return Ok(Err((path.clone(), error))),
             };
-            drop(src);
+            let generated = ws.dead_code && rules::has_generated_marker(&src);
             let is_marker_file = path.file_name().is_some_and(|s| s == "__init__.py");
             let module = path
                 .strip_prefix(ws.packages[owner].root.join("src"))
@@ -1868,6 +2145,19 @@ fn load_impl(
             let top_imports = extract_top_imports(&tree, package.as_deref());
             let init_imports = extract_init_imports(&tree, package.as_deref());
             let all_imports = extract_all_imports(&nodes, package.as_deref());
+            let module_names = Box::new(crate::members::extract(&tree, &nodes, package.as_deref()));
+            let unread = ws
+                .dead_code
+                .then(|| Box::new(crate::unread::extract(&tree)));
+            let shapes = match (&ws.shape_boundaries, module.as_deref()) {
+                (Some(cfg), Some(m)) => Some(Box::new(crate::shapes::extract(
+                    &tree,
+                    m,
+                    package.as_deref(),
+                    &cfg.keywords,
+                ))),
+                _ => None,
+            };
 
             let ctx = FileContext {
                 path,
@@ -1880,7 +2170,13 @@ fn load_impl(
                 nodes: &nodes,
                 symbols: &symbols,
             };
-            let local = rules::check_local(&ctx, &ws.policy, ws.strict, ws.dead_code);
+            let mut local = rules::check_local(&ctx, &ws.policy, ws.strict, ws.dead_code);
+            if let Some(summary) = local.dead_code.as_mut() {
+                summary.is_generated = generated;
+                let sidecar = std::fs::read_to_string(path.with_extension("verify.dfy")).ok();
+                rules::mark_verified_defs(summary, &src, sidecar.as_deref());
+            }
+            drop(src);
             // `tree`, `nodes`, and `symbols` drop right here at the end of the closure.
             Ok(Ok(Source {
                 path: path.clone(),
@@ -1898,6 +2194,9 @@ fn load_impl(
                 deferred_local: local.deferred,
                 local_findings: local.findings,
                 dead_code: local.dead_code,
+                module_names,
+                unread,
+                shapes,
             }))
         })
         .collect::<Result<_, String>>()?;
@@ -1908,6 +2207,14 @@ fn load_impl(
             Err(failure) => ws.parse_failures.push(failure),
         }
     }
+    let mut defined: HashSet<&str> = HashSet::new();
+    ws.ambiguous_modules = ws
+        .sources
+        .iter()
+        .filter_map(|s| s.module.as_deref())
+        .filter(|m| !defined.insert(m))
+        .map(str::to_owned)
+        .collect();
     ws.module_index = ws
         .sources
         .iter()
@@ -1950,13 +2257,18 @@ fn baseline_json_error(text: &str, error: serde_json::Error) -> String {
         let offset = if error.is_eof() {
             text.len()
         } else {
-            text.split_inclusive('\n')
+            let line_start: usize = text
+                .split_inclusive('\n')
                 .take(error.line().saturating_sub(1))
                 .map(str::len)
-                .sum::<usize>()
-                + error.column().saturating_sub(1)
+                .sum();
+            let mut off = (line_start + error.column().saturating_sub(1)).min(text.len());
+            while off > 0 && !text.is_char_boundary(off) {
+                off -= 1;
+            }
+            off
         };
-        let before = &text[..offset.min(text.len())];
+        let before = &text[..offset];
         let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
         let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
         return format!(
@@ -1991,6 +2303,10 @@ mod tests {
             ("tests/test_a.py", "tests/test_[a-z].py"),
         ] {
             assert!(matches_glob(path, glob), "{path} should match {glob}");
+            assert!(
+                CompiledGlob::new(glob).is_match(path),
+                "CompiledGlob({glob}) should match {path}"
+            );
         }
         for (path, glob) in [
             ("src/example/a/core.py", "src/*/core.py"),
@@ -2003,6 +2319,18 @@ mod tests {
             ("tests/test_a.py", "tests/test_[!a-z].py"),
         ] {
             assert!(!matches_glob(path, glob), "{path} should not match {glob}");
+            assert!(
+                !CompiledGlob::new(glob).is_match(path),
+                "CompiledGlob({glob}) should not match {path}"
+            );
+        }
+    }
+    #[test]
+    fn baseline_json_error_handles_multibyte_utf8() {
+        for text in ["{\"🎉\": 1, }", "{\"é\": 1, é}", "{é}"] {
+            let err = serde_json::from_str::<Value>(text).unwrap_err();
+            let msg = baseline_json_error(text, err);
+            assert!(msg.starts_with("baseline is not valid JSON:"), "{msg}");
         }
     }
     #[test]
