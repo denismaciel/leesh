@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import io
-import json
 import os
+import shutil
 import struct
 import subprocess
+import tomllib
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock
@@ -86,73 +85,48 @@ def test_local_binary_override(
     source.write_bytes(b"local executable")
     source.chmod(0o600)
     monkeypatch.setenv("LEESH_NATIVE_BINARY", str(source))
-    network = Mock(side_effect=AssertionError("local builds must not download"))
-    monkeypatch.setattr(build_backend.urllib.request, "urlopen", network)
-    result = build_backend.bundle_binary(tmp_path, "1.2.3", target)
+    compile_rust = Mock(side_effect=AssertionError("use the supplied executable"))
+    monkeypatch.setattr(build_backend.subprocess, "run", compile_rust)
+    result = build_backend.bundle_binary(tmp_path, target)
     assert result == tmp_path / "src" / "leesh" / "_bin" / filename
     assert result.read_bytes() == source.read_bytes()
     if os.name != "nt":
         assert result.stat().st_mode & 0o777 == 0o755
-    network.assert_not_called()
+    compile_rust.assert_not_called()
 
 
-def write_manifest(root: Path, data: bytes, version: str = "1.2.3") -> None:
-    (root / "native-artifacts.json").write_text(
-        json.dumps(
-            {
-                "version": version,
-                "sha256": {
-                    "leesh-rust-x86_64-unknown-linux-musl": hashlib.sha256(data).hexdigest()
-                },
-            }
-        )
-    )
+def test_source_build_uses_locked_checkout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    binary = tmp_path / "rust/target/release/leesh-rust"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"compiled")
+    compile_rust = Mock()
+    monkeypatch.setattr(build_backend.subprocess, "run", compile_rust)
+    result = build_backend.bundle_binary(tmp_path / "stage", "x86_64-unknown-linux-musl")
+    assert result.read_bytes() == b"compiled"
+    args = compile_rust.call_args.args[0]
+    assert args[:2] == ["cargo", "build"]
+    assert "--locked" in args and "rust/Cargo.toml" in args
+    assert compile_rust.call_args.kwargs["check"]
 
 
-def test_release_download_verifies_checksum(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    data = b"verified release executable"
-    write_manifest(tmp_path, data)
-    download = Mock(return_value=io.BytesIO(data))
-    monkeypatch.setattr(build_backend.urllib.request, "urlopen", download)
-    result = build_backend.bundle_binary(tmp_path, "1.2.3", "x86_64-unknown-linux-musl")
-    assert result.read_bytes() == data
-    if os.name != "nt":
-        assert result.stat().st_mode & 0o777 == 0o755
-    download.assert_called_once()
-    request = download.call_args.args[0]
-    assert request.full_url == (
-        "https://github.com/denismaciel/leesh/releases/download/v1.2.3/"
-        "leesh-rust-x86_64-unknown-linux-musl"
-    )
-    assert download.call_args.kwargs == {"timeout": 120}
-
-
-def test_bad_download_preserves_existing_binary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_manifest(tmp_path, b"expected binary")
-    existing = tmp_path / "src" / "leesh" / "_bin" / "leesh-rust"
-    existing.parent.mkdir(parents=True)
-    existing.write_bytes(b"previous binary")
+def test_source_build_fails_closed(tmp_path, monkeypatch):
+    stale = tmp_path / "rust/target/release/leesh-rust"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"stale")
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        build_backend.urllib.request, "urlopen", Mock(return_value=io.BytesIO(b"wrong binary"))
+        build_backend.subprocess, "run", Mock(side_effect=subprocess.CalledProcessError(1, "cargo"))
     )
-    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        build_backend.bundle_binary(tmp_path, "1.2.3", "x86_64-unknown-linux-musl")
-    assert existing.read_bytes() == b"previous binary"
+    with pytest.raises(subprocess.CalledProcessError):
+        build_backend.bundle_binary(tmp_path, "x86_64-unknown-linux-musl")
+    assert not (tmp_path / "src/leesh/_bin/leesh-rust").exists()
 
 
-def test_manifest_version_must_match_package(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_manifest(tmp_path, b"binary", version="1.2.2")
-    network = Mock(side_effect=AssertionError("reject stale manifest before downloading"))
-    monkeypatch.setattr(build_backend.urllib.request, "urlopen", network)
-    with pytest.raises(RuntimeError, match="manifest does not match"):
-        build_backend.bundle_binary(tmp_path, "1.2.3", "x86_64-unknown-linux-musl")
-    network.assert_not_called()
+def test_cross_build_requires_explicit_executable(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEESH_NATIVE_TARGET", "aarch64-apple-darwin")
+    with pytest.raises(RuntimeError, match="require LEESH_NATIVE_BINARY"):
+        build_backend.bundle_binary(tmp_path, "aarch64-apple-darwin")
 
 
 @pytest.mark.parametrize("target", ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"])
@@ -168,7 +142,6 @@ def test_cross_platform_wheel_preserves_editable_binary(
     target_binary = tmp_path / "macos-executable"
     payload = elf_executable() if "linux" in target else b"macOS executable"
     target_binary.write_bytes(payload)
-    (tmp_path / "native-artifacts.json").write_text("{}")
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "leesh"\nversion = "1.2.3"\n'
         '[project.scripts]\nleesh = "leesh._native:main"\n'
@@ -250,80 +223,41 @@ def test_portable_tag_rejects_unproven_executable(tmp_path, data):
         build_backend.verify_static_linux(binary, "x86_64-unknown-linux-musl")
 
 
-def native_run_info():
-    return {
-        "status": "completed",
-        "conclusion": "success",
-        "event": "workflow_dispatch",
-        "path": ".github/workflows/native-release.yml",
-        "head_branch": "main",
-        "repository": {"full_name": release.REPO},
-        "head_repository": {"full_name": release.REPO},
-        "head_sha": "a" * 40,
-    }
+@pytest.mark.parametrize("tag", ["v0.0.0", "v01.2.3", "1.2.3", "v1.2", "v1.2.3rc1", "v1.2.3\n"])
+def test_invalid_release_tag_is_rejected(tag):
+    with pytest.raises(SystemExit, match="release tag"):
+        release.stamp(tag)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("status", "in_progress"),
-        ("conclusion", "failure"),
-        ("event", "pull_request"),
-        ("head_branch", "topic"),
-        ("path", ".github/workflows/ci.yml"),
-        ("repository", {"full_name": "fork/leesh"}),
-        ("head_repository", {"full_name": "fork/leesh"}),
-        ("head_sha", "bad"),
-    ],
-)
-def test_native_run_rejects_wrong_provenance(tmp_path, monkeypatch, field, value):
-    info = native_run_info()
-    info[field] = value
-    monkeypatch.setattr(release, "output", Mock(return_value=json.dumps(info)))
-    commands = Mock()
-    monkeypatch.setattr(release, "run", commands)
-    with pytest.raises(SystemExit, match="canonical main"):
-        release.download_run("123", tmp_path)
-    commands.assert_not_called()
+def test_release_stamps_only_local_packages(tmp_path, monkeypatch):
+    (tmp_path / "rust").mkdir()
+    for package, manifest, lock in (
+        ("leesh", "pyproject.toml", "uv.lock"),
+        ("leesh-rust", "rust/Cargo.toml", "rust/Cargo.lock"),
+    ):
+        for filename in (manifest, lock):
+            path = tmp_path / filename
+            shutil.copyfile(release.ROOT / filename, path)
+            # Also run in a release checkout, where the package has already been stamped.
+            text = path.read_text().replace(
+                f'name = "{package}"\nversion = "{release.version()}"',
+                f'name = "{package}"\nversion = "0.0.0"',
+            )
+            path.write_text(text)
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    monkeypatch.setenv("RELEASE_TAG", "v1.2.3")
+    release.stamp("v1.2.3")
+    assert release.version() == "1.2.3"
+    for name, lock in (("leesh", "uv.lock"), ("leesh-rust", "rust/Cargo.lock")):
+        packages = tomllib.loads((tmp_path / lock).read_text())["package"]
+        assert [p["version"] for p in packages if p["name"] == name] == ["1.2.3"]
+    monkeypatch.setenv("RELEASE_TAG", "v1.2.4")
+    with pytest.raises(SystemExit, match="does not match"):
+        release.version()
 
 
-def test_native_run_checks_canonical_main_and_unchanged_inputs(tmp_path, monkeypatch):
-    info = native_run_info()
-    monkeypatch.setattr(release, "output", Mock(side_effect=[json.dumps(info), ""]))
-    commands = Mock()
-    monkeypatch.setattr(release, "run", commands)
-    assert release.download_run("123", tmp_path) == info
-    calls = [call.args for call in commands.call_args_list]
-    assert calls[0] == (
-        "git",
-        "fetch",
-        "--no-tags",
-        f"https://github.com/{release.REPO}.git",
-        "refs/heads/main",
-    )
-    assert calls[1] == ("git", "merge-base", "--is-ancestor", info["head_sha"], "FETCH_HEAD")
-    assert calls[2][:5] == ("git", "diff", "--exit-code", info["head_sha"], "HEAD")
-    assert calls[-1][:3] == ("gh", "run", "download")
-
-
-@pytest.mark.parametrize("failure", ["ancestor", "dirty", "diff"])
-def test_native_run_never_downloads_untrusted_inputs(tmp_path, monkeypatch, failure):
-    info = native_run_info()
-    monkeypatch.setattr(
-        release,
-        "output",
-        Mock(side_effect=[json.dumps(info), "M rust/Cargo.toml" if failure == "dirty" else ""]),
-    )
-    calls = []
-
-    def command(*args):
-        calls.append(args)
-        if (failure == "ancestor" and args[:2] == ("git", "merge-base")) or (
-            failure == "diff" and args[:2] == ("git", "diff")
-        ):
-            raise subprocess.CalledProcessError(1, args)
-
-    monkeypatch.setattr(release, "run", command)
-    with pytest.raises((SystemExit, subprocess.CalledProcessError)):
-        release.download_run("123", tmp_path)
-    assert not any(call[:3] == ("gh", "run", "download") for call in calls)
+def test_stamp_rejects_missing_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    (tmp_path / "pyproject.toml").write_text('name = "other"\nversion = "0.0.0"')
+    with pytest.raises(SystemExit, match="unique development version"):
+        release.stamp("v1.2.3")

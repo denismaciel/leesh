@@ -3,7 +3,11 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "build_backend.py"
+      - "scripts/release.py"
 
 permissions:
   contents: read
@@ -20,91 +24,108 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require releases to come from main
-        env:
-          RELEASE_EVENT: ${{ github.event_name }}
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_REPOSITORY: ${{ github.repository }}
+      - name: Require tags on canonical main
+        if: github.event_name == 'push'
         run: |
-          if [ "$RELEASE_EVENT" = push ]; then
-            test "$RELEASE_REPOSITORY" = denismaciel/leesh
-            [[ "$RELEASE_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            git fetch origin main:refs/remotes/origin/main
-            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-          fi
+          test "$GITHUB_REPOSITORY" = denismaciel/leesh
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
 
   ci:
+    if: github.event_name == 'push'
     needs: validate
     uses: ./.github/workflows/ci.yml
 
-  stage:
-    needs: ci
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
+  distributions:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            macos_target: "10.13"
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            macos_target: "11.0"
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.1' }}
+      UV_NO_CACHE: "1"
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+      CFLAGS: "-O2 -std=gnu11"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
         with:
-          enable-cache: false
           version: "0.12.4"
-          python-version: "3.14"
-      - name: Verify provenance and stage the pinned native binaries
+          enable-cache: false
+          python-version: "3.12"
+      - name: Set package versions from the tag
+        shell: bash
+        run: uv run --no-project python scripts/release.py stamp "$RELEASE_TAG"
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
+      - name: Install musl compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build native executable
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then export CC=musl-gcc; fi
+          # Ubuntu's musl wrapper cannot link GCC's glibc-based ARM atomic helpers.
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            export CFLAGS="$CFLAGS -mno-outline-atomics"
+          fi
+          # Keep Windows installations independent of a separately installed VC runtime.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo +1.100.0 build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.target }}
+      - name: Test and package the native executable
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: uv run --no-project python scripts/release.py stage
+          TARGET: ${{ matrix.target }}
+        run: |
+          suffix=""
+          if [ "$RUNNER_OS" = "Windows" ]; then suffix=".exe"; fi
+          binary="$PWD/rust/target/$TARGET/release/leesh-rust$suffix"
+          "$binary" rules
+          if [ "$RUNNER_OS" = "Windows" ]; then binary="$(cygpath -m "$binary")"; fi
+          export LEESH_NATIVE_BINARY="$binary"
+          export LEESH_RUST_BINARY="$binary"
+          uv sync --locked
+          uv run --no-sync pytest tests/test_native.py tests/test_launcher.py tests/test_packaging.py
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
+            # Build the Linux wheel from the same sdist that will be published.
+            uv build --no-sources
+          else
+            uv build --wheel --no-sources
+          fi
+          uv run --no-project python scripts/release.py verify "$TARGET"
+          unset LEESH_NATIVE_BINARY LEESH_RUST_BINARY
+          uv run --isolated --no-project --with dist/leesh-*.whl leesh rules
+          uv run --isolated --no-project --with dist/leesh-*.whl leesh --help | grep -F "Usage: leesh"
+          uv run --isolated --no-project --with dist/leesh-*.whl python -m leesh rules
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-assets
-          path: dist/release/*
+          name: dist-${{ matrix.target }}
+          path: dist/
           if-no-files-found: error
-
-  publish:
-    if: github.repository == 'denismaciel/leesh' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: stage
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: release-assets
-          path: dist
-      - name: Publish verified immutable assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          cd dist
-          sha256sum --check SHA256SUMS
-          gh release create "$RELEASE_TAG" ./* --verify-tag --draft --generate-notes
-          gh release edit "$RELEASE_TAG" --draft=false
-
-  verify-published:
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
-        with:
-          enable-cache: false
-          version: "0.12.4"
-          python-version: "3.14"
-      - name: Verify published Git install without Rust
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: uv run --no-project --isolated --with "leesh @ git+https://github.com/denismaciel/leesh.git@$RELEASE_TAG" leesh rules
+          retention-days: 7
 
   publish-pypi:
     if: github.repository == 'denismaciel/leesh' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [stage, publish, verify-published]
+    needs: [ci, distributions]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -115,22 +136,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: release-assets
-          path: verified-assets
-      - name: Verify and select Python distributions
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Require all five wheels and one source distribution for this tag
         run: |
-          cd verified-assets
-          sha256sum --check --strict SHA256SUMS
-          mkdir ../dist
-          wheels=(*.whl)
-          sources=(*.tar.gz)
+          cd dist
+          version="${GITHUB_REF_NAME#v}"
+          shopt -s nullglob
+          wheels=("leesh-$version-py3-none-"*.whl)
+          files=(*)
+          test "${#files[@]}" -eq 6
           test "${#wheels[@]}" -eq 5
-          test "${#sources[@]}" -eq 1
-          for package in "${wheels[@]}" "${sources[@]}"; do
-            test -f "$package"
-            grep -Fqx -- "$(sha256sum -- "$package")" SHA256SUMS
-            cp -- "$package" ../dist/
-          done
+          test -f "leesh-$version.tar.gz"
       # No checkout, package installation, or builds in the credential-bearing job.
       - name: Publish to PyPI with attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

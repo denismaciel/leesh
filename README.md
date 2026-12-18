@@ -47,15 +47,23 @@ To add it to a project's development dependencies:
 uv add --dev leesh
 ```
 
-With [pre-commit](https://pre-commit.com/):
+With [pre-commit](https://pre-commit.com/), use a local hook to install a pinned PyPI wheel in an isolated environment.
 
 ```yaml
 repos:
-  - repo: https://github.com/denismaciel/leesh
-    rev: v0.32.0
+  - repo: local
     hooks:
       - id: leesh
+        name: leesh
+        language: python
+        additional_dependencies: [leesh==0.32.0]
+        entry: leesh check
+        types: [python]
+        pass_filenames: false
+        require_serial: true
 ```
+
+Direct Git hooks and source installs for versions after 0.32.0 require the [Rust build toolchain](docs/development.md).
 
 ## Quick start
 

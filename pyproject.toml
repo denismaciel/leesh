@@ -1,6 +1,6 @@
 [project]
 name = "leesh"
-version = "0.32.0"
+version = "0.0.0"
 description = "Strict architecture linting for Python functional cores and imperative shells"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,11 +37,11 @@ backend-path = ["."]
 
 [tool.uv]
 required-version = "==0.12.4"
-cache-keys = [{ file = "pyproject.toml" }, { file = "build_backend.py" }, { file = "native-artifacts.json" }, { file = "rust/target/release/leesh-rust" }, { env = "LEESH_NATIVE_BINARY" }, { env = "LEESH_NATIVE_TARGET" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "build_backend.py" }, { file = "rust/Cargo.lock" }, { file = "rust/src/**/*.rs" }, { file = "rust/target/release/leesh-rust" }, { env = "LEESH_NATIVE_BINARY" }, { env = "LEESH_NATIVE_TARGET" }]
 
 [tool.uv.build-backend]
 module-name = "leesh"
-source-include = ["leesh-core/src/**", "leesh-core/pyproject.toml", "leesh-core/LICENSE", "leesh-core/README.md", "build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "native-artifacts.json", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
+source-include = ["leesh-core/src/**", "leesh-core/pyproject.toml", "leesh-core/LICENSE", "leesh-core/README.md", "build_backend.py", "rust-toolchain.toml", "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock", "rust/README.md", "rust/LICENSE*", "tests/**", "docs/**", "benchmarks/**", "scripts/**", "CHANGELOG.md", "leesh.toml", "uv.lock", ".pre-commit-hooks.yaml"]
 source-exclude = ["_bin/**", "**/target/**", "**/__pycache__/**"]
 
 [dependency-groups]
