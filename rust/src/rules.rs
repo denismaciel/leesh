@@ -202,7 +202,7 @@ pub fn check_local(
 
     // Rewritten annotations have new node IDs. Keep their tree, bindings and aliases together.
     let parsed_all = if inner {
-        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package)
+        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package, file.symbols)
     } else {
         None
     };

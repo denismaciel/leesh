@@ -48,7 +48,7 @@ impl<'a> Aliases<'a> {
         self.walk(n, syms, Traversal::Nested, f);
     }
 
-    /// Callback parameters and results do not describe the data stored in the field.
+    /// Skip callback signatures, class objects and predicate narrowing targets.
     pub(super) fn visit_data(
         &self,
         n: &'a Node,
@@ -136,6 +136,10 @@ impl<'a> Aliases<'a> {
                             v,
                             "typing.Callable"
                                 | "collections.abc.Callable"
+                                | "typing.TypeGuard"
+                                | "typing.TypeIs"
+                                | "typing_extensions.TypeGuard"
+                                | "typing_extensions.TypeIs"
                                 | "typing.Type"
                                 | "builtins.type"
                         )

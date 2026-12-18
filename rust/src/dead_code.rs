@@ -1118,6 +1118,17 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                                 || ((sum.is_conftest || is_plugin)
                                     && def.name.starts_with(PYTEST_HOOK_PREFIX))
                         }
+                        DeadDefKind::Variable if def.parent_id == 0 => {
+                            // Pytest reads module globals and discovers fixtures by object,
+                            // including imported fixtures assigned to a local name.
+                            PYTEST_MAGIC_GLOBALS.contains(&&*def.name)
+                                || ((def.flags & def_flags::IS_NAME_ALIAS) != 0
+                                    && adj[nid].iter().any(|&target| {
+                                        get_def(target).is_some_and(|d| {
+                                            d.flags & def_flags::IS_PYTEST_FIXTURE != 0
+                                        })
+                                    }))
+                        }
                         DeadDefKind::Class if def.parent_id == 0 => def.name.starts_with("Test"),
                         DeadDefKind::Method => {
                             let parent_nid = local_to_node[src_idx][&def.parent_id];

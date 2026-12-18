@@ -30,6 +30,26 @@ def test_dead_code_is_opt_in_by_default(project: Project) -> None:
     assert "LIT510" in codes
 
 
+def test_cast_uses_quoted_types_but_not_ordinary_strings(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: (
+                "from typing import cast as narrow\n"
+                "from typing_extensions import cast\n"
+                "class User: pass\n"
+                "class Config: pass\n"
+                "class Unused: pass\n"
+                "class Other: pass\n"
+                "def convert(label, value): return value\n"
+                "print(narrow('list[User]', []), cast('Config', 'Unused'), convert('Other', 1))\n"
+            ),
+        }
+    )
+    unused = {f.target for f in project.findings(MAIN) if f.code == "LIT511"}
+    assert unused == {"Unused", "Other"}
+
+
 def test_lit501_forbids_opaque_dispatch_outside_boundary_and_test(project: Project) -> None:
     _enable_dead_code(project)
     project.write(
@@ -997,3 +1017,30 @@ def test_lit512_callable_protocols_generic_returns_and_any_cast_fakes(project: P
     )
     assert _lit512(project, PORTS) == ["unused protocol method 'Runner.unused_run'"]
     assert _lit512(project, UNIT_TEST) == []
+
+
+def test_pytest_module_globals_and_fixture_aliases_are_roots(project: Project) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            "tests/helpers.py": (
+                "import pytest\n"
+                "@pytest.fixture\n"
+                "def database(): return 42\n"
+                "def helper(): return 1\n"
+            ),
+            UNIT_TEST: (
+                "import pytest\n"
+                "from tests.helpers import database as shared_db, helper\n"
+                "FLAG = True\n"
+                "pytestmark = pytest.mark.skipif(FLAG, reason='offline')\n"
+                "session = shared_db\n"
+                "other: object = shared_db\n"
+                "unused = helper\n"
+                "also_unused = (shared_db, helper)\n"
+                "def test_query(session): assert session == 42\n"
+            ),
+        }
+    )
+    unused = {f.target for f in project.findings(UNIT_TEST) if f.code == "LIT511"}
+    assert unused == {"unused", "also_unused"}
