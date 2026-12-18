@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Skip reachability analysis for file-local dead-code rules and reuse protocol matches across graph passes.
+
+## 0.33.0
+
 - Publish wheels and source distributions directly to PyPI from version tags. Git and source installs compile the locked Rust sources.
 - Enable individual checks by code or name under `[rules]`. Existing workspace checks stay enabled.
 - Detect missing imports from workspace modules (LIT107), shared persisted and API shapes (LIT108) and unread constructor attributes (LIT515).

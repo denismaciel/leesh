@@ -67,6 +67,11 @@ set to false still allows individual opt-ins. Rule selection cannot turn off
 existing checks. Unknown rules are manifest errors. LIT108 needs configured
 shape boundaries, and LIT601–603 require the verified profile.
 
+LIT501, LIT502, LIT503 and LIT513 check each file independently. LIT510,
+LIT511, LIT512 and LIT514 build a workspace reachability graph. LIT514
+uses this graph to recognize callbacks and interface implementations.
+LIT515 uses a separate attribute analysis.
+
 ## Choosing stricter Python checks
 
 The five switches below are independent. Each works with either value of

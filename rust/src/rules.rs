@@ -260,12 +260,14 @@ pub fn check_local(
     if policy.python_quality {
         flow::check(file, &mut out);
     }
-    let dead_code = if dead_code_mode {
-        Some(Box::new(dead_code_local::check_and_extract(
+    let dead_code = if policy.local_dead_code {
+        dead_code_local::check_and_extract(
             file,
             parsed_all.as_ref(),
+            policy,
+            dead_code_mode,
             &mut out,
-        )))
+        )
     } else {
         None
     };

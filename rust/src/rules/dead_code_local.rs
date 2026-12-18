@@ -264,73 +264,107 @@ fn is_all_target(node: &Node) -> bool {
 pub(super) fn check_and_extract(
     file: &FileContext<'_>,
     parsed_all: Option<&(Node, symbols::Symbols)>,
+    policy: &Policy,
+    graph: bool,
     out: &mut Vec<Finding>,
-) -> DeadCodeSummary {
+) -> Option<Box<DeadCodeSummary>> {
     let _span = crate::profile::span("dead_code_local");
 
-    // 1. LIT501: opaque-dispatch in shell, adapter, router, transaction.
-    let check_opaque = file.has_layer(&["shell", "adapter", "router", "transaction"]);
-    if check_opaque {
-        for &node in file.nodes {
-            if loaded(file, node)
-                && !file.symbols.is_unknown(node)
-                && file.symbols.all(node, is_opaque_dispatch)
-            {
-                let text = file.symbols.joined(node);
-                out.push(finding(
-                    file,
-                    node,
-                    "LIT501",
-                    format!(
-                        "{text} defeats static reachability; move dynamic dispatch to a boundary module"
-                    ),
-                    Some(text),
-                ));
-            }
-            let k = kind(node);
-            if k == "Attribute" && s(node, "attr") == "__dict__" {
-                out.push(finding(
-                    file,
-                    node,
-                    "LIT501",
-                    "__dict__ defeats static reachability; access attributes explicitly",
-                    Some("__dict__".into()),
-                ));
-            }
-            if k == "Call"
-                && file.symbols.only(child(node, "func"), "builtins.getattr")
-                && items(node, "args")
-                    .get(1)
-                    .is_none_or(|a| kind(a) != "Constant" || !a["value"].is_string())
-            {
-                out.push(finding(
+    let enabled = |code: &str| !policy.inactive_rules.contains(code);
+    if enabled("LIT501") && file.has_layer(&["shell", "adapter", "router", "transaction"]) {
+        check_opaque_dispatch(file, out);
+    }
+    // Even when LIT502 is disabled the graph needs static __all__ exports.
+    let static_all = if graph || enabled("LIT502") {
+        check_exports(file, out)
+    } else {
+        None
+    };
+    if enabled("LIT503") && file.has_layer(&["shell", "adapter", "router"]) {
+        check_untyped_receivers(file, out);
+    }
+    if enabled("LIT513") && !file.layer().is_empty() {
+        check_unreachable_block(file, items(file.tree, "body"), out);
+    }
+    if !graph {
+        return None;
+    }
+
+    // 5. Extract compact DeadCodeSummary using parsed string annotations if present.
+    let owned_parsed = if parsed_all.is_none() {
+        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package)
+    } else {
+        None
+    };
+    let (tree, syms): (&Node, &symbols::Symbols) = match parsed_all.or(owned_parsed.as_ref()) {
+        Some((t, s)) => (t, s),
+        None => (file.tree, file.symbols),
+    };
+
+    Some(Box::new(extract_summary(file, tree, syms, static_all)))
+}
+
+fn check_opaque_dispatch(file: &FileContext<'_>, out: &mut Vec<Finding>) {
+    for &node in file.nodes {
+        if loaded(file, node)
+            && !file.symbols.is_unknown(node)
+            && file.symbols.all(node, is_opaque_dispatch)
+        {
+            let text = file.symbols.joined(node);
+            out.push(finding(
+                file,
+                node,
+                "LIT501",
+                format!(
+                    "{text} defeats static reachability; move dynamic dispatch to a boundary module"
+                ),
+                Some(text),
+            ));
+        }
+        let k = kind(node);
+        if k == "Attribute" && s(node, "attr") == "__dict__" {
+            out.push(finding(
+                file,
+                node,
+                "LIT501",
+                "__dict__ defeats static reachability; access attributes explicitly",
+                Some("__dict__".into()),
+            ));
+        }
+        if k == "Call"
+            && file.symbols.only(child(node, "func"), "builtins.getattr")
+            && items(node, "args")
+                .get(1)
+                .is_none_or(|a| kind(a) != "Constant" || !a["value"].is_string())
+        {
+            out.push(finding(
                     file,
                     node,
                     "LIT501",
                     "dynamic getattr defeats static reachability; access attributes explicitly or move to a boundary",
                     Some("builtins.getattr".into()),
                 ));
-            }
-        }
-        for stmt in items(file.tree, "body") {
-            if matches!(kind(stmt), "FunctionDef" | "AsyncFunctionDef")
-                && matches!(s(stmt, "name"), "__getattr__" | "__dir__")
-            {
-                add(
-                    out,
-                    file,
-                    stmt,
-                    "LIT501",
-                    format!(
-                        "module-level {} defeats static reachability; export names explicitly",
-                        s(stmt, "name")
-                    ),
-                );
-            }
         }
     }
+    for stmt in items(file.tree, "body") {
+        if matches!(kind(stmt), "FunctionDef" | "AsyncFunctionDef")
+            && matches!(s(stmt, "name"), "__getattr__" | "__dir__")
+        {
+            add(
+                out,
+                file,
+                stmt,
+                "LIT501",
+                format!(
+                    "module-level {} defeats static reachability; export names explicitly",
+                    s(stmt, "name")
+                ),
+            );
+        }
+    }
+}
 
-    // 2. LIT502: opaque-exports across all layers (including marker).
+fn check_exports(file: &FileContext<'_>, out: &mut Vec<Finding>) -> Option<Box<[Box<str>]>> {
     let mut static_all: Option<Box<[Box<str>]>> = None;
     for &node in file.nodes {
         if kind(node) == "ImportFrom" && items(node, "names").iter().any(|a| s(a, "name") == "*") {
@@ -411,28 +445,7 @@ pub(super) fn check_and_extract(
         }
     }
 
-    // 3. LIT503: untyped-receiver in shell, adapter, router.
-    if file.has_layer(&["shell", "adapter", "router"]) {
-        check_untyped_receivers(file, out);
-    }
-
-    // 4. LIT513: intra-procedural unreachable code (all non-empty layers).
-    if !file.layer().is_empty() {
-        check_unreachable_block(file, items(file.tree, "body"), out);
-    }
-
-    // 5. Extract compact DeadCodeSummary using parsed string annotations if present.
-    let owned_parsed = if parsed_all.is_none() {
-        capabilities::parsed_all_annotations(file.tree, file.nodes, file.package)
-    } else {
-        None
-    };
-    let (tree, syms): (&Node, &symbols::Symbols) = match parsed_all.or(owned_parsed.as_ref()) {
-        Some((t, s)) => (t, s),
-        None => (file.tree, file.symbols),
-    };
-
-    extract_summary(file, tree, syms, static_all)
+    static_all
 }
 
 fn check_untyped_receivers(file: &FileContext<'_>, out: &mut Vec<Finding>) {
