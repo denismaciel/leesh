@@ -1,4 +1,4 @@
-.PHONY: dev check test build release-check release-prepare
+.PHONY: dev check test build release-check
 
 dev:
 	uv sync --locked
@@ -17,7 +17,3 @@ build:
 
 release-check: dev
 	uv run --no-sync python scripts/release.py check
-
-# RUN_ID is a successful Native release artifacts workflow run from this source.
-release-prepare:
-	uv run --no-project python scripts/release.py prepare $(RUN_ID)

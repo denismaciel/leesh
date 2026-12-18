@@ -33,7 +33,6 @@ Makefile targets:
 | `make test` | `pytest` and `leesh check` |
 | `make build` | `uv build --no-sources` |
 | `make release-check` | Verify built wheel and sdist in clean environments |
-| `make release-prepare RUN_ID=<id>` | Generate `native-artifacts.json` from a native workflow run |
 
 ### Reproduce a Python CI shard
 
@@ -79,11 +78,11 @@ uv run leesh rules --format markdown > docs/rules.md
 
 ## Installing from Git or source
 
-Git and source-distribution installs download the matching release binary and verify its pinned SHA-256 against `native-artifacts.json`; installed packages run offline:
-
-```bash
-uv add --dev 'leesh @ git+https://github.com/denismaciel/leesh.git@v0.32.0'
-```
+PyPI wheels include the executable and need no Rust installation. Git and
+source-distribution installs compile the bundled Rust sources with
+`cargo build --locked --release` and require the developer toolchain above.
+Git checkouts use the development version `0.0.0`. Use a versioned PyPI
+wheel for a release pin. Installed packages run offline.
 
 ## Further reading
 

@@ -1,4 +1,4 @@
-"""Bundle a verified release executable when installing from Git or an sdist."""
+"""Package a CI-built executable or compile the locked Rust sources locally."""
 
 from __future__ import annotations
 
@@ -6,14 +6,13 @@ import base64
 import csv
 import hashlib
 import io
-import json
 import os
 import platform
 import shutil
 import struct
+import subprocess
+import sysconfig
 import tempfile
-import tomllib
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -47,27 +46,34 @@ def native_platform() -> tuple[str, str]:
     return PLATFORMS[key]
 
 
-def bundle_binary(root: Path, version: str, target: str) -> Path:
+def bundle_binary(root: Path, target: str) -> Path:
     suffix = ".exe" if target.endswith("windows-msvc") else ""
     destination = root / "src" / "leesh" / "_bin" / f"leesh-rust{suffix}"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    override = os.environ.get("LEESH_NATIVE_BINARY")
-    if override:
-        # Explicit local/CI builds can supply an executable built from this checkout.
-        shutil.copyfile(override, destination)
+    if override := os.environ.get("LEESH_NATIVE_BINARY"):
+        source = Path(override)
     else:
-        manifest = json.loads((root / "native-artifacts.json").read_text())
-        if manifest["version"] != version:
-            raise RuntimeError("Native artifact manifest does not match the Python package version")
-        asset = f"leesh-rust-{target}{suffix}"
-        expected = manifest["sha256"][asset]
-        url = f"https://github.com/denismaciel/leesh/releases/download/v{version}/{asset}"
-        request = urllib.request.Request(url, headers={"User-Agent": "leesh-python-build"})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise RuntimeError(f"SHA-256 mismatch for {asset}; refusing to package it")
-        destination.write_bytes(data)
+        if os.environ.get("LEESH_NATIVE_TARGET"):
+            raise RuntimeError("Cross builds require LEESH_NATIVE_BINARY")
+        # Git and sdist installs build what they checked out, without release assets.
+        target_dir = Path.cwd() / "rust" / "target"
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--manifest-path",
+                "rust/Cargo.toml",
+                "--target-dir",
+                str(target_dir),
+                "--bin",
+                "leesh-rust",
+            ],
+            check=True,
+        )
+        source = target_dir / "release" / destination.name
+    shutil.copyfile(source, destination)
     destination.chmod(0o755)
     return destination
 
@@ -162,24 +168,23 @@ def _retag(wheel: Path, tag: str, binary: Path | None = None) -> str:
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    root = Path.cwd()
-    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
     target, platform_tag = native_platform()
     # Cross-platform release builds must not replace an editable install's binary.
     with tempfile.TemporaryDirectory(prefix="leesh-wheel-") as temporary:
-        staging = Path(temporary)
-        shutil.copyfile(root / "native-artifacts.json", staging / "native-artifacts.json")
-        binary = bundle_binary(staging, version, target)
-        verify_static_linux(binary, target)
+        binary = bundle_binary(Path(temporary), target)
+        if os.environ.get("LEESH_NATIVE_BINARY"):
+            verify_static_linux(binary, target)
+        else:
+            # A host build cannot claim the portability of the release toolchains.
+            platform_tag = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         name = uv_build.build_wheel(wheel_directory, config_settings, metadata_directory)
         return _retag(Path(wheel_directory) / name, f"py3-none-{platform_tag}", binary)
 
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
     root = Path.cwd()
-    version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
     target, platform_tag = native_platform()
-    bundle_binary(root, version, target)
+    bundle_binary(root, target)
     # Editable development builds may use the host toolchain and dynamic libc.
     if target.endswith("linux-musl"):
         platform_tag = "linux_" + target.removesuffix("-unknown-linux-musl")

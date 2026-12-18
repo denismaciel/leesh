@@ -1,4 +1,4 @@
-"""Prepare pinned binaries, verify distributions, and stage immutable release assets."""
+"""Stamp the release checkout and verify the distributions before publication."""
 
 from __future__ import annotations
 
@@ -6,12 +6,9 @@ import argparse
 import base64
 import csv
 import hashlib
-import html
 import io
-import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +17,6 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = "denismaciel/leesh"
 TARGETS = {
     "x86_64-unknown-linux-musl": "manylinux_2_28_x86_64.musllinux_1_2_x86_64",
     "aarch64-unknown-linux-musl": "manylinux_2_28_aarch64.musllinux_1_2_aarch64",
@@ -30,17 +26,36 @@ TARGETS = {
 }
 
 
-def run(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
-    subprocess.run(args, cwd=cwd, env=env, check=True)
+def run(*args: str, cwd: Path = ROOT) -> None:
+    subprocess.run(args, cwd=cwd, check=True)
 
 
-def output(*args: str) -> str:
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+def stamp(tag: str) -> None:
+    """Set only the local package version in the two manifests and their locks."""
+    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag) or tag == "v0.0.0":
+        raise SystemExit("Expected a release tag like v1.2.3")
+    for package, files in (
+        ("leesh", ("pyproject.toml", "uv.lock")),
+        ("leesh-rust", ("rust/Cargo.toml", "rust/Cargo.lock")),
+    ):
+        marker = f'name = "{package}"\nversion = "0.0.0"'
+        for filename in files:
+            path = ROOT / filename
+            text = path.read_text(encoding="utf-8")
+            if text.count(marker) != 1:
+                raise SystemExit(f"Missing unique development version for {package} in {filename}")
+            path.write_text(
+                text.replace(marker, marker.replace("0.0.0", tag[1:])), encoding="utf-8"
+            )
 
 
 def version() -> str:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    rust = tomllib.loads((ROOT / "rust/Cargo.toml").read_text())["package"]["version"]
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    rust = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))["package"][
+        "version"
+    ]
     if project != rust:
         raise SystemExit("Python and Rust versions differ")
     if not re.fullmatch(r"\d+\.\d+\.\d+", project):
@@ -49,67 +64,6 @@ def version() -> str:
     if tag and tag != f"v{project}":
         raise SystemExit(f"Tag {tag!r} does not match v{project}")
     return project
-
-
-def asset(target: str) -> str:
-    return f"leesh-rust-{target}" + (".exe" if target.endswith("msvc") else "")
-
-
-def download_run(run_id: str, destination: Path) -> dict[str, object]:
-    if not run_id.isdecimal():
-        raise SystemExit("Expected a numeric native workflow run ID")
-    info = json.loads(output("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
-    if (
-        info.get("status") != "completed"
-        or info.get("conclusion") != "success"
-        or info.get("path") != ".github/workflows/native-release.yml"
-        or info.get("event") != "workflow_dispatch"
-        or info.get("head_branch") != "main"
-        or info.get("repository", {}).get("full_name") != REPO
-        or info.get("head_repository", {}).get("full_name") != REPO
-        or not re.fullmatch(r"[0-9a-f]{40}", info.get("head_sha", ""))
-    ):
-        raise SystemExit("Expected a successful canonical main workflow_dispatch native run")
-    # Fetch the canonical repository explicitly rather than trusting a local remote alias.
-    run("git", "fetch", "--no-tags", f"https://github.com/{REPO}.git", "refs/heads/main")
-    run("git", "merge-base", "--is-ancestor", info["head_sha"], "FETCH_HEAD")
-    inputs = [
-        "rust",
-        "leesh-core",
-        "src",
-        "build_backend.py",
-        "pyproject.toml",
-        "uv.lock",
-        "rust-toolchain.toml",
-        "scripts/release.py",
-        "tests/test_packaging.py",
-        ".github/workflows/native-release.yml",
-    ]
-    if output("git", "status", "--porcelain", "--", *inputs):
-        raise SystemExit("Commit build inputs before preparing/staging a release")
-    # Only metadata/docs may change between native preparation and the final tag.
-    run(
-        "git",
-        "diff",
-        "--exit-code",
-        info["head_sha"],
-        "HEAD",
-        "--",
-        *inputs,
-    )
-    run(
-        "gh",
-        "run",
-        "download",
-        run_id,
-        "--repo",
-        REPO,
-        "--pattern",
-        "native-*",
-        "--dir",
-        str(destination),
-    )
-    return info
 
 
 def verify_wheel(path: Path, binary: Path | None = None) -> None:
@@ -151,28 +105,6 @@ def verify_wheel(path: Path, binary: Path | None = None) -> None:
                 raise SystemExit(f"Invalid RECORD: {name}")
 
 
-def prepare(run_id: str) -> None:
-    current = version()
-    with tempfile.TemporaryDirectory(prefix="leesh-native-") as temporary:
-        work = Path(temporary)
-        download_run(run_id, work)
-        checksums = {}
-        for target in TARGETS:
-            path = work / f"native-{target}" / asset(target)
-            checksums[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        manifest = {
-            "version": current,
-            "rust_tree": output("git", "rev-parse", "HEAD:rust"),
-            "workflow_runs": [int(run_id)],
-            "sha256": checksums,
-        }
-        (ROOT / "native-artifacts.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(
-        "Prepared native-artifacts.json. Review and commit before tagging; "
-        "binaries are not rebuilt."
-    )
-
-
 def check() -> None:
     current = version()
     with tempfile.TemporaryDirectory(prefix="leesh-release-check-") as temporary:
@@ -211,63 +143,22 @@ def check() -> None:
                 run(str(scripts / executable), "rules", cwd=work)
 
 
-def stage() -> None:
+def verify_distribution(target: str) -> None:
     current = version()
-    manifest = json.loads((ROOT / "native-artifacts.json").read_text())
-    if manifest["version"] != current:
-        raise SystemExit("Manifest version differs from package")
-    if manifest["rust_tree"] != output("git", "rev-parse", "HEAD:rust"):
-        raise SystemExit("Rust sources changed since preparation")
-    if len(manifest["workflow_runs"]) != 1:
-        raise SystemExit("Expected one complete native build run")
-    with tempfile.TemporaryDirectory(prefix="leesh-stage-") as temporary:
-        work = Path(temporary)
-        download_run(str(manifest["workflow_runs"][0]), work / "native")
-        destination = work / "release"
-        destination.mkdir()
-        for target in TARGETS:
-            binary = work / "native" / f"native-{target}" / asset(target)
-            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-            if digest != manifest["sha256"][binary.name]:
-                raise SystemExit(f"Checksum mismatch: {binary.name}")
-            shutil.copy2(binary, destination / binary.name)
-            env = {
-                **os.environ,
-                "LEESH_NATIVE_TARGET": target,
-                "LEESH_NATIVE_BINARY": str(binary),
-            }
-            run("uv", "build", "--wheel", "--no-sources", "--out-dir", str(destination), env=env)
-            verify_wheel(next(destination.glob(f"*-py3-none-{TARGETS[target]}.whl")), binary)
-        run("uv", "build", "--sdist", "--no-sources", "--out-dir", str(destination))
-        checksums, links = [], []
-        for path in sorted(destination.iterdir()):
-            if path.name.startswith("."):
-                continue
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            checksums.append(f"{digest}  {path.name}\n")
-            if path.suffix == ".whl" or path.name.endswith(".tar.gz"):
-                url = f"https://github.com/{REPO}/releases/download/v{current}/{path.name}#sha256={digest}"
-                links.append(f'<a href="{html.escape(url)}">{html.escape(path.name)}</a><br>')
-        (destination / "SHA256SUMS").write_text("".join(checksums))
-        (destination / "index.html").write_text(
-            "<!doctype html><html><body>\n" + "\n".join(links) + "\n</body></html>\n"
-        )
-        final = ROOT / "dist/release"
-        if final.exists():
-            shutil.rmtree(final)
-        shutil.copytree(destination, final)
+    wheel = ROOT / "dist" / f"leesh-{current}-py3-none-{TARGETS[target]}.whl"
+    verify_wheel(wheel, Path(os.environ["LEESH_NATIVE_BINARY"]))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "check", "stage"])
-    parser.add_argument("run_id", nargs="?")
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("stamp").add_argument("tag")
+    commands.add_parser("check")
+    commands.add_parser("verify").add_argument("target", choices=TARGETS)
     args = parser.parse_args()
-    if args.command == "prepare":
-        if not args.run_id or not args.run_id.isdecimal():
-            parser.error("prepare requires a numeric workflow run ID")
-        prepare(args.run_id)
-    elif args.command == "stage":
-        stage()
+    if args.command == "stamp":
+        stamp(args.tag)
+    elif args.command == "verify":
+        verify_distribution(args.target)
     else:
         check()
