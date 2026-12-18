@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Track calls through typed casts, including methods on nested fields.
+
+## 0.33.2
+
 - Follow pytest module globals and fixture aliases when checking reachability.
 - Treat TypeGuard and TypeIs as boolean predicates when checking immutable signatures.
 - Follow quoted type references in typing.cast when checking reachability.

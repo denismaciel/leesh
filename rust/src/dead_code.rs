@@ -496,6 +496,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut value_escaped_defs: HashSet<usize> = HashSet::new();
     let mut escaped_classes: HashSet<usize> = HashSet::new();
+    let mut casts = Vec::new();
     let mut wired_protocols: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut owner_unknown_attrs: HashMap<usize, Vec<String>> = HashMap::new();
     // Workspace classes each source refers to by name (imports, annotations, calls).
@@ -763,6 +764,17 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
             if from_cids.is_empty() {
                 continue;
             }
+            if let Some(target) = tf.to_type.strip_prefix("cast:") {
+                let owner = local_to_node[src_idx][&tf.owner_id];
+                for expected in resolve_type_to_classes(src_idx, target) {
+                    for &actual in &from_cids {
+                        if expected != actual {
+                            casts.push((owner, expected, actual));
+                        }
+                    }
+                }
+                continue;
+            }
             let to_cids: Vec<usize> = if let Some(rest) = tf.to_type.strip_prefix("param:") {
                 if let Some((callee_raw, pos_str)) = rest.rsplit_once('#')
                     && let Ok(pos) = pos_str.parse::<usize>()
@@ -896,6 +908,45 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         }
         out
     };
+    // Index each pair once, including recursive types. A nested substitution
+    // becomes active only when the corresponding field or method is used.
+    let mut cast_members = HashMap::new();
+    let mut work: Vec<_> = casts
+        .iter()
+        .map(|&(_, expected, actual)| (expected, actual))
+        .collect();
+    while let Some(pair @ (expected, actual)) = work.pop() {
+        if cast_members.contains_key(&pair) {
+            continue;
+        }
+        let (Some(interface), Some(value)) = (classes.get(&expected), classes.get(&actual)) else {
+            continue;
+        };
+        let mut members = Vec::new();
+        for name in interface
+            .all_member_names
+            .intersection(&value.all_member_names)
+        {
+            for member in lookup_class_member(&classes, expected, name) {
+                let mut nested = Vec::new();
+                let actual_values = member_value_classes(actual, name);
+                for inner in member_value_classes(expected, name) {
+                    for &concrete in &actual_values {
+                        if inner != concrete {
+                            nested.push((inner, concrete));
+                        }
+                    }
+                }
+                work.extend(nested.iter().copied());
+                members.push(CastMember {
+                    member,
+                    implementations: lookup_class_member(&classes, actual, name),
+                    nested,
+                });
+            }
+        }
+        cast_members.insert(pair, members);
+    }
     for (src_idx, src) in w.sources.iter().enumerate() {
         let Some(sum) = summary_of(src) else {
             continue;
@@ -1298,6 +1349,8 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &classes,
         &subclasses_of,
         &implementations,
+        &casts,
+        &cast_members,
         &owner_unknown_attrs,
         &src_class_refs,
         &prod_roots,
@@ -1314,6 +1367,8 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
         &classes,
         &subclasses_of,
         &implementations,
+        &casts,
+        &cast_members,
         &owner_unknown_attrs,
         &src_class_refs,
         &all_roots,
@@ -1694,6 +1749,12 @@ fn protocol_implementations(
     wired
 }
 
+struct CastMember {
+    member: usize,
+    implementations: Vec<usize>,
+    nested: Vec<(usize, usize)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_reachability(
     w: &Workspace,
@@ -1703,6 +1764,8 @@ fn run_reachability(
     classes: &HashMap<usize, ClassInfo>,
     subclasses_of: &HashMap<usize, Vec<usize>>,
     implementations: &HashMap<usize, HashSet<usize>>,
+    casts: &[(usize, usize, usize)],
+    cast_members: &HashMap<(usize, usize), Vec<CastMember>>,
     owner_unknown_attrs: &HashMap<usize, Vec<String>>,
     src_class_refs: &[HashSet<usize>],
     roots: &[usize],
@@ -1728,6 +1791,7 @@ fn run_reachability(
         enqueue(r, Pred::Root, &mut live, &mut queue);
     }
 
+    let mut active_casts = HashSet::new();
     let mut expanded_unknown_attrs: HashSet<String> = w.dead_code_text_refs.attributes.clone();
     // attr -> sources whose live code reads it on a receiver of unknown type.
     let mut unknown_attr_srcs: HashMap<String, HashSet<usize>> = HashMap::new();
@@ -1815,6 +1879,38 @@ fn run_reachability(
                     }
                 }
             }
+        }
+
+        // A live typed cast only exposes members used via its declared target.
+        for &(owner, expected, actual) in casts {
+            if live[owner] {
+                active_casts.insert((expected, actual));
+            }
+        }
+        let mut nested = Vec::new();
+        for pair in &active_casts {
+            let Some(members) = cast_members.get(pair) else {
+                continue;
+            };
+            for dispatch in members {
+                if !live[dispatch.member] {
+                    continue;
+                }
+                nested.extend(dispatch.nested.iter().copied());
+                for &mid in &dispatch.implementations {
+                    if prod_only && is_test_source(&w.sources[nodes[mid].source_idx]) {
+                        continue;
+                    }
+                    proto_constrained.insert(mid);
+                    if !live[mid] {
+                        enqueue(mid, Pred::Node(dispatch.member), &mut live, &mut queue);
+                        progress = true;
+                    }
+                }
+            }
+        }
+        for pair in nested {
+            progress |= active_casts.insert(pair);
         }
 
         // Propagate Protocol -> conforming live concrete classes (wired OR structural, NO subclassing required).

@@ -1044,3 +1044,92 @@ def test_pytest_module_globals_and_fixture_aliases_are_roots(project: Project) -
     )
     unused = {f.target for f in project.findings(UNIT_TEST) if f.code == "LIT511"}
     assert unused == {"unused", "also_unused"}
+
+
+@pytest.mark.parametrize("target", ["Store", "'Store'"])
+def test_typed_cast_dispatches_to_partial_implementations(project: Project, target: str) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            PORTS: """
+                from typing import Protocol
+                class Reader(Protocol):
+                    def read(self) -> str: ...
+                    def reset(self) -> None: ...
+                class Store:
+                    reader: Reader
+                    def flush(self) -> None: ...
+                    def reset(self) -> None: ...
+            """,
+            SERVICE: """
+                from example.domains.orders.ports import Store
+                def run(store: Store) -> str:
+                    store.flush()
+                    return store.reader.read()
+            """,
+            MAIN: "from example.domains.orders.service import run\nprint(run)\n",
+            UNIT_TEST: f"""
+                from typing import cast as convert
+                from example.domains.orders.ports import Store
+                from example.domains.orders.service import run
+                class FakeReader:
+                    def read(self) -> str: return 'ok'
+                    def spare(self) -> None: pass
+                class FakeStore:
+                    reader: FakeReader
+                    def flush(self) -> None: pass
+                    def extra(self) -> None: pass
+                def test_run() -> None:
+                    assert run(convert({target}, FakeStore())) == 'ok'
+            """,
+        }
+    )
+    assert set(_lit512(project, UNIT_TEST)) == {
+        "unused method 'FakeStore.extra'",
+        "unused method 'FakeReader.spare'",
+    }
+
+
+def test_cast_dispatch_requires_live_cast_and_field_even_for_recursive_types(
+    project: Project,
+) -> None:
+    _enable_dead_code(project)
+    project.write(
+        {
+            MAIN: "from example.domains.orders.core import run\nprint(run)\n",
+            CORE: """
+                from typing import cast
+                class Item:
+                    def read(self) -> str: ...
+                class Store:
+                    def active(self) -> Item: ...
+                    spare: Item
+                    parent: Store
+                    def flush(self) -> None: ...
+                class FakeItem:
+                    def read(self) -> str: return 'active'
+                class SpareItem:
+                    def read(self) -> str: return 'spare'
+                class FakeStore:
+                    def active(self) -> FakeItem: return FakeItem()
+                    spare: SpareItem
+                    parent: FakeStore
+                    def flush(self) -> None: pass
+                class OtherStore:
+                    def flush(self) -> None: pass
+                def unused(store: OtherStore) -> Store:
+                    return cast(Store, store)
+                def consume(store: Store) -> str:
+                    return store.parent.active().read()
+                def run() -> str:
+                    print(OtherStore, SpareItem)
+                    store = cast(Store, FakeStore())
+                    store.flush()
+                    return consume(store)
+            """,
+        }
+    )
+    assert set(_lit512(project, CORE)) == {
+        "unused method 'OtherStore.flush'",
+        "unused method 'SpareItem.read'",
+    }
