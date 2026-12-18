@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Detect discarded arguments and unreachable guards on constant results in LIT514 and LIT513.
+- Check whether calls through typed casts can bind to the underlying method before marking it live.
+- Add opt-in checks for unchecked Literal casts (LIT218), null test dependencies (LIT315) and initializer bypasses in tests (LIT316).
+
+## 0.33.3
+
 - Track calls through typed casts, including methods on nested fields.
 
 ## 0.33.2

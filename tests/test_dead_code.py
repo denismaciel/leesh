@@ -1133,3 +1133,125 @@ def test_cast_dispatch_requires_live_cast_and_field_even_for_recursive_types(
         "unused method 'OtherStore.flush'",
         "unused method 'SpareItem.read'",
     }
+
+
+def test_discarded_parameters_are_not_reads(project: Project) -> None:
+    project.manifest('[rules]\nenable = ["LIT514"]\n')
+    project.write(
+        {
+            MAIN: """
+def drop(first, second, third, kept):
+    del first
+    _ = second, third
+    return kept
+
+def use(value):
+    _ = value
+    return _
+
+def effects(store, key):
+    del store[key]
+    _ = store.clear()
+
+def callback(required):
+    del required
+
+drop(1, 2, 3, 4)
+use(1)
+effects({}, 1)
+handler = callback
+"""
+        }
+    )
+    assert [f.target for f in project.findings(MAIN)] == ["first", "second", "third"]
+
+
+def test_unreachable_empty_collections_and_imported_checkpoints(project: Project) -> None:
+    project.manifest('[rules]\nenable = ["LIT513"]\n')
+    project.write(
+        {
+            CORE: """
+def checkpoint():
+    "No pending work."
+    return ()
+@wrap
+def wrapped(): return ()
+async def pending(): return ()
+def replaced(): return ()
+replaced = factory()
+""",
+            SERVICE: """
+from example.domains.orders.core import checkpoint as read, wrapped, pending, replaced
+def run(rows):
+    if (): print("dead")
+    if []: print("dead")
+    if {}: print("dead")
+    if (*rows,): print("possible")
+    if {**rows}: print("possible")
+    if read(): print("dead")
+    saved = read()
+    flag = False
+    if saved: print("dead")
+    saved = read()
+    saved = rows
+    if saved: print("possible")
+    if wrapped(): print("possible")
+    if pending(): print("possible")
+    if replaced(): print("possible")
+    result = ()
+    if result: print("dead")
+
+def shadowed(read):
+    if read(): print("possible")
+""",
+        }
+    )
+    assert [f.line for f in project.findings(SERVICE)] == [4, 5, 6, 9, 12, 20]
+
+
+def test_cast_cannot_make_impossible_calls_live(project: Project) -> None:
+    project.manifest('[rules]\nenable = ["LIT512"]\n')
+    project.write(
+        {
+            MAIN: """
+from typing import cast
+class Service:
+    def exists(self, session, *, tenant): ...
+    def save(self, data=None): ...
+    def update(self, a, b): ...
+    def count(self, *, when): ...
+    def read(self, session, *, tenant): ...
+    def lookup(self, session): ...
+    def flexible(self, value): ...
+    def keyword(self, value): ...
+    def callback(self): ...
+class Fake:
+    def exists(self, session): pass
+    def save(self, data): pass
+    def update(self, a): pass
+    def count(self, when, /): pass
+    def read(self, session, *, tenant, page=1): pass
+    def lookup(self, session, *, extra): pass
+    def flexible(self, *args, **kwargs): pass
+    def keyword(self, *, query): pass
+    def callback(self, other): pass
+def use(service: Service, args, kwargs):
+    service.exists(1, tenant="demo")
+    service.save()
+    service.update(1, 2)
+    service.count(when=3)
+    service.read(1, tenant="demo")
+    service.lookup(*args)
+    service.flexible(1)
+    service.keyword(**kwargs)
+    return service.callback
+use(cast(Service, Fake()), (), {})
+"""
+        }
+    )
+    assert {f.target for f in project.findings(MAIN)} == {
+        "Fake.exists",
+        "Fake.save",
+        "Fake.update",
+        "Fake.count",
+    }

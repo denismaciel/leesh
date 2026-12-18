@@ -497,6 +497,7 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
     let mut value_escaped_defs: HashSet<usize> = HashSet::new();
     let mut escaped_classes: HashSet<usize> = HashSet::new();
     let mut casts = Vec::new();
+    let mut calls: HashMap<usize, Vec<Option<&crate::model::CallShape>>> = HashMap::new();
     let mut wired_protocols: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut owner_unknown_attrs: HashMap<usize, Vec<String>> = HashMap::new();
     // Workspace classes each source refers to by name (imports, annotations, calls).
@@ -731,7 +732,14 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                             }
                         }
                     } else {
-                        link_class_member(&classes, owner_nid, cid, &ar.attr, &mut adj);
+                        for mid in lookup_class_member(&classes, cid, &ar.attr) {
+                            if mid != owner_nid {
+                                adj[owner_nid].push(mid);
+                            }
+                            if get_def(mid).is_some_and(|d| d.kind == DeadDefKind::Method) {
+                                calls.entry(mid).or_default().push(ar.call.as_deref());
+                            }
+                        }
                     }
                 }
             }
@@ -938,9 +946,25 @@ pub fn check(w: &Workspace) -> (Vec<Finding>, Vec<Finding>) {
                     }
                 }
                 work.extend(nested.iter().copied());
+                // A cast cannot make an impossible Python call bind. Keep an
+                // implementation if any observed use could dispatch to it.
+                let mut implementations = lookup_class_member(&classes, actual, name);
+                if let Some(uses) = calls.get(&member) {
+                    implementations.retain(|&mid| {
+                        let Some(def) = get_def(mid) else { return true };
+                        let Some(shape) = summary_of(&w.sources[nodes[mid].source_idx])
+                            .and_then(|sum| sum.method_shapes.get(&def.local_id))
+                        else {
+                            return true;
+                        };
+                        uses.iter().any(|call| {
+                            call.is_none_or(|args| shape.accepts(&def.param_types, args))
+                        })
+                    });
+                }
                 members.push(CastMember {
                     member,
-                    implementations: lookup_class_member(&classes, actual, name),
+                    implementations,
                     nested,
                 });
             }
@@ -3209,7 +3233,22 @@ def run(flag: bool, b: Base, td: SubTD) -> int:
 ",
             ),
         ]);
-        assert_eq!(findings, Vec::<(String, String, String)>::new());
+        let service = "src/app/domains/orders/service.py";
+        assert_eq!(
+            findings,
+            vec![
+                (
+                    "LIT514".into(),
+                    service.into(),
+                    "unused parameter 'key' in 'get'".into()
+                ),
+                (
+                    "LIT514".into(),
+                    service.into(),
+                    "unused parameter 'td' in 'run'".into()
+                ),
+            ]
+        );
     }
 
     #[test]

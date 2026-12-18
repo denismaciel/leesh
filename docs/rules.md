@@ -32,6 +32,7 @@
 | [LIT215](#lit215) | `mutable-output` | A public core return type exposes a mutable collection. |
 | [LIT216](#lit216) | `union-match` | A match on a closed local union hides a variant. |
 | [LIT217](#lit217) | `untyped-api` | A public shell or adapter API lacks annotations. |
+| [LIT218](#lit218) | `unchecked-literal-cast` | A cast claims membership in a closed set of values without checking it. |
 | [LIT301](#lit301) | `environment-access` | Code outside the edges reads environment variables. |
 | [LIT302](#lit302) | `transaction-boundary` | Code outside a transaction boundary calls `commit()` or `rollback()`. |
 | [LIT303](#lit303) | `router-construction` | A router or shell constructs its own infrastructure. |
@@ -46,6 +47,8 @@
 | [LIT312](#lit312) | `implicit-return` | A value-returning function can fall through. |
 | [LIT313](#lit313) | `import-io` | Module initialization performs I/O. |
 | [LIT314](#lit314) | `input-assertion` | An entrypoint relies on an assertion to check an input type. |
+| [LIT315](#lit315) | `null-test-dependency` | A test casts None to Any or a workspace class. |
+| [LIT316](#lit316) | `test-constructor-bypass` | A test allocates a workspace class with __new__ directly. |
 | [LIT401](#lit401) | `boolean-policy` | A public core function takes a boolean, or returns one without a predicate name. |
 | [LIT402](#lit402) | `expected-outcome` | Core code raises or catches an expected outcome. |
 | [LIT403](#lit403) | `restricted-subclassing` | A class extends a base that is not on the allowlist. |
@@ -397,6 +400,12 @@ Opt in with `workspace.strict_typing`. For a leading match on a parameter typed 
 
 Opt in with `workspace.strict_typing`. Annotate parameters and the return type of public functions and methods.
 
+### LIT218
+
+`unchecked-literal-cast`: A cast claims membership in a closed set of values without checking it.
+
+Enable explicitly with `rules.enable`. Reports casts to Literal and direct workspace Literal aliases outside tests and core. Core already rejects casts under LIT308. Validate inputs once and carry the precise type through callers.
+
 ## Edges
 
 Effects that belong to one specific layer.
@@ -522,6 +531,18 @@ Opt in with `workspace.python_quality`. Move work into a function or an explicit
 `input-assertion`: An entrypoint relies on an assertion to check an input type.
 
 Opt in with `workspace.python_quality`. A leading assert isinstance on an object or Any parameter disappears under python -O. Parse or explicitly reject the input in boundary, router and adapter code.
+
+### LIT315
+
+`null-test-dependency`: A test casts None to Any or a workspace class.
+
+Enable explicitly with `rules.enable`. Model optional inputs as nullable, or pass an initialized collaborator or a small fake.
+
+### LIT316
+
+`test-constructor-bypass`: A test allocates a workspace class with __new__ directly.
+
+Enable explicitly with `rules.enable`. Use the real initializer from a shared factory so constructor invariants apply in tests.
 
 ## Conventions
 
@@ -679,19 +700,19 @@ Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported inside re
 
 `dead-member`: A class method, property, Protocol method, or pure core dataclass field is unused (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports unreferenced methods and properties on live classes, unused `Protocol` methods (and their adapter implementations), and write-only fields on internal `core` dataclasses that do not escape to serialization. Dunder hooks, Pydantic model fields/validators, SQLAlchemy mapped columns/relationships, registration-decorated methods, public overrides of third-party base classes, and `@override` methods that override no workspace base (third-party hooks, even private or classmethod ones) are exempt. Member use follows receiver types from annotations, TypeVar and PEP 695 bounds, both arms of `a if c else b` and `a or b`, `isinstance` narrowing, and loop or tuple-unpacked elements of typed values. A class that structurally provides a used Protocol's members keeps them; another Protocol does so only when a value typed by it flows where the used Protocol is expected. A class that explicitly subclasses a Protocol is a concrete implementation. `Model.model_validate(obj, from_attributes=True)` (or a model whose `model_config` sets `from_attributes=True`, or `from_orm`) reads every field of the model and of its nested models from `obj`: from `obj`'s class when its type is known, by name on every class otherwise. Dataclass fields are never reported when instances are serialized (`asdict`, `astuple`, `fields`, `TypeAdapter`, `vars(obj)`, `obj.__dict__`), hashed or compared as keys (`dict`/`set` keys in annotations or literals, subscripts, `in`, `.get`/`.add`/`.discard`/`.setdefault` arguments), or listed in `[dead_code].serialized`. `InitVar` pseudo-fields are `__post_init__` parameters, not fields. Attribute names read in `[dead_code].text_references` files (Jinja templates by default) count as reads of unknown receiver type. Calling an instance of a class with `__call__` (a callable Protocol) yields `__call__`'s return type, and `def f[T](x: T | None) -> T` returns its argument's type. A class whose values flow where another class is expected stands in for it, and a value passed through `cast(Any, value)` (a duck-typed fake) keeps all its members. For a live `cast(Store, value)`, calls through `Store` also reach matching members on the original value, including calls through annotated fields and method results. A subscripted generic alias (`FieldUpdate[T] = T | Unset`) may hold its arguments. A read on a receiver of unknown type keeps same-named members of every concrete class, and of the Protocols the reading module defines or refers to.
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports unreferenced methods and properties on live classes, unused `Protocol` methods (and their adapter implementations), and write-only fields on internal `core` dataclasses that do not escape to serialization. Dunder hooks, Pydantic model fields/validators, SQLAlchemy mapped columns/relationships, registration-decorated methods, public overrides of third-party base classes, and `@override` methods that override no workspace base (third-party hooks, even private or classmethod ones) are exempt. Member use follows receiver types from annotations, TypeVar and PEP 695 bounds, both arms of `a if c else b` and `a or b`, `isinstance` narrowing, and loop or tuple-unpacked elements of typed values. A class that structurally provides a used Protocol's members keeps them; another Protocol does so only when a value typed by it flows where the used Protocol is expected. A class that explicitly subclasses a Protocol is a concrete implementation. `Model.model_validate(obj, from_attributes=True)` (or a model whose `model_config` sets `from_attributes=True`, or `from_orm`) reads every field of the model and of its nested models from `obj`: from `obj`'s class when its type is known, by name on every class otherwise. Dataclass fields are never reported when instances are serialized (`asdict`, `astuple`, `fields`, `TypeAdapter`, `vars(obj)`, `obj.__dict__`), hashed or compared as keys (`dict`/`set` keys in annotations or literals, subscripts, `in`, `.get`/`.add`/`.discard`/`.setdefault` arguments), or listed in `[dead_code].serialized`. `InitVar` pseudo-fields are `__post_init__` parameters, not fields. Attribute names read in `[dead_code].text_references` files (Jinja templates by default) count as reads of unknown receiver type. Calling an instance of a class with `__call__` (a callable Protocol) yields `__call__`'s return type, and `def f[T](x: T | None) -> T` returns its argument's type. A class whose values flow where another class is expected stands in for it, and a value passed through `cast(Any, value)` (a duck-typed fake) keeps all its members. For a live `cast(Store, value)`, calls through `Store` also reach matching members on the original value, including calls through annotated fields and method results. A subscripted generic alias (`FieldUpdate[T] = T | Unset`) may hold its arguments. A read on a receiver of unknown type keeps same-named members of every concrete class, and of the Protocols the reading module defines or refers to. A typed cast does not propagate a method use when no known call can bind to the implementation. Unpacked arguments, callbacks and decorated or variadic implementations are treated conservatively.
 
 ### LIT513
 
 `unreachable-code`: Statements or branches can never execute (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports statements following unconditional `return`, `raise`, `break`, or `continue`, as well as constant-dead branches (`if False:`, `while False:`, unreachable `else` after `if True:` or an always-terminating `try` block).
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reports statements following unconditional `return`, `raise`, `break`, or `continue`, as well as constant-dead branches (`if False:`, `while False:`, unreachable `else` after `if True:` or an always-terminating `try` block). Includes empty container tests and simple guards on falsy constants returned by directly imported, undecorated functions.
 
 ### LIT514
 
 `unused-parameter`: A function or method parameter is never read in its body (opt-in via `workspace.dead_code`).
 
-Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported only when the function's signature is not constrained by an external contract: `self`/`cls`, `_`-prefixed names, `*args`/`**kwargs`, abstract/stub bodies, `Protocol` definitions and implementations, overrides, third-party base subclasses, registration-decorated handlers, and functions passed as callback values are exempt.
+Enabled with `workspace.dead_code = true` (or `--dead-code`). Reported only when the function's signature is not constrained by an external contract: `self`/`cls`, `_`-prefixed names, `*args`/`**kwargs`, abstract/stub bodies, `Protocol` definitions and implementations, overrides, third-party base subclasses, registration-decorated handlers, and functions passed as callback values are exempt. Deleting a parameter or assigning it to an unread underscore does not count as using it.
 
 ### LIT515
 

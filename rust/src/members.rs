@@ -16,6 +16,7 @@ use std::collections::HashSet;
 /// Module-level bindings of one file, for resolving `from M import X` against it.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleNames {
+    pub falsy_helpers: Vec<Box<str>>,
     /// Sorted, deduplicated names the module body may bind.
     pub names: Box<[Box<str>]>,
     /// Absolute modules of `from S import *` statements at module level.
@@ -90,8 +91,14 @@ pub fn extract(tree: &Node, nodes: &[&Node], package: Option<&str>) -> ModuleNam
     }
     guarded_imports(items(tree, "body"), false, &mut c.guarded);
     c.names.sort_unstable();
+    let falsy_helpers = if !c.dynamic && c.stars.is_empty() {
+        crate::rules::constant_guards::falsy_helpers(tree, &c.names)
+    } else {
+        Vec::new()
+    };
     c.names.dedup();
     ModuleNames {
+        falsy_helpers,
         names: c.names.into_boxed_slice(),
         stars: c.stars.into_boxed_slice(),
         all: c.all.into_boxed_slice(),

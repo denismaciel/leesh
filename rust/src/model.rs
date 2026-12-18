@@ -117,6 +117,9 @@ pub type Lit304Candidate = (u32, u32, Box<[Box<str>]>);
 /// (which excludes files that failed to parse).
 #[derive(Debug, Clone, Default)]
 pub struct DeferredLocal {
+    pub escapes: Vec<crate::rules::escapes::Candidate>,
+    pub literal_aliases: Vec<Box<str>>,
+    pub guards: Vec<crate::rules::constant_guards::Guard>,
     /// `(line, col, attr, receiver_root_packages)` for `LIT302`.
     pub lit302: Vec<Lit302Candidate>,
     /// `(line, col, resolved_names)` for `LIT303` adapter construction.
@@ -204,6 +207,37 @@ pub struct DeadRef {
     pub as_value: bool,
 }
 
+/// Known direct call on an instance. A value reference or splat stays unknown.
+#[derive(Debug, Clone)]
+pub struct CallShape {
+    pub positional: usize,
+    pub keywords: Box<[Box<str>]>,
+}
+
+/// Argument positions refer to DeadDef.param_types, which excludes self.
+#[derive(Debug, Clone)]
+pub struct MethodShape {
+    pub positional_only: usize,
+    pub positional: usize,
+    pub required_positional: usize,
+    pub required_keywords: Box<[usize]>,
+}
+
+impl MethodShape {
+    pub fn accepts(&self, params: &[ParamTypeEntry], call: &CallShape) -> bool {
+        if call.positional > self.positional {
+            return false;
+        }
+        let supplied = |i: usize| call.keywords.contains(&params[i].0);
+        let named_start = call.positional.max(self.positional_only);
+        call.keywords
+            .iter()
+            .all(|kw| params[named_start..].iter().any(|(name, _)| name == kw))
+            && (call.positional..self.required_positional).all(supplied)
+            && self.required_keywords.iter().all(|&i| supplied(i))
+    }
+}
+
 /// An attribute/method access on a receiver inside `owner_id`.
 #[derive(Debug, Clone)]
 pub struct AttrRead {
@@ -212,6 +246,7 @@ pub struct AttrRead {
     pub receiver_types: Box<[Box<str>]>,
     pub attr: Box<str>,
     pub is_super: bool,
+    pub call: Option<Box<CallShape>>,
 }
 
 /// A wiring edge observed at a call or assignment site: concrete type flows into target type.
@@ -248,6 +283,7 @@ pub struct DeadCodeSummary {
     pub defs: Box<[DeadDef]>,
     pub refs: Box<[DeadRef]>,
     pub attr_reads: Box<[AttrRead]>,
+    pub method_shapes: std::collections::HashMap<u32, MethodShape>,
     pub type_flows: Box<[TypeFlow]>,
     pub init_fields: Box<[InitFieldType]>,
     /// Types whose fields escape to serialization (`asdict`, `TypeAdapter`, boundary return, etc.).
