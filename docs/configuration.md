@@ -78,6 +78,13 @@ narrowing instead of unchecked casts to Literal types in application code.
 In tests, LIT315 detects casts that disguise a missing dependency and LIT316
 detects direct allocation of workspace classes with `__new__`.
 
+LIT219, LIT317 and LIT318 are also individually opt-in. LIT219 rejects a
+catch-all that hides enum members, so a new member produces a type error at
+each decision. LIT317 reports work awaited while a transaction is open, such
+as an HTTP request. LIT318 replaces `model_copy(update=...)` with
+`copy.replace`, whose field names and types mypy and ty can check. It needs
+Python 3.13 or newer.
+
 ## Choosing stricter Python checks
 
 The five switches below are independent. Each works with either value of

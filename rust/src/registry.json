@@ -145,6 +145,11 @@
     "documentation": "A cast claims membership in a closed set of values without checking it.\n\nEnable explicitly with `rules.enable`. Reports casts to Literal and direct workspace Literal aliases outside tests and core. Core already rejects casts under LIT308. Validate inputs once and carry the precise type through callers."
   },
   {
+    "code": "LIT219",
+    "name": "hidden-enum-member",
+    "documentation": "A catch-all branch hides members of a closed enum.\n\nEnable explicitly with `rules.enable`. Outside tests, reports a `match` whose\n`case _`, or an if/elif chain whose `else`, silently absorbs members of a\nworkspace enum. Name every member and end with `assert_never`, so adding a\nmember makes the type checker point at each decision that must change. For a\nquestion about one or two members, use a plain `if` or a named predicate.\nA `match` without a catch-all is left to the type checker (mypy's\n`exhaustive-match`)."
+  },
+  {
     "code": "LIT301",
     "name": "environment-access",
     "documentation": "Code outside the edges reads environment variables.\n\n`os.environ`, `os.getenv` and their bytes variants, through any alias, are\nallowed only in boundary, transaction and test modules. Read configuration\nonce at startup and pass typed values inward."
@@ -223,6 +228,16 @@
     "code": "LIT316",
     "name": "test-constructor-bypass",
     "documentation": "A test allocates a workspace class with __new__ directly.\n\nEnable explicitly with `rules.enable`. Use the real initializer from a shared factory so constructor invariants apply in tests."
+  },
+  {
+    "code": "LIT317",
+    "name": "transaction-await",
+    "documentation": "Code awaits unrelated work while a transaction is open.\n\nEnable explicitly with `rules.enable`. Inside `async with x.transaction()` or\n`x.begin()`, reports each awaited call that mentions neither the transaction\nnor a name derived from it, such as an HTTP request, an email or a sleep. The\nconnection and its row locks are held until that work finishes, and a rollback\ncannot undo it. Load, commit, then do the work, or record it in an outbox.\nHelpers in the same file that receive the transaction are checked too; helpers\nin other files are not, so findings are a lower bound. Savepoints\n(`begin_nested`) do not count as opening a transaction."
+  },
+  {
+    "code": "LIT318",
+    "name": "unchecked-copy",
+    "documentation": "A Pydantic copy changes fields without any check.\n\nEnable explicitly with `rules.enable`. `model.model_copy(update={...})`\naccepts misspelled field names and values of the wrong type, both at run time\nand under a type checker. `copy.replace(model, field=value)` (Python 3.13+)\nmakes the same copy with field names and types visible to ty and mypy.\nPydantic's own mypy plugin hides that method, so with `pydantic.mypy` enabled\nmypy rejects the call until the plugin is extended to declare `__replace__`.\nNeither form runs validators, so construct the model when a validator or\nconstraint matters."
   },
   {
     "code": "LIT401",
