@@ -579,7 +579,9 @@ in other files are not, so findings are a lower bound. Savepoints
 Enable explicitly with `rules.enable`. `model.model_copy(update={...})`
 accepts misspelled field names and values of the wrong type, both at run time
 and under a type checker. `copy.replace(model, field=value)` (Python 3.13+)
-makes the same copy with field names and types visible to mypy and ty.
+makes the same copy with field names and types visible to ty and mypy.
+Pydantic's own mypy plugin hides that method, so with `pydantic.mypy` enabled
+mypy rejects the call until the plugin is extended to declare `__replace__`.
 Neither form runs validators, so construct the model when a validator or
 constraint matters.
 
