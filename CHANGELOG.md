@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.35.0
+
+- Add opt-in checks for catch-all branches that hide enum members (LIT219), unrelated work awaited inside a transaction (LIT317) and unchecked Pydantic copies (LIT318).
+
+## 0.34.0
+
 - Detect discarded arguments and unreachable guards on constant results in LIT514 and LIT513.
 - Check whether calls through typed casts can bind to the underlying method before marking it live.
 - Add opt-in checks for unchecked Literal casts (LIT218), null test dependencies (LIT315) and initializer bypasses in tests (LIT316).

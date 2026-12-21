@@ -120,6 +120,8 @@ pub struct DeferredLocal {
     pub escapes: Vec<crate::rules::escapes::Candidate>,
     pub literal_aliases: Vec<Box<str>>,
     pub guards: Vec<crate::rules::constant_guards::Guard>,
+    pub enums: Vec<crate::rules::dispatch::EnumDef>,
+    pub dispatches: Vec<crate::rules::dispatch::Dispatch>,
     /// `(line, col, attr, receiver_root_packages)` for `LIT302`.
     pub lit302: Vec<Lit302Candidate>,
     /// `(line, col, resolved_names)` for `LIT303` adapter construction.

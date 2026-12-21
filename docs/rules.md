@@ -33,6 +33,7 @@
 | [LIT216](#lit216) | `union-match` | A match on a closed local union hides a variant. |
 | [LIT217](#lit217) | `untyped-api` | A public shell or adapter API lacks annotations. |
 | [LIT218](#lit218) | `unchecked-literal-cast` | A cast claims membership in a closed set of values without checking it. |
+| [LIT219](#lit219) | `hidden-enum-member` | A catch-all branch hides members of a closed enum. |
 | [LIT301](#lit301) | `environment-access` | Code outside the edges reads environment variables. |
 | [LIT302](#lit302) | `transaction-boundary` | Code outside a transaction boundary calls `commit()` or `rollback()`. |
 | [LIT303](#lit303) | `router-construction` | A router or shell constructs its own infrastructure. |
@@ -49,6 +50,8 @@
 | [LIT314](#lit314) | `input-assertion` | An entrypoint relies on an assertion to check an input type. |
 | [LIT315](#lit315) | `null-test-dependency` | A test casts None to Any or a workspace class. |
 | [LIT316](#lit316) | `test-constructor-bypass` | A test allocates a workspace class with __new__ directly. |
+| [LIT317](#lit317) | `transaction-await` | Code awaits unrelated work while a transaction is open. |
+| [LIT318](#lit318) | `unchecked-copy` | A Pydantic copy changes fields without any check. |
 | [LIT401](#lit401) | `boolean-policy` | A public core function takes a boolean, or returns one without a predicate name. |
 | [LIT402](#lit402) | `expected-outcome` | Core code raises or catches an expected outcome. |
 | [LIT403](#lit403) | `restricted-subclassing` | A class extends a base that is not on the allowlist. |
@@ -406,6 +409,18 @@ Opt in with `workspace.strict_typing`. Annotate parameters and the return type o
 
 Enable explicitly with `rules.enable`. Reports casts to Literal and direct workspace Literal aliases outside tests and core. Core already rejects casts under LIT308. Validate inputs once and carry the precise type through callers.
 
+### LIT219
+
+`hidden-enum-member`: A catch-all branch hides members of a closed enum.
+
+Enable explicitly with `rules.enable`. Outside tests, reports a `match` whose
+`case _`, or an if/elif chain whose `else`, silently absorbs members of a
+workspace enum. Name every member and end with `assert_never`, so adding a
+member makes the type checker point at each decision that must change. For a
+question about one or two members, use a plain `if` or a named predicate.
+A `match` without a catch-all is left to the type checker (mypy's
+`exhaustive-match`).
+
 ## Edges
 
 Effects that belong to one specific layer.
@@ -543,6 +558,30 @@ Enable explicitly with `rules.enable`. Model optional inputs as nullable, or pas
 `test-constructor-bypass`: A test allocates a workspace class with __new__ directly.
 
 Enable explicitly with `rules.enable`. Use the real initializer from a shared factory so constructor invariants apply in tests.
+
+### LIT317
+
+`transaction-await`: Code awaits unrelated work while a transaction is open.
+
+Enable explicitly with `rules.enable`. Inside `async with x.transaction()` or
+`x.begin()`, reports each awaited call that mentions neither the transaction
+nor a name derived from it, such as an HTTP request, an email or a sleep. The
+connection and its row locks are held until that work finishes, and a rollback
+cannot undo it. Load, commit, then do the work, or record it in an outbox.
+Helpers in the same file that receive the transaction are checked too; helpers
+in other files are not, so findings are a lower bound. Savepoints
+(`begin_nested`) do not count as opening a transaction.
+
+### LIT318
+
+`unchecked-copy`: A Pydantic copy changes fields without any check.
+
+Enable explicitly with `rules.enable`. `model.model_copy(update={...})`
+accepts misspelled field names and values of the wrong type, both at run time
+and under a type checker. `copy.replace(model, field=value)` (Python 3.13+)
+makes the same copy with field names and types visible to mypy and ty.
+Neither form runs validators, so construct the model when a validator or
+constraint matters.
 
 ## Conventions
 

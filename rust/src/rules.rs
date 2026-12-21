@@ -17,6 +17,7 @@ mod contracts;
 mod dead_code_local;
 pub use dead_code_local::{has_generated_marker, mark_verified_defs};
 mod defaults;
+pub(crate) mod dispatch;
 mod effects;
 pub(crate) mod escapes;
 mod flow;
@@ -24,6 +25,7 @@ mod mutation;
 mod simple;
 mod strict;
 mod subclass;
+mod transactions;
 
 #[inline]
 fn add(
@@ -233,6 +235,9 @@ pub fn check_local(
         let _span = crate::profile::span("rule_simple");
         simple::check(file, policy, &annotations, &mut out, &mut deferred);
         escapes::collect(file, policy, &annotations, &mut deferred, &mut out);
+        dispatch::collect(file, policy, &mut deferred);
+        transactions::check(file, policy, &mut out);
+        transactions::copies(file, policy, &mut out);
     }
     {
         let _span = crate::profile::span("rule_defaults");
@@ -296,6 +301,7 @@ pub fn check_cross_file(
 ) {
     simple::check_deferred(file, workspace, out);
     escapes::check(file, workspace, out);
+    dispatch::check(file, workspace, out);
     constant_guards::check(file, workspace, out);
     {
         let _span = crate::profile::span("rule_subclass");
